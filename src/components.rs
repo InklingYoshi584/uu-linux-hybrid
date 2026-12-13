@@ -1,0 +1,1034 @@
+mod installer;
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use uu_linux_hybrid::acceleration::Engine;
+
+use crate::{
+    catalog, config,
+    diagnostics::catalog_check,
+    journal::{Journal, Outcome},
+    wine,
+};
+
+pub const X86_FILES: &[&str] = &[
+    "local_proxy.dll",
+    "tun2proxy.dll",
+    "uu_fp.dll",
+    "uu_dp.dll",
+    "msvcp140.dll",
+    "vcruntime140.dll",
+];
+
+#[derive(Deserialize, Serialize)]
+struct Manifest {
+    build: i32,
+    architecture: String,
+    files: BTreeMap<String, String>,
+}
+
+pub struct Component {
+    pub build: i32,
+    pub directory: PathBuf,
+    pub catalog: Option<Arc<catalog::Catalog>>,
+}
+
+impl Component {
+    pub fn configure_worker(&self, command: &mut std::process::Command) {
+        command
+            .env("UU_ENGINE_DIR", &self.directory)
+            .env("UU_ENGINE_BUILD", self.build.to_string());
+    }
+
+    fn load(directory: PathBuf, build: i32) -> Arc<Self> {
+        let catalog = catalog::load(&directory).ok();
+        Arc::new(Self {
+            build,
+            directory,
+            catalog,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Components {
+    root: PathBuf,
+    override_dir: Option<PathBuf>,
+    override_build: Option<i32>,
+    selected: Arc<Mutex<Option<Arc<Component>>>>,
+    update: Arc<Mutex<Update>>,
+}
+
+type UpdateReply = Result<UpdateResult, String>;
+
+#[derive(Default)]
+struct Update {
+    running: Option<watch::Receiver<Option<UpdateReply>>>,
+    recent: Option<(Instant, UpdateResult)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct UpdateResult {
+    pub build: i32,
+    pub changed: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("component mutex")
+}
+
+impl Components {
+    pub fn configured() -> io::Result<Self> {
+        let settings = config::get()?;
+        Ok(Self {
+            root: settings.components_dir.clone(),
+            override_dir: settings.engine_dir.clone(),
+            override_build: settings.engine_build,
+            selected: Default::default(),
+            update: Default::default(),
+        })
+    }
+
+    pub fn current(&self) -> io::Result<Option<Arc<Component>>> {
+        let mut selected = lock(&self.selected);
+        if let Some(path) = &self.override_dir {
+            if let Some(component) = selected.as_ref() {
+                return Ok(Some(component.clone()));
+            }
+            let build = match read_manifest(path) {
+                Ok(manifest) => {
+                    if self
+                        .override_build
+                        .is_some_and(|build| build != manifest.build)
+                    {
+                        return Err(invalid("配置构建号与本地组件清单不一致"));
+                    }
+                    manifest.build
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    match self.override_build {
+                        Some(build) if build > 0 => build,
+                        Some(_) => return Err(invalid("组件构建号无效")),
+                        None => legacy_build(path)?,
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            verify_claimed_build(build, &command_dll_hashes(path)?)?;
+            let component = Component::load(path.clone(), build);
+            *selected = Some(component.clone());
+            return Ok(Some(component));
+        }
+        let component = match self.active_version()? {
+            Some((build, path)) => {
+                if let Some(component) = selected.as_ref().filter(|item| item.directory == path) {
+                    if ["cache.data", "manifest.json"]
+                        .into_iter()
+                        .chain(X86_FILES.iter().copied())
+                        .all(|name| path.join(name).is_file())
+                    {
+                        return Ok(Some(component.clone()));
+                    }
+                }
+                Some(load_managed(path, build)?)
+            }
+            None => {
+                let legacy = std::env::current_dir()?.join("../UU/5256");
+                legacy.join("tun2proxy.dll").is_file().then(|| {
+                    selected
+                        .as_ref()
+                        .filter(|item| item.directory == legacy)
+                        .cloned()
+                        .unwrap_or_else(|| Component::load(legacy, 5256))
+                })
+            }
+        };
+        *selected = component.clone();
+        Ok(component)
+    }
+
+    pub fn require(&self) -> io::Result<Arc<Component>> {
+        self.current()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "尚未安装官方组件"))
+    }
+
+    pub fn probe_source(&self) -> io::Result<PathBuf> {
+        // Developer probes also accept an incomplete explicit sample.
+        if let Some(path) = &self.override_dir {
+            return Ok(path.clone());
+        }
+        Ok(self
+            .current()?
+            .map(|component| component.directory.clone())
+            .unwrap_or_else(|| self.root.join("versions")))
+    }
+
+    #[cfg(test)]
+    fn version_dir(&self, build: i32) -> PathBuf {
+        self.root.join("versions").join(build.to_string())
+    }
+
+    fn active_version(&self) -> io::Result<Option<(i32, PathBuf)>> {
+        match fs::read_to_string(self.root.join("active")) {
+            Ok(value) => {
+                let name = value.trim();
+                version_build(name)
+                    .map(|build| Some((build, self.root.join("versions").join(name))))
+                    .ok_or_else(|| invalid("启用的组件版本无效"))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn verified_active(&self) -> Option<Arc<Component>> {
+        let (build, path) = self.active_version().ok().flatten()?;
+        load_managed(path, build).ok()
+    }
+
+    fn with_update_lock(
+        &self,
+        update: impl FnOnce() -> io::Result<UpdateResult>,
+    ) -> io::Result<UpdateResult> {
+        if self.override_dir.is_some() {
+            return Err(io::Error::other(
+                "当前使用手动指定的组件目录，自动更新需要使用托管组件",
+            ));
+        }
+        trusted_dir(&self.root)?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.root.join("update.lock"))?;
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => io::Error::other("另一个进程正在更新组件"),
+            std::fs::TryLockError::Error(error) => error,
+        })?;
+        let result = update();
+        if let Err(error) = file.unlock() {
+            tracing::warn!(%error, "释放组件更新锁失败");
+        }
+        result
+    }
+
+    fn install(
+        &self,
+        build: i32,
+        extract: impl FnOnce(&Path) -> io::Result<()>,
+        validate: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<UpdateResult> {
+        let versions = trusted_dir(&self.root.join("versions"))?;
+        reclaim(&versions, &["stage"])?;
+        if let Some(current) = self
+            .verified_active()
+            .filter(|current| current.build >= build)
+        {
+            return Ok(UpdateResult {
+                build: current.build,
+                changed: false,
+            });
+        }
+        let stage = Scratch::new(&versions, "stage")?;
+        let original = versions.join(build.to_string());
+        let candidates = fs::read_dir(&versions)?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter(|entry| entry.file_name().to_str().and_then(version_build) == Some(build));
+        let component = if let Some(verified) = candidates
+            .filter_map(|entry| load_managed(entry.path(), build).ok())
+            .next()
+        {
+            // A previous update may have published the version before it replaced the pointer.
+            verified
+        } else {
+            let image = stage.0.join("component");
+            private_dir(&image)?;
+            extract(&image)?;
+            write_manifest(&image, build)?;
+            let candidate = load_managed(image.clone(), build)?;
+            validate(&image)?;
+            sync_component(&image)?;
+            // Never replace a directory that a running worker may still have pinned.
+            let destination = match original.symlink_metadata() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => original,
+                Err(error) => return Err(error),
+                Ok(_) => versions.join(format!("{build}-{}", random_suffix()?)),
+            };
+            fs::rename(&image, &destination)?;
+            File::open(&versions)?.sync_all()?;
+            Arc::new(Component {
+                build,
+                directory: destination,
+                catalog: candidate.catalog.clone(),
+            })
+        };
+        let pointer = stage.0.join("active");
+        let name = component
+            .directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("managed version directory name");
+        write_file(&pointer, format!("{name}\n").as_bytes())?;
+        let mut selected = lock(&self.selected);
+        fs::rename(pointer, self.root.join("active"))?;
+        *selected = Some(component);
+        if let Err(error) = File::open(&self.root).and_then(|dir| dir.sync_all()) {
+            tracing::warn!(%error, "组件版本已切换，目录同步失败");
+        }
+        Ok(UpdateResult {
+            build,
+            changed: true,
+        })
+    }
+
+    pub fn install_local(&self, source: &Path) -> io::Result<UpdateResult> {
+        let build = match read_manifest(source) {
+            Ok(manifest) => {
+                check_manifest(source, manifest.build)?;
+                manifest.build
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => legacy_build(source)?,
+            Err(error) => return Err(error),
+        };
+        verify_claimed_build(build, &command_dll_hashes(source)?)?;
+        self.with_update_lock(|| {
+            let work = self.work_dirs()?;
+            self.install(
+                build,
+                |target| copy_components(source, target),
+                |path| validate_engines(path, &work.temp, build),
+            )
+        })
+    }
+
+    fn official_update(&self) -> io::Result<UpdateResult> {
+        self.with_update_lock(|| {
+            let work = self.work_dirs()?;
+            let release = installer::Release::discover(&work.cache)?;
+            self.install(
+                release.build,
+                |target| release.extract(target, &work),
+                |path| validate_engines(path, &work.temp, release.build),
+            )
+        })
+    }
+
+    fn work_dirs(&self) -> io::Result<WorkDirs> {
+        let settings = config::get()?;
+        let root = self.root.canonicalize()?;
+        let scope = openssl::sha::sha256(root.as_os_str().as_encoded_bytes());
+        let name: String = scope.iter().map(|byte| format!("{byte:02x}")).collect();
+        let cache = trusted_dir(&trusted_dir(&settings.cache_dir)?.join(&name))?;
+        let temp = trusted_dir(&trusted_dir(&settings.install_temp_dir)?.join(&name))?;
+        reclaim(&cache, &["release", "download"])?;
+        reclaim(&temp, &["install", "probe"])?;
+        Ok(WorkDirs { cache, temp })
+    }
+
+    async fn update_with(
+        &self,
+        work: impl FnOnce() -> UpdateReply + Send + 'static,
+    ) -> UpdateReply {
+        let mut receiver = {
+            let mut state = lock(&self.update);
+            if let Some(running) = &state.running {
+                running.clone()
+            } else if let Some((finished, result)) = state.recent
+                && finished.elapsed() < Duration::from_secs(30)
+                && self.current().is_ok_and(|current| {
+                    current.is_some_and(|current| current.build == result.build)
+                })
+            {
+                return Ok(UpdateResult {
+                    changed: false,
+                    ..result
+                });
+            } else {
+                let (sender, receiver) = watch::channel(None);
+                state.running = Some(receiver.clone());
+                let update = self.update.clone();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(work)
+                        .await
+                        .unwrap_or_else(|_| Err("组件更新任务异常退出".into()));
+                    let mut state = lock(&update);
+                    state.recent = result.as_ref().ok().map(|result| (Instant::now(), *result));
+                    sender.send_replace(Some(result));
+                    state.running = None;
+                });
+                receiver
+            }
+        };
+        loop {
+            if let Some(result) = receiver.borrow_and_update().clone() {
+                return result;
+            }
+            receiver
+                .changed()
+                .await
+                .map_err(|_| "组件更新任务未返回结果")?;
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Status {
+    build: Option<i32>,
+    error: Option<String>,
+    managed: bool,
+    updating: bool,
+}
+
+pub fn routes(components: Components, journal: Journal, writable: bool) -> Router {
+    Router::new()
+        .route("/api/components", get(status).post(update))
+        .with_state((components, journal, writable))
+}
+
+async fn status(
+    State((components, _, writable)): State<(Components, Journal, bool)>,
+) -> Json<Status> {
+    let (build, error) = match components.current() {
+        Ok(component) => (component.map(|component| component.build), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    Json(Status {
+        build,
+        error,
+        managed: writable && components.override_dir.is_none(),
+        updating: lock(&components.update).running.is_some(),
+    })
+}
+
+async fn update(
+    State((components, journal, writable)): State<(Components, Journal, bool)>,
+) -> Result<Json<UpdateResult>, (StatusCode, String)> {
+    if !writable {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "请通过回环监听的服务更新官方组件。".into(),
+        ));
+    }
+    let worker = components.clone();
+    components
+        .update_with(move || {
+            let op = journal.begin("网页", "组件", "检查官方组件更新");
+            let result = worker.official_update().map_err(|err| err.to_string());
+            if result.as_ref().is_ok_and(|result| result.changed) {
+                let started = Instant::now();
+                op.check("catalog", started, catalog_check(&worker.current()), vec![]);
+            }
+            match &result {
+                Ok(result) => op.finish(Outcome::Passed, format!("当前组件构建 {}", result.build)),
+                Err(reason) => op.finish(Outcome::Failed, reason),
+            }
+            result
+        })
+        .await
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error))
+}
+
+fn version_build(name: &str) -> Option<i32> {
+    let name = if let Some((build, suffix)) = name.split_once('-') {
+        if !is_random_suffix(suffix) {
+            return None;
+        }
+        build
+    } else {
+        name
+    };
+    name.parse::<i32>()
+        .ok()
+        .filter(|build| *build > 0 && build.to_string() == name)
+}
+
+fn legacy_build(path: &Path) -> io::Result<i32> {
+    let hash = hash_file(&path.join("tun2proxy.dll"))?;
+    let known = wine::engine_build(Engine::Tun2Proxy, &hash);
+    if let Some(build) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(version_build)
+    {
+        if let Some(actual) = known
+            && build != actual
+        {
+            return Err(invalid("组件目录构建号与路由 DLL 不一致"));
+        }
+        return Ok(build);
+    }
+    known.ok_or_else(|| invalid("无法确定手动组件的构建号，请提供组件清单或 UU_ENGINE_BUILD"))
+}
+
+fn command_dll_hashes(path: &Path) -> io::Result<BTreeMap<String, String>> {
+    [Engine::Tun2Proxy, Engine::LocalProxy]
+        .into_iter()
+        .map(|engine| Ok((engine.dll().into(), hash_file(&path.join(engine.dll()))?)))
+        .collect()
+}
+
+fn verify_claimed_build(build: i32, hashes: &BTreeMap<String, String>) -> io::Result<()> {
+    for engine in [Engine::Tun2Proxy, Engine::LocalProxy] {
+        if let Some(actual) = hashes
+            .get(engine.dll())
+            .and_then(|hash| wine::engine_build(engine, hash))
+            && actual != build
+        {
+            return Err(invalid(&format!(
+                "{} 属于构建 {actual}，组件声明构建 {build}",
+                engine.dll()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn load_managed(path: PathBuf, build: i32) -> io::Result<Arc<Component>> {
+    let manifest = check_manifest(&path, build)?;
+    verify_claimed_build(build, &manifest.files)?;
+    let catalog = catalog::load(&path)
+        .map_err(|error| io::Error::other(format!("官方游戏目录不可用（{error}）")))?;
+    Ok(Arc::new(Component {
+        build,
+        directory: path,
+        catalog: Some(catalog),
+    }))
+}
+
+fn read_manifest(path: &Path) -> io::Result<Manifest> {
+    let bytes = fs::read(path.join("manifest.json"))?;
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if manifest.build <= 0 || manifest.architecture != "x86" {
+        return Err(invalid("组件清单构建号或架构无效"));
+    }
+    Ok(manifest)
+}
+
+fn copy_components(source: &Path, target: &Path) -> io::Result<()> {
+    for name in X86_FILES {
+        fs::copy(source.join(name), target.join(name))?;
+    }
+    if source.join("cache.data").is_file() {
+        fs::copy(source.join("cache.data"), target.join("cache.data"))?;
+    }
+    if source.join("x64/uu_neths_helper.exe").is_file() {
+        private_dir(&target.join("x64"))?;
+        for name in wine::HTTPS_MODULES {
+            fs::copy(source.join("x64").join(name), target.join("x64").join(name))?;
+        }
+    }
+    Ok(())
+}
+
+fn component_hashes(path: &Path) -> io::Result<BTreeMap<String, String>> {
+    let mut hashes = BTreeMap::new();
+    for &name in X86_FILES {
+        hashes.insert(name.to_owned(), hash_file(&path.join(name))?);
+    }
+    if path.join("cache.data").is_file() {
+        hashes.insert("cache.data".into(), hash_file(&path.join("cache.data"))?);
+    }
+    if path.join("x64").is_dir() {
+        for name in wine::HTTPS_MODULES {
+            let name = format!("x64/{name}");
+            hashes.insert(name.clone(), hash_file(&path.join(name))?);
+        }
+    }
+    Ok(hashes)
+}
+
+fn write_manifest(path: &Path, build: i32) -> io::Result<()> {
+    let manifest = Manifest {
+        build,
+        architecture: "x86".into(),
+        files: component_hashes(path)?,
+    };
+    write_file(
+        &path.join("manifest.json"),
+        &serde_json::to_vec_pretty(&manifest)?,
+    )
+}
+
+fn check_manifest(path: &Path, build: i32) -> io::Result<Manifest> {
+    let manifest = read_manifest(path)?;
+    if manifest.build != build || manifest.files != component_hashes(path)? {
+        return Err(invalid("组件文件与构建清单不一致"));
+    }
+    Ok(manifest)
+}
+
+fn sync_component(path: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_component(&entry.path())?;
+        } else {
+            File::open(entry.path())?.sync_all()?;
+        }
+    }
+    File::open(path)?.sync_all()
+}
+
+fn validate_engines(path: &Path, parent: &Path, build: i32) -> io::Result<()> {
+    for engine in [Engine::Tun2Proxy, Engine::LocalProxy] {
+        let name = engine.dll();
+        let hash = hash_file(&path.join(name))?;
+        if wine::engine_build(engine, &hash) != Some(build) {
+            return Err(invalid(&format!("{name} 的构建号或启动 ABI 尚未验证")));
+        }
+    }
+    let scratch = Scratch::new(parent, "probe")?;
+    let client = wine::Client::at(scratch.0.clone(), path.to_owned()).map_err(io::Error::other)?;
+    for engine in [Engine::LocalProxy, Engine::Tun2Proxy] {
+        let report = client.probe_engine(engine);
+        // End the validation prefix's wineserver before dropping the scratch directory.
+        client.stop_probe_server()?;
+        if !report.passed() {
+            return Err(io::Error::other(format!(
+                "{} 自检失败（{}）",
+                engine.dll(),
+                report.detail
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn hash_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("组件文件类型无效"));
+    }
+    let mut hash = openssl::sha::Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let size = std::io::Read::read(&mut file, &mut buffer)?;
+        if size == 0 {
+            break;
+        }
+        hash.update(&buffer[..size]);
+    }
+    Ok(hash
+        .finish()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn write_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+fn invalid(detail: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, detail)
+}
+
+fn private_dir(path: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+fn trusted_dir(path: &Path) -> io::Result<PathBuf> {
+    private_dir(path)?;
+    if !path.symlink_metadata()?.is_dir() {
+        return Err(invalid("组件工作目录必须是普通目录"));
+    }
+    let canonical = path.canonicalize()?;
+    if canonical != path {
+        check_directory_chain(path)?;
+    }
+    check_directory_chain(&canonical)?;
+    Ok(canonical)
+}
+
+fn check_directory_chain(path: &Path) -> io::Result<()> {
+    let uid = unsafe { libc::geteuid() };
+    let ancestors: Vec<_> = path.ancestors().collect();
+    let mut private = false;
+    for ancestor in ancestors.into_iter().rev() {
+        let metadata = ancestor.symlink_metadata()?;
+        let owner = metadata.uid();
+        let mode = metadata.mode();
+        let trusted_owner = owner == 0 || owner == uid;
+        let protected = mode & 0o022 == 0 || (owner == 0 && mode & 0o1000 != 0);
+        let safe = if ancestor == path {
+            metadata.is_dir() && owner == uid && mode & 0o022 == 0
+        } else if metadata.is_symlink() {
+            trusted_owner
+        } else {
+            metadata.is_dir() && (private || (trusted_owner && protected))
+        };
+        if !safe {
+            return Err(invalid(&format!(
+                "组件工作目录权限或所有者不安全（{}）",
+                ancestor.display()
+            )));
+        }
+        private |= metadata.is_dir() && owner == uid && mode & 0o077 == 0;
+    }
+    Ok(())
+}
+
+struct WorkDirs {
+    cache: PathBuf,
+    temp: PathBuf,
+}
+
+fn random_suffix() -> io::Result<String> {
+    let mut random = [0; 16];
+    openssl::rand::rand_bytes(&mut random).map_err(io::Error::other)?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn is_random_suffix(suffix: &str) -> bool {
+    suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+// Call while holding this component store's update lock. The grace period
+// gives bounded installer and probe subprocesses time to exit after a crash.
+fn reclaim(parent: &Path, prefixes: &[&str]) -> io::Result<()> {
+    const GRACE: Duration = Duration::from_secs(600);
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((prefix, suffix)) = name.to_str().and_then(|name| name.split_once('-')) else {
+            continue;
+        };
+        let metadata = entry.path().symlink_metadata()?;
+        if prefixes
+            .iter()
+            .any(|name| prefix.strip_prefix('.') == Some(name))
+            && is_random_suffix(suffix)
+            && metadata.is_dir()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.modified()?.elapsed().is_ok_and(|age| age >= GRACE)
+        {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct Scratch(pub(crate) PathBuf);
+
+impl Scratch {
+    fn new(parent: &Path, name: &str) -> io::Result<Self> {
+        let parent = trusted_dir(parent)?;
+        let path = parent.join(format!(".{name}-{}", random_suffix()?));
+        DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            tracing::warn!(%error, path = %self.0.display(), "组件临时目录清理失败");
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_scratch(name: &str) -> Scratch {
+    let path = std::env::temp_dir().join(format!(".{name}-{}", random_suffix().unwrap()));
+    DirBuilder::new().mode(0o700).create(&path).unwrap();
+    Scratch(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn new_store(root: &Path) -> Components {
+        Components {
+            root: root.to_owned(),
+            override_dir: None,
+            override_build: None,
+            selected: Default::default(),
+            update: Default::default(),
+        }
+    }
+
+    fn fixture_catalog(directory: &Path) -> io::Result<()> {
+        use std::process::{Command, Stdio};
+
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(br#"{"result":200,"array":[],"list_timestamp":"1"}"#)?;
+        let bytes = encoder.finish()?;
+        let mut encrypt = Command::new("openssl")
+            .args([
+                "enc",
+                "-rc2-ecb",
+                "-provider",
+                "legacy",
+                "-K",
+                "75755f6c6f63616c5f63616368655f6b",
+                "-out",
+            ])
+            .arg(directory.join("cache.data"))
+            .stdin(Stdio::piped())
+            .spawn()?;
+        encrypt
+            .stdin
+            .take()
+            .expect("catalog input")
+            .write_all(&bytes)?;
+        assert!(encrypt.wait()?.success());
+        Ok(())
+    }
+
+    fn install_fixture(store: &Components, build: i32, good: bool) -> io::Result<UpdateResult> {
+        store.with_update_lock(|| {
+            store.install(
+                build,
+                |directory| {
+                    for name in X86_FILES {
+                        write_file(
+                            &directory.join(name),
+                            format!("{name} fixture {build}").as_bytes(),
+                        )?;
+                    }
+                    fixture_catalog(directory)
+                },
+                |_| {
+                    if good {
+                        Ok(())
+                    } else {
+                        Err(invalid("fixture engine failed to load"))
+                    }
+                },
+            )
+        })
+    }
+
+    #[test]
+    fn failed_upgrade_and_restart_keep_the_current_build_and_success_pins_old_workers() {
+        let test = test_scratch("uu-components-test");
+        let store = new_store(&test.0);
+        assert!(install_fixture(&store, 5256, true).unwrap().changed);
+        let old = store.require().unwrap();
+        let old_dll = old.directory.join("tun2proxy.dll");
+        let old_hash = hash_file(&old_dll).unwrap();
+
+        assert!(install_fixture(&store, 5263, false).is_err());
+        assert!(!store.version_dir(5263).exists());
+        assert_eq!(
+            store.active_version().unwrap().map(|(build, _)| build),
+            Some(5256)
+        );
+        assert_eq!(new_store(&test.0).require().unwrap().build, 5256);
+        assert_eq!(fs::read_dir(test.0.join("versions")).unwrap().count(), 1);
+        assert_eq!(hash_file(&old_dll).unwrap(), old_hash);
+
+        assert!(install_fixture(&store, 5263, true).unwrap().changed);
+        let new = store.require().unwrap();
+        assert_eq!(new.build, 5263);
+        assert_eq!(new_store(&test.0).require().unwrap().build, 5263);
+        assert_ne!(
+            hash_file(&new.directory.join("tun2proxy.dll")).unwrap(),
+            old_hash
+        );
+        assert_eq!(hash_file(&old_dll).unwrap(), old_hash);
+        for component in [&old, &new] {
+            let mut command = std::process::Command::new("sh");
+            command.args([
+                "-c",
+                "printf '%s ' \"$UU_ENGINE_BUILD\"; cat \"$UU_ENGINE_DIR/tun2proxy.dll\"",
+            ]);
+            component.configure_worker(&mut command);
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!(
+                    "{} tun2proxy.dll fixture {}",
+                    component.build, component.build
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn resumes_a_verified_build_published_before_activation() {
+        let test = test_scratch("uu-components-test");
+        let store = new_store(&test.0);
+        install_fixture(&store, 5256, true).unwrap();
+        install_fixture(&store, 5263, true).unwrap();
+
+        // Put the pointer back at its pre-activation value to recreate the
+        // on-disk state directly after publishing the verified version directory.
+        fs::write(test.0.join("active"), "5256\n").unwrap();
+        let reopened = new_store(&test.0);
+        assert_eq!(reopened.require().unwrap().build, 5256);
+        let recovered = reopened
+            .with_update_lock(|| {
+                reopened.install(
+                    5263,
+                    |_| panic!("verified payload is already published"),
+                    |_| panic!("published payload already passed validation"),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            recovered,
+            UpdateResult {
+                build: 5263,
+                changed: true
+            }
+        );
+        assert_eq!(new_store(&test.0).require().unwrap().build, 5263);
+    }
+
+    #[tokio::test]
+    async fn broken_same_build_keeps_updates_available_and_is_reinstalled() {
+        let test = test_scratch("uu-components-test");
+        let store = new_store(&test.0);
+        install_fixture(&store, 5263, true).unwrap();
+        let broken = store.version_dir(5263);
+        fs::remove_file(broken.join("cache.data")).unwrap();
+        let reopened = new_store(&test.0);
+        let status = status(State((reopened.clone(), Journal::default(), true)))
+            .await
+            .0;
+        assert!(status.managed && status.build.is_none() && status.error.is_some());
+
+        assert!(install_fixture(&reopened, 5263, true).unwrap().changed);
+        let repaired = reopened.require().unwrap();
+        assert_eq!(repaired.build, 5263);
+        assert_ne!(repaired.directory, broken);
+        assert!(broken.is_dir());
+        assert_eq!(
+            new_store(&test.0).require().unwrap().directory,
+            repaired.directory
+        );
+    }
+
+    #[test]
+    fn rejects_catalogless_candidates_and_conflicting_dll_builds() {
+        let test = test_scratch("uu-components-test");
+        let store = new_store(&test.0);
+        install_fixture(&store, 5256, true).unwrap();
+        let missing = store.with_update_lock(|| {
+            store.install(
+                5263,
+                |directory| {
+                    for name in X86_FILES {
+                        write_file(&directory.join(name), b"fixture")?;
+                    }
+                    Ok(())
+                },
+                |_| panic!("catalog must be checked before the Wine probe"),
+            )
+        });
+        assert!(missing.unwrap_err().to_string().contains("游戏目录"));
+        assert_eq!(store.require().unwrap().build, 5256);
+
+        let known = BTreeMap::from([(
+            "tun2proxy.dll".into(),
+            "9605c334181c198a9afb19c6a7ed140559a97404fdfbc5309d48d8e9d5690415".into(),
+        )]);
+        assert!(verify_claimed_build(5256, &known).is_ok());
+        assert!(verify_claimed_build(5263, &known).is_err());
+    }
+
+    #[test]
+    fn rejects_untrusted_scratch_parents_and_reclaims_only_abandoned_work() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let test = test_scratch("uu-components-test");
+        let public = test.0.join("unsafe");
+        private_dir(&public).unwrap();
+        fs::set_permissions(&public, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(Scratch::new(&public, "probe").is_err());
+        let alias = test.0.join("alias");
+        symlink(&test.0, &alias).unwrap();
+        assert!(Scratch::new(&alias, "probe").is_err());
+
+        let store = new_store(&test.0);
+        install_fixture(&store, 5256, true).unwrap();
+        let versions = test.0.join("versions");
+        let new = Scratch::new(&versions, "stage").unwrap();
+        let old = Scratch::new(&versions, "stage").unwrap().0.clone();
+        // Recreate the persistent directory left by a killed process.
+        private_dir(&old).unwrap();
+        File::open(&old)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .unwrap();
+        assert!(!install_fixture(&store, 5256, true).unwrap().changed);
+        assert!(!old.exists());
+        assert!(new.0.exists() && store.version_dir(5256).exists());
+    }
+
+    #[tokio::test]
+    async fn repeated_check_for_the_same_build_uses_one_discovery() {
+        let test = test_scratch("uu-components-test");
+        let store = new_store(&test.0);
+        install_fixture(&store, 5256, true).unwrap();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let first = tokio::spawn({
+            let store = store.clone();
+            let checks = checks.clone();
+            async move {
+                let worker = store.clone();
+                store
+                    .update_with(move || {
+                        checks.fetch_add(1, Ordering::SeqCst);
+                        started.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                        install_fixture(&worker, 5256, true).map_err(|error| error.to_string())
+                    })
+                    .await
+            }
+        });
+        ready.await.unwrap();
+
+        let second = store.update_with(|| panic!("duplicate discovery while checking"));
+        tokio::pin!(second);
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("first check is still running"),
+            _ = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+
+        let result = UpdateResult {
+            build: 5256,
+            changed: false,
+        };
+        assert_eq!(first.await.unwrap().unwrap(), result);
+        assert_eq!(second.await.unwrap(), result);
+        assert_eq!(
+            store
+                .update_with(|| panic!("immediate repeat should use the recent result"))
+                .await
+                .unwrap(),
+            result
+        );
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+    }
+}

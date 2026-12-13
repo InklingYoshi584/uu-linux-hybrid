@@ -1,37 +1,86 @@
 use std::{
-    env,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::PathBuf,
     process::{Command, Stdio},
 };
 
 use uu_linux_hybrid::control::AccountCredential;
 
+use crate::config::{self, CredentialBackend};
+
 const MAX_ENCRYPTED_SIZE: usize = 64 * 1024;
 // Keep the name bound into existing systemd credentials.
 const NAME: &str = "uulinux-account";
+const FILE_HEADER: &[u8; 8] = b"UUcred01";
 
 #[derive(Clone)]
 pub struct Store {
     path: PathBuf,
+    key: Option<PathBuf>,
 }
 
 impl Store {
     pub fn for_user() -> Option<Self> {
-        let directory = env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| {
-                env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .map(|path| path.join(".local/state"))
-            })?;
+        let settings = config::get().ok()?;
+        let key = match settings.credential_backend {
+            CredentialBackend::Systemd => None,
+            CredentialBackend::File => settings.credential_key_path.clone(),
+            CredentialBackend::Disabled => return None,
+        };
         Some(Self {
-            path: directory.join("uulinux/account.cred"),
+            path: settings.credential_path.clone(),
+            key,
         })
+    }
+
+    fn crypt(&self, operation: &str, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        let Some(path) = &self.key else {
+            return systemd_crypt(operation, bytes);
+        };
+        let mut file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.len() != 32
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(io::Error::other(
+                "凭据密钥须为当前用户持有且仅本人可读写的 32 字节文件",
+            ));
+        }
+        let mut key = [0; 32];
+        file.read_exact(&mut key)?;
+        let cipher = openssl::symm::Cipher::aes_256_gcm();
+        let failed = |_| io::Error::other("本地凭据加密或验证失败");
+        if operation == "encrypt" {
+            let mut nonce = [0; 12];
+            let mut tag = [0; 16];
+            openssl::rand::rand_bytes(&mut nonce).map_err(failed)?;
+            let ciphertext = openssl::symm::encrypt_aead(
+                cipher,
+                &key,
+                Some(&nonce),
+                FILE_HEADER,
+                bytes,
+                &mut tag,
+            )
+            .map_err(failed)?;
+            Ok([FILE_HEADER.as_slice(), &nonce, &tag, &ciphertext].concat())
+        } else {
+            let encrypted = bytes
+                .strip_prefix(FILE_HEADER)
+                .ok_or_else(|| io::Error::other("文件凭据格式异常"))?;
+            let (nonce, encrypted) = encrypted
+                .split_at_checked(12)
+                .ok_or_else(|| io::Error::other("文件凭据不完整"))?;
+            let (tag, ciphertext) = encrypted
+                .split_at_checked(16)
+                .ok_or_else(|| io::Error::other("文件凭据不完整"))?;
+            openssl::symm::decrypt_aead(cipher, &key, Some(nonce), FILE_HEADER, ciphertext, tag)
+                .map_err(failed)
+        }
     }
 
     pub fn exists(&self) -> bool {
@@ -49,14 +98,14 @@ impl Store {
                 "保存的账号凭证过大",
             ));
         }
-        let plaintext = crypt("decrypt", &encrypted)?;
+        let plaintext = self.crypt("decrypt", &encrypted)?;
         serde_json::from_slice(&plaintext)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "保存的账号凭证格式异常"))
     }
 
     pub fn save(&self, credential: &AccountCredential) -> io::Result<()> {
         let plaintext = serde_json::to_vec(credential).map_err(io::Error::other)?;
-        let encrypted = crypt("encrypt", &plaintext)?;
+        let encrypted = self.crypt("encrypt", &plaintext)?;
         let directory = self.path.parent().expect("credential path has a directory");
         DirBuilder::new()
             .recursive(true)
@@ -91,7 +140,7 @@ impl Store {
     }
 }
 
-fn crypt(operation: &str, bytes: &[u8]) -> io::Result<Vec<u8>> {
+fn systemd_crypt(operation: &str, bytes: &[u8]) -> io::Result<Vec<u8>> {
     let mut child = Command::new("systemd-creds")
         .args([
             "--user",
@@ -125,12 +174,61 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn portable_credentials_survive_reopen_and_require_the_original_key() {
+        let root = crate::components::test_scratch("credentials");
+        let path = root.0.join("account.cred");
+        let key = root.0.join("key");
+        let credential = serde_json::from_value(
+            serde_json::json!({"phone":"10000000000", "token":"fixture-token"}),
+        )
+        .unwrap();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&key)
+            .unwrap();
+        file.write_all(&[0x14; 32]).unwrap();
+        drop(file);
+        Store {
+            path: path.clone(),
+            key: Some(key.clone()),
+        }
+        .save(&credential)
+        .unwrap();
+
+        let reopened = Store {
+            path: path.clone(),
+            key: Some(key.clone()),
+        };
+        let ciphertext = fs::read(&path).unwrap();
+        assert!(
+            !ciphertext
+                .windows(13)
+                .any(|value| value == b"fixture-token")
+        );
+        assert_eq!(
+            serde_json::to_value(reopened.load().unwrap()).unwrap(),
+            serde_json::to_value(credential).unwrap()
+        );
+        fs::write(&key, [0x41; 32]).unwrap();
+        assert!(reopened.load().is_err());
+        assert_eq!(fs::read(&path).unwrap(), ciphertext);
+        fs::remove_file(&key).unwrap();
+        assert!(reopened.load().is_err());
+        assert_eq!(fs::read(&path).unwrap(), ciphertext);
+    }
+
+    #[test]
     #[ignore = "requires systemd-creds with user-scoped encryption"]
     fn credential_survives_reopen_without_plaintext_on_disk() {
         let test_state =
-            env::temp_dir().join(format!("uulinux-credential-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("uulinux-credential-test-{}", std::process::id()));
         let path = test_state.join("account.cred");
-        let store = Store { path: path.clone() };
+        let store = Store {
+            path: path.clone(),
+            key: None,
+        };
         let dummy = serde_json::json!({"phone":"10000000000", "token":"test-session-value"});
         let credential = serde_json::from_value(dummy.clone()).unwrap();
         store.save(&credential).unwrap();
@@ -140,7 +238,7 @@ mod tests {
         );
         let contents = fs::read(&path).unwrap();
         assert!(!contents.windows(18).any(|w| w == b"test-session-value"));
-        let reopened = Store { path };
+        let reopened = Store { path, key: None };
         assert_eq!(
             serde_json::to_value(reopened.load().unwrap()).unwrap(),
             dummy

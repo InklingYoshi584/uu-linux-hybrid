@@ -4,7 +4,6 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -15,12 +14,11 @@ use uu_linux_hybrid::{
     control::{MAX_ROUTE_RULE_BYTES, RouteGrant},
 };
 
-const SOURCE: &str = "../UU/5256";
 const MODULES: &[&str] = &["uu_fp.dll", "uu_dp.dll", "msvcp140.dll", "vcruntime140.dll"];
 const LOADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe.exe"));
 const TUN_ADAPTER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uu-linux-hybrid-wintun.dll"));
 const HTTPS_LOADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/https.exe"));
-const HTTPS_MODULES: &[&str] = &[
+pub(crate) const HTTPS_MODULES: &[&str] = &[
     "uu_neths_helper.exe",
     "sentry_x64.dll",
     "msvcp140.dll",
@@ -28,8 +26,6 @@ const HTTPS_MODULES: &[&str] = &[
     "vcruntime140_1.dll",
 ];
 const HTTPS_MAPPING_SIZE: usize = 16_384;
-
-pub type Shared = Arc<Mutex<Client>>;
 
 pub struct HttpsProcess {
     child: Child,
@@ -141,20 +137,17 @@ impl Drop for RouteProbe {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        let _ = Command::new("timeout")
-            .args(["2s", "wineserver", "-k"])
-            .env("WINEPREFIX", &self.prefix)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = stop_server(&self.prefix);
     }
 }
 
 const LIVE_ROUTE_DIR: &str = "steam-route";
 
 pub fn reap_abandoned_route() {
-    let Ok(client) = Client::new() else { return };
-    let directory = client.root.join(LIVE_ROUTE_DIR);
+    let Ok(settings) = crate::config::get() else {
+        return;
+    };
+    let directory = settings.wine_runtime_dir.join(LIVE_ROUTE_DIR);
     let Ok(lock) = OpenOptions::new()
         .write(true)
         .open(directory.join("probe.lock"))
@@ -164,34 +157,51 @@ pub fn reap_abandoned_route() {
     if lock.try_lock().is_err() {
         return;
     }
-    let prefix = directory.join("prefix");
-    if prefix.is_dir() {
-        let _ = Command::new("timeout")
-            .args(["3s", "wineserver", "-k"])
-            .env("WINEPREFIX", &prefix)
-            .output();
-        let _ = Command::new("timeout")
-            .args(["4s", "wineserver", "-w"])
-            .env("WINEPREFIX", &prefix)
-            .output();
+    let _ = stop_server(&directory.join("prefix"));
+}
+
+fn stop_server(prefix: &std::path::Path) -> io::Result<()> {
+    if !prefix.is_dir() {
+        return Ok(());
     }
+    let server = &crate::config::get()?.wineserver;
+    let control = |operation| {
+        Command::new("timeout")
+            .arg("5s")
+            .arg(server)
+            .arg(operation)
+            .env("WINEPREFIX", prefix)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    let _ = control("-k")?;
+    if !control("-w")?.success() {
+        return Err(io::Error::other("未能结束 Wine 服务"));
+    }
+    Ok(())
 }
 
 impl Client {
     pub fn new() -> Result<Self, String> {
-        let root = std::env::current_dir()
-            .map_err(|error| error.to_string())?
-            .join(".uulinux")
-            .join("engine");
+        let settings = crate::config::get().map_err(|error| error.to_string())?;
+        let source = crate::components::Components::configured()
+            .and_then(|components| components.probe_source())
+            .map_err(|error| error.to_string())?;
+        Self::at(settings.wine_runtime_dir.clone(), source)
+    }
+
+    pub fn at(root: PathBuf, source: PathBuf) -> Result<Self, String> {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&root)
             .map_err(|error| error.to_string())?;
-        let source = std::env::var_os("UU_ENGINE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(SOURCE));
         Ok(Self { root, source })
+    }
+
+    pub fn stop_probe_server(&self) -> io::Result<()> {
+        stop_server(&self.root.join("prefix"))
     }
 
     pub fn source(&self) -> &Path {
@@ -266,7 +276,9 @@ impl Client {
         }
         let loader = directory.join("https.exe");
         fs::write(&loader, HTTPS_LOADER)?;
-        let child = Command::new("wine")
+        let settings = crate::config::get()?;
+        let child = Command::new(&settings.wine)
+            .env("WINESERVER", &settings.wineserver)
             .arg(loader)
             .current_dir(&directory)
             .env("WINEPREFIX", directory.join("prefix"))
@@ -303,8 +315,11 @@ impl Client {
             "--map-current-user",
             "--net",
             "--",
-            "wine",
         ]);
+        let settings = crate::config::get().map_err(|error| error.to_string())?;
+        command
+            .arg(&settings.wine)
+            .env("WINESERVER", &settings.wineserver);
         configure_probe(&mut command, &self.root, &loader, engine);
         if start_fixture {
             command.arg("start_fixture");
@@ -334,25 +349,12 @@ impl Client {
         let (lock, loader) = self.prepare_probe(&directory, engine, true)?;
         fs::write(directory.join("uu-linux-hybrid-wintun.dll"), TUN_ADAPTER)
             .map_err(|error| error.to_string())?;
-        // Wine connects to the existing server for a prefix even across network namespaces.
+        // Wine can reconnect to an existing server across network namespaces.
         let prefix = directory.join("prefix");
-        if prefix.is_dir() {
-            let _ = Command::new("wineserver")
-                .arg("-k")
-                .env("WINEPREFIX", &prefix)
-                .output()
-                .map_err(|error| error.to_string())?;
-            if !Command::new("timeout")
-                .args(["4s", "wineserver", "-w"])
-                .env("WINEPREFIX", &prefix)
-                .status()
-                .map_err(|error| error.to_string())?
-                .success()
-            {
-                return Err("未能结束上次隔离网络中的 Wine 服务".into());
-            }
-        }
-        let mut command = Command::new("wine");
+        stop_server(&prefix).map_err(|error| error.to_string())?;
+        let settings = crate::config::get().map_err(|error| error.to_string())?;
+        let mut command = Command::new(&settings.wine);
+        command.env("WINESERVER", &settings.wineserver);
         configure_probe(&mut command, &directory, &loader, engine);
         let log = OpenOptions::new()
             .read(true)
@@ -416,24 +418,7 @@ impl Client {
             let image = fs::read(self.source.join(module))
                 .map_err(|error| format!("读取 {module} 失败（{error}）"))?;
             if start_fixture && module == engine.dll() {
-                let hash = openssl::sha::sha256(&image)
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
-                let supported = match engine {
-                    Engine::LocalProxy => {
-                        hash == "9564b78e97af68005f72e5e866c6db4fadf4bbb027aae54d96e1edba874e5a7e"
-                    }
-                    // The 5263 route DLL differs only in PE signing and build metadata.
-                    Engine::Tun2Proxy => matches!(
-                        hash.as_str(),
-                        "9605c334181c198a9afb19c6a7ed140559a97404fdfbc5309d48d8e9d5690415"
-                            | "e2135afc7017441b4481265d6f5c5fbcc935368bd488c8179349194ed31f6427"
-                    ),
-                };
-                if !supported {
-                    return Err(format!("{module} 的版本校验失败。"));
-                }
+                check_start_abi(engine, &image)?;
             }
             fs::write(directory.join(module), image)
                 .map_err(|error| format!("写入 {module} 失败（{error}）"))?;
@@ -489,6 +474,39 @@ impl Client {
             detail,
         })
     }
+}
+
+pub(crate) fn engine_build(engine: Engine, hash: &str) -> Option<i32> {
+    match (engine, hash) {
+        (
+            Engine::LocalProxy,
+            "9564b78e97af68005f72e5e866c6db4fadf4bbb027aae54d96e1edba874e5a7e",
+        )
+        | (Engine::Tun2Proxy, "9605c334181c198a9afb19c6a7ed140559a97404fdfbc5309d48d8e9d5690415") => {
+            Some(5256)
+        }
+        (
+            Engine::LocalProxy,
+            "95d7db7a8f607c1d49fbb7347378628fd36670f8fb2777fe5f31c09e65f4bec6",
+        )
+        | (Engine::Tun2Proxy, "e2135afc7017441b4481265d6f5c5fbcc935368bd488c8179349194ed31f6427") => {
+            Some(5263)
+        }
+        _ => None,
+    }
+}
+
+fn check_start_abi(engine: Engine, image: &[u8]) -> Result<(), String> {
+    let hash: String = openssl::sha::sha256(image)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let build = engine_build(engine, &hash);
+    // Only the 5256 process-mode startup fixture has been verified.
+    if build.is_none() || (engine == Engine::LocalProxy && build != Some(5256)) {
+        return Err(format!("{} 的启动 ABI 尚未验证。", engine.dll()));
+    }
+    Ok(())
 }
 
 fn write_route_grant(output: &mut impl Write, grant: &RouteGrant) -> io::Result<()> {

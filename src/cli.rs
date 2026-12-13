@@ -8,6 +8,12 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn run(command: &OsStr, mut args: impl Iterator<Item = OsString>) -> Result {
     match (command.to_str(), args.next(), args.next()) {
+        (Some("--install-components"), Some(directory), None) => {
+            let result = crate::components::Components::configured()?
+                .install_local(std::path::Path::new(&directory))?;
+            println!("{}", serde_json::to_string(&result)?);
+            Ok(())
+        }
         (Some("--check-https-engine"), None, None) => https_fixture::run(),
         (Some("--https-engine-fixture"), Some(parent), None) => {
             https_fixture::in_namespace(&parent)
@@ -75,17 +81,29 @@ pub fn run(command: &OsStr, mut args: impl Iterator<Item = OsString>) -> Result 
             Ok(())
         }
         (Some("--check-login-hello"), None, None) => {
-            control::check_hello()?;
+            control::check_hello(
+                crate::components::Components::configured()?
+                    .require()?
+                    .build,
+            )?;
             println!("收到并解密握手应答，正文 16 字节。");
             Ok(())
         }
         (Some("--check-login-heartbeat"), None, None) => {
-            control::check_heartbeat()?;
+            control::check_heartbeat(
+                crate::components::Components::configured()?
+                    .require()?
+                    .build,
+            )?;
             println!("已在同一控制连接上验证两条会话心跳。");
             Ok(())
         }
         (Some("--check-login-guest"), None, None) => {
-            let result = control::check_guest_login_session()?;
+            let result = control::check_guest_login_session(
+                crate::components::Components::configured()?
+                    .require()?
+                    .build,
+            )?;
             println!("网易访客会话初始化结果 {result}");
             Ok(())
         }

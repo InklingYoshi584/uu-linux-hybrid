@@ -16,7 +16,7 @@ fn detects_a_closed_idle_connection() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (peer, _) = listener.accept().unwrap();
-    let session = Session::from_key(stream, [0; 16]);
+    let session = Session::from_key(stream, [0; 16], 5263);
     assert!(session.is_open());
 
     peer.shutdown(Shutdown::Write).unwrap();
@@ -336,7 +336,7 @@ fn queries_two_games_on_one_restored_stream() {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    let mut session = Session::from_key(stream, key);
+    let mut session = Session::from_key(stream, key, 5263);
     let device = DeviceIdentity {
         mac: "02-00-00-00-00-01".into(),
         machine: "test-machine".into(),
@@ -584,7 +584,7 @@ fn assert_older_profile_is_refreshed(browse_another_game: bool) {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     let mut control = GameControl {
-        session: Some(Session::from_key(stream, key)),
+        session: Some(Session::from_key(stream, key, 5263)),
         latest_profile_id: None,
         node_channel: Some("new-session-channel".into()),
         login_id: "10000000000".into(),
@@ -690,7 +690,7 @@ fn verifies_code_on_the_same_stream_with_the_next_context() {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    let mut session = Session::from_key(stream, key);
+    let mut session = Session::from_key(stream, key, 5263);
     let sent: ServiceReply = session
         .request(0x10002, serde_json::json!({"id":"10000000000","type":0}))
         .unwrap();
@@ -723,7 +723,7 @@ impl<R: Read> Read for OneByte<R> {
 fn hello_packet_is_framed_without_an_account_or_request_context() {
     let modulus = [0xa7; 64];
     for suffix in [&[][..], &[99; 10][..], &[0; 59][..]] {
-        let hello = hello_packet(&modulus, suffix).unwrap();
+        let hello = hello_packet(&modulus, suffix, 5263).unwrap();
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &hello.encode_to_vec()).unwrap();
         let payload = read_frame(&mut Cursor::new(bytes), 256).unwrap();
@@ -737,7 +737,7 @@ fn hello_packet_is_framed_without_an_account_or_request_context() {
         assert_eq!(&body[65..], suffix);
     }
     for invalid in [&[0; 9][..], &[0; 60][..], &[100; 10][..]] {
-        assert!(hello_packet(&modulus, invalid).is_err());
+        assert!(hello_packet(&modulus, invalid, 5263).is_err());
     }
 }
 
@@ -824,4 +824,71 @@ fn rejects_truncation_and_oversized_lengths() {
             .kind(),
         io::ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn simultaneous_control_connections_keep_their_own_builds() {
+    use openssl::{
+        bn::BigNum,
+        rsa::{Padding, Rsa},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve = move || {
+        let mut workers = Vec::new();
+        for build in [5256, 5263] {
+            let (mut peer, _) = listener.accept().unwrap();
+            workers.push(std::thread::spawn(move || {
+                peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let hello = Packet::decode(read_frame(&mut peer, 256).unwrap().as_slice()).unwrap();
+                assert_eq!((hello.command, hello.version), (1, Some(build)));
+                let modulus = BigNum::from_slice(&hello.body.unwrap()[1..65]).unwrap();
+                let public_key =
+                    Rsa::from_public_components(modulus, BigNum::from_u32(65537).unwrap()).unwrap();
+                let key = [0x71; 16];
+                let mut encrypted = vec![0; public_key.size() as usize];
+                public_key
+                    .public_encrypt(&key, &mut encrypted, Padding::PKCS1)
+                    .unwrap();
+                let reply = Packet {
+                    command: 1,
+                    body: Some(encrypted),
+                    ..Packet::default()
+                };
+                write_frame(&mut peer, &reply.encode_to_vec()).unwrap();
+
+                let mut send = Rc4::<U16>::new(&key.into());
+                for context in 0..2 {
+                    let request =
+                        Packet::decode(read_frame(&mut peer, 256).unwrap().as_slice()).unwrap();
+                    assert_eq!(
+                        (request.command, request.context, request.version),
+                        (0x10003, Some(context), Some(build))
+                    );
+                    let mut body = b"{\"result\":200}".to_vec();
+                    send.apply_keystream(&mut body);
+                    let reply = Packet {
+                        body: Some(body),
+                        reserve: None,
+                        ..request
+                    };
+                    write_frame(&mut peer, &reply.encode_to_vec()).unwrap();
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    };
+    let server = std::thread::spawn(serve);
+    let mut first = Session::open(TcpStream::connect(addr).unwrap(), 5256).unwrap();
+    let mut second = Session::open(TcpStream::connect(addr).unwrap(), 5263).unwrap();
+    for _ in 0..2 {
+        for session in [&mut first, &mut second] {
+            let reply: ServiceReply = session.request(0x10003, serde_json::json!({})).unwrap();
+            assert_eq!(reply.result, 200);
+        }
+    }
+    server.join().unwrap();
 }

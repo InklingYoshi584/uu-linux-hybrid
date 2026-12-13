@@ -51,13 +51,16 @@ installer_hash=$(sha256sum "$work/setup.exe" | cut -d ' ' -f 1)
 installer_version=$(sed -n 's/^FileVersion: \([0-9.]*\)$/\1/p' "$work/installer.txt")
 [[ -n "$installer_version" ]] || { echo "Installer has no PE file version." >&2; exit 1; }
 
+export UU_WINE=$(command -v "${UU_WINE:-wine}")
+export UU_WINESERVER=$(command -v "${UU_WINESERVER:-wineserver}")
 echo "Installing build $build into a temporary 32-bit Wine prefix."
 installer_exit=0
 env -u DISPLAY -u WAYLAND_DISPLAY WINEPREFIX="$work/install-prefix" WINEARCH=win32 \
-    WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml=' \
+    WINESERVER="$UU_WINESERVER" WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml=' \
     timeout -k 5s 120s unshare -Urn bash -c '
-        trap "wineserver -k 2>/dev/null || true; timeout 5s wineserver -w || true" EXIT
-        wine "$1" /silent /install_path "C:\UUInstall"
+        cleanup() { "$UU_WINESERVER" -k 2>/dev/null || true; timeout 5s "$UU_WINESERVER" -w || true; }
+        trap cleanup EXIT
+        "$UU_WINE" "$1" /silent /install_path "C:\UUInstall"
     ' bash "$work/setup.exe" || installer_exit=$?
 case "$installer_exit" in
     0) ;;
@@ -82,7 +85,7 @@ mkdir "$work/probe"
 (
     cd "$work/probe"
     unset DISPLAY WAYLAND_DISPLAY
-    export UU_ENGINE_DIR="$components" WINEARCH=win32
+    export UU_ENGINE_DIR="$components" UU_WINE_RUNTIME_DIR="$work/probe/runtime" WINEARCH=win32
     "$client" --check-engine-mode 4
     "$client" --check-engine-mode 8
 )

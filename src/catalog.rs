@@ -81,15 +81,16 @@ pub fn load(source: &Path) -> io::Result<Arc<Catalog>> {
     Catalog::read(&source.join("cache.data")).map(Arc::new)
 }
 
-pub fn routes<S: Clone + Send + Sync + 'static>(catalog: Option<Arc<Catalog>>) -> Router<S> {
-    let search = catalog.clone();
+pub fn routes<S: Clone + Send + Sync + 'static>(
+    components: crate::components::Components,
+) -> Router<S> {
+    let search = components.clone();
 
     Router::new()
         .route(
             "/api/catalog",
             get(move |Query(filters): Query<Filters>| async move {
-                let catalog =
-                    search.ok_or((StatusCode::SERVICE_UNAVAILABLE, "暂无官方目录快照。"))?;
+                let catalog = current_catalog(&search)?;
                 if filters.q.chars().count() > 80 {
                     return Err((StatusCode::BAD_REQUEST, "搜索词过长。"));
                 }
@@ -99,14 +100,23 @@ pub fn routes<S: Clone + Send + Sync + 'static>(catalog: Option<Arc<Catalog>>) -
         .route(
             "/api/catalog/{id}",
             get(move |RoutePath(id): RoutePath<String>| async move {
-                let catalog =
-                    catalog.ok_or((StatusCode::SERVICE_UNAVAILABLE, "暂无官方目录快照。"))?;
+                let catalog = current_catalog(&components)?;
                 let game = catalog
                     .game(&id)
                     .ok_or((StatusCode::NOT_FOUND, "目录中没有这款游戏。"))?;
                 Ok::<_, (StatusCode, &str)>(Json(game).into_response())
             }),
         )
+}
+
+fn current_catalog(
+    components: &crate::components::Components,
+) -> Result<Arc<Catalog>, (StatusCode, &'static str)> {
+    components
+        .require()
+        .ok()
+        .and_then(|component| component.catalog.clone())
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "暂无官方目录快照。"))
 }
 
 impl Catalog {

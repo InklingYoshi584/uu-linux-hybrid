@@ -125,6 +125,26 @@ impl Journal {
         }
     }
 
+    pub fn refresh_check(&self, key: &'static str, result: Step, started: Instant) {
+        let mut history = self.0.lock().unwrap();
+        if history
+            .checks
+            .get(key)
+            .is_none_or(|check| check.result != result)
+        {
+            history.checks.insert(
+                key,
+                Check {
+                    key,
+                    checked_at: now(),
+                    elapsed_ms: started.elapsed().as_millis(),
+                    result,
+                    steps: vec![],
+                },
+            );
+        }
+    }
+
     pub fn begin(
         &self,
         source: &'static str,

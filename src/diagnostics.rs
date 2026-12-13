@@ -1,5 +1,10 @@
 use std::{
-    io, os::unix::fs::PermissionsExt, path::Path, process::Command, sync::Arc, time::Instant,
+    io,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use axum::{
@@ -12,23 +17,25 @@ use tokio::sync::{Semaphore, TryAcquireError};
 use uu_linux_hybrid::acceleration::Engine;
 
 use crate::{
+    components::Components,
     journal::{Journal, Operation, Outcome, Step},
     tun::{self, OfflineCheck},
-    wine::{Probe, Shared},
+    wine::{Client, Probe},
 };
 
 type ApiError = (StatusCode, &'static str);
 
 #[derive(Clone)]
 struct Diagnostics {
-    engine: Shared,
+    components: Components,
+    engine: Arc<Mutex<()>>,
     journal: Journal,
     direct_check: Arc<Semaphore>,
     account_enabled: bool,
 }
 
 pub fn routes<S: Clone + Send + Sync + 'static>(
-    engine: Shared,
+    components: Components,
     journal: Journal,
     account_enabled: bool,
 ) -> Router<S> {
@@ -39,7 +46,8 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         .route("/api/diagnostics/steam-community", post(steam))
         .route("/api/diagnostics/route-bridge", post(route_bridge))
         .with_state(Diagnostics {
-            engine,
+            components,
+            engine: Default::default(),
             journal,
             direct_check: Arc::new(Semaphore::new(1)),
             account_enabled,
@@ -47,6 +55,9 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
 }
 
 async fn snapshot(State(state): State<Diagnostics>) -> Json<crate::journal::Snapshot> {
+    let started = Instant::now();
+    let step = catalog_check(&state.components.current());
+    state.journal.refresh_check("catalog", step, started);
     Json(state.journal.snapshot())
 }
 
@@ -73,12 +84,20 @@ async fn probe(
 ) -> Result<StatusCode, ApiError> {
     tokio::task::spawn_blocking(move || {
         let op = state.journal.begin("网页", "自检", "离线自检");
-        let Ok(client) = state.engine.try_lock() else {
+        let Ok(_busy) = state.engine.try_lock() else {
             let reason = "网络引擎正忙，请在当前操作结束后重试。";
             op.finish(Outcome::Failed, reason);
             return Err((StatusCode::CONFLICT, reason));
         };
 
+        let source = state
+            .components
+            .probe_source()
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "组件目录不可用。"))?;
+        let settings = crate::config::get()
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "运行配置不可用。"))?;
+        let client = Client::at(settings.wine_runtime_dir.clone(), source)
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Wine 运行目录不可用。"))?;
         let mut failed = 0;
         let mut skipped = 0;
         if check_environment {
@@ -151,10 +170,38 @@ async fn route_bridge(State(state): State<Diagnostics>) -> Result<StatusCode, Ap
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "路由桥接检测任务异常。"))?
 }
 
+pub fn catalog_check(component: &io::Result<Option<Arc<crate::components::Component>>>) -> Step {
+    const NAME: &str = "本地游戏目录";
+    match component {
+        Ok(Some(item)) => match &item.catalog {
+            Some(catalog) => Step::new(
+                NAME,
+                Outcome::Passed,
+                format!("构建 {} · 已载入 {} 款游戏。", item.build, catalog.len()),
+            ),
+            None => Step::new(NAME, Outcome::Skipped, "指定的开发样本暂无可用游戏目录。"),
+        },
+        Ok(None) => Step::new(NAME, Outcome::Skipped, "暂无可用的官方 cache.data。"),
+        Err(error) => Step::new(
+            NAME,
+            Outcome::Failed,
+            format!("当前组件不可用（{}）。", error_detail(error)),
+        ),
+    }
+}
+
 fn saved_session(enabled: bool) -> Step {
     const NAME: &str = "本地加密会话";
     if !enabled {
         return Step::new(NAME, Outcome::Skipped, "本次启动未启用账号控制接口。");
+    }
+    if crate::config::get().is_ok_and(|settings| {
+        matches!(
+            settings.credential_backend,
+            crate::config::CredentialBackend::Disabled
+        )
+    }) {
+        return Step::new(NAME, Outcome::Skipped, "已关闭本地凭据存储。");
     }
     let Some(store) = crate::credentials::Store::for_user() else {
         return Step::new(NAME, Outcome::Failed, "无法定位用户状态目录。");
@@ -188,7 +235,6 @@ pub(crate) fn host_authorization() -> Step {
 pub fn environment(op: &Operation, source: &Path) -> bool {
     let started = Instant::now();
     let mut steps = [
-        "wine",
         "unshare",
         "timeout",
         "ip",
@@ -206,6 +252,15 @@ pub fn environment(op: &Operation, source: &Path) -> bool {
         )
     })
     .to_vec();
+    if let Ok(settings) = crate::config::get() {
+        for (label, executable) in [
+            ("wine", &settings.wine),
+            ("wineserver", &settings.wineserver),
+        ] {
+            let name = executable.display().to_string();
+            steps.push(Step::new(label, outcome(command_available(&name)), name));
+        }
+    }
     for module in [
         "local_proxy.dll",
         "tun2proxy.dll",

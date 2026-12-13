@@ -322,6 +322,10 @@ pub(crate) fn routing_node(profile: &Profile, index: usize) -> io::Result<(Ipv4A
 }
 
 impl GameControl {
+    pub fn build(&self) -> Option<i32> {
+        self.session.as_ref().map(|session| session.build)
+    }
+
     pub fn membership(&self) -> Option<Membership> {
         self.membership
     }
@@ -627,9 +631,9 @@ impl AccountCredential {
         Ok(())
     }
 
-    pub fn restore(&mut self) -> io::Result<Result<(GameControl, bool), u16>> {
+    pub fn restore(&mut self, build: i32) -> io::Result<Result<(GameControl, bool), u16>> {
         self.validate()?;
-        let mut session = Session::connect()?;
+        let mut session = Session::connect(build)?;
         let device = DeviceIdentity::for_ip(session.local_addr()?.ip())?;
         let reply = self.restore_on(&mut session, &device)?;
         if reply.result != 200 {
@@ -731,11 +735,11 @@ fn valid_phone(phone: &str) -> bool {
     phone.len() == 11 && phone.starts_with('1') && phone.bytes().all(|c| c.is_ascii_digit())
 }
 
-pub fn send_login_sms(phone: String) -> Result<(u16, Option<SmsChallenge>), SmsError> {
+pub fn send_login_sms(phone: String, build: i32) -> Result<(u16, Option<SmsChallenge>), SmsError> {
     if !valid_phone(&phone) {
         return Err(SmsError::InvalidPhone);
     }
-    let mut session = Session::connect().map_err(SmsError::Prepare)?;
+    let mut session = Session::connect(build).map_err(SmsError::Prepare)?;
     let (result, device) = session.initialize_guest().map_err(SmsError::Prepare)?;
     if result != 200 {
         return Err(SmsError::GuestRejected(result));
@@ -751,16 +755,16 @@ pub fn send_login_sms(phone: String) -> Result<(u16, Option<SmsChallenge>), SmsE
     Ok((reply.result, challenge))
 }
 
-pub fn check_guest_login_session() -> io::Result<u16> {
-    Session::connect()?
+pub fn check_guest_login_session(build: i32) -> io::Result<u16> {
+    Session::connect(build)?
         .initialize_guest()
         .map(|(result, _)| result)
 }
 
 /// Verify the legacy stream with the command-2 heartbeat. This diagnostic
 /// carries no account data and tests interoperability, not peer authentication.
-pub fn check_heartbeat() -> io::Result<()> {
-    let mut session = Session::connect()?;
+pub fn check_heartbeat(build: i32) -> io::Result<()> {
+    let mut session = Session::connect(build)?;
     let elapsed = std::fs::read_to_string("/proc/uptime")?;
     let uptime = elapsed
         .split_whitespace()

@@ -12,7 +12,6 @@ use rc4::{KeyInit, Rc4, StreamCipher, consts::U16};
 use serde::Deserialize;
 
 pub(super) const MAX_LOGIN_REPLY: usize = 64 * 1024;
-const CONTROL_VERSION: i32 = 5263;
 const MAX_CONFIG_REPLY: usize = 0x00ff_ffff;
 const MAX_DECOMPRESSED_REPLY: usize = 20 * 1024 * 1024;
 
@@ -91,7 +90,7 @@ pub(super) fn hello_public_key_5256(modulus_be: &[u8; 64]) -> [u8; 65] {
 
 /// Assemble the pre-login hello. The caller supplies the public
 /// modulus and the suffix produced for the selected connection configuration.
-pub(super) fn hello_packet(modulus_be: &[u8; 64], suffix: &[u8]) -> io::Result<Packet> {
+pub(super) fn hello_packet(modulus_be: &[u8; 64], suffix: &[u8], build: i32) -> io::Result<Packet> {
     if !suffix.is_empty()
         && (!(10..=59).contains(&suffix.len()) || suffix.iter().any(|&byte| byte >= 100))
     {
@@ -105,7 +104,7 @@ pub(super) fn hello_packet(modulus_be: &[u8; 64], suffix: &[u8]) -> io::Result<P
     Ok(Packet {
         command: 1,
         reserve: Some(0),
-        version: Some(CONTROL_VERSION),
+        version: Some(build),
         body: Some(body),
         ..Packet::default()
     })
@@ -113,7 +112,7 @@ pub(super) fn hello_packet(modulus_be: &[u8; 64], suffix: &[u8]) -> io::Result<P
 
 /// Exchange a pre-login hello on a newly connected control stream. The caller
 /// owns the returned session material and must never include it in diagnostics.
-fn exchange_hello(stream: &mut TcpStream) -> io::Result<[u8; 16]> {
+fn exchange_hello(stream: &mut TcpStream, build: i32) -> io::Result<[u8; 16]> {
     use openssl::rsa::{Padding, Rsa};
 
     let key = Rsa::generate(512).map_err(io::Error::other)?;
@@ -131,7 +130,7 @@ fn exchange_hello(stream: &mut TcpStream) -> io::Result<[u8; 16]> {
     for byte in &mut padding[..length] {
         *byte %= 100;
     }
-    let request = hello_packet(&modulus, &padding[..length])?;
+    let request = hello_packet(&modulus, &padding[..length], build)?;
     stream.set_write_timeout(Some(Duration::from_secs(6)))?;
     stream.set_read_timeout(Some(Duration::from_secs(6)))?;
     write_frame(stream, &request.encode_to_vec())?;
@@ -149,9 +148,9 @@ fn exchange_hello(stream: &mut TcpStream) -> io::Result<[u8; 16]> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "握手会话密钥长度异常"))
 }
 
-pub fn check_hello() -> io::Result<()> {
+pub fn check_hello(build: i32) -> io::Result<()> {
     let mut stream = connect()?;
-    exchange_hello(&mut stream)?;
+    exchange_hello(&mut stream, build)?;
     Ok(())
 }
 
@@ -160,21 +159,26 @@ pub(super) struct Session {
     send: Rc4<U16>,
     receive: Rc4<U16>,
     next_context: i32,
+    pub(super) build: i32,
 }
 
 impl Session {
-    pub(super) fn connect() -> io::Result<Self> {
-        let mut stream = connect()?;
-        let key = exchange_hello(&mut stream)?;
-        Ok(Self::from_key(stream, key))
+    pub(super) fn connect(build: i32) -> io::Result<Self> {
+        Self::open(connect()?, build)
     }
 
-    pub(super) fn from_key(stream: TcpStream, key: [u8; 16]) -> Self {
+    pub(super) fn open(mut stream: TcpStream, build: i32) -> io::Result<Self> {
+        let key = exchange_hello(&mut stream, build)?;
+        Ok(Self::from_key(stream, key, build))
+    }
+
+    pub(super) fn from_key(stream: TcpStream, key: [u8; 16], build: i32) -> Self {
         Self {
             stream,
             send: Rc4::new(&key.into()),
             receive: Rc4::new(&key.into()),
             next_context: 0,
+            build,
         }
     }
 
@@ -222,7 +226,7 @@ impl Session {
             command,
             context,
             reserve: Some(0),
-            version: Some(CONTROL_VERSION),
+            version: Some(self.build),
             body: Some(body),
             ..Packet::default()
         };

@@ -80,14 +80,14 @@ pub(crate) async fn local_only(
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    host.split_once(':').is_some_and(|(name, port)| {
-        matches!(name, "localhost" | "127.0.0.1")
-            && port.bytes().all(|byte| byte.is_ascii_digit())
-            && port.parse::<u16>().is_ok_and(|port| port > 0)
-    })
+    host.parse::<std::net::SocketAddr>()
+        .is_ok_and(|addr| addr.port() > 0 && addr.ip().is_loopback())
+        || host
+            .strip_prefix("localhost:")
+            .is_some_and(|port| port.parse::<std::num::NonZeroU16>().is_ok())
 }
 
 fn is_lan_host(host: &str) -> bool {
     host.parse::<std::net::SocketAddrV4>()
-        .is_ok_and(|addr| addr.port() == 8787 && addr.ip().is_private())
+        .is_ok_and(|addr| addr.port() > 0 && addr.ip().is_private())
 }

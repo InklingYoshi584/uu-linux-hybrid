@@ -2,6 +2,8 @@ mod account;
 mod catalog;
 mod chromium_probe;
 mod cli;
+mod components;
+mod config;
 mod credentials;
 mod diagnostics;
 mod engine_run;
@@ -16,10 +18,7 @@ mod web;
 mod wine;
 
 use axum::{Router, middleware};
-use std::{
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::time::Instant;
 
 use journal::{Journal, Outcome, Step};
 
@@ -45,16 +44,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let journal = Journal::default();
     let startup = journal.begin("服务", "启动与配置", "启动控制端");
-    let lan_test = std::env::var("UU_LAN_TEST").as_deref() == Ok("1");
-    let sms_test = !lan_test && std::env::var("UU_SMS_TEST").as_deref() == Ok("1");
-    let address = if lan_test {
-        "0.0.0.0:8787".parse::<std::net::SocketAddr>()?
-    } else {
-        let port = std::env::var("UU_LOCAL_PORT")
-            .map(|value| value.parse::<std::num::NonZeroU16>())
-            .unwrap_or_else(|_| Ok(std::num::NonZeroU16::new(8787).unwrap()))?;
-        std::net::SocketAddr::from(([127, 0, 0, 1], port.get()))
-    };
+    let settings = config::get()?;
+    let components = components::Components::configured()?;
+    let address = settings.listen;
+    let sms_test = settings.sms_test;
     let listener = match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -66,49 +59,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     startup.step(Step::new("网页监听", Outcome::Passed, address.to_string()));
-    let client = match wine::Client::new() {
-        Ok(client) => client,
+    let component = components.current();
+    let catalog_result = diagnostics::catalog_check(&component);
+    let component = match component {
+        Ok(component) => component,
         Err(error) => {
-            startup.finish(Outcome::Failed, format!("初始化引擎目录失败（{error}）。"));
-            return Err(error.into());
+            startup.step(Step::new(
+                "官方组件配置",
+                Outcome::Failed,
+                error.to_string(),
+            ));
+            None
         }
     };
+    let source = components
+        .probe_source()
+        .unwrap_or_else(|_| settings.components_dir.join("versions"));
     startup.step(Step::new(
         "官方组件配置",
-        Outcome::Passed,
-        if std::env::var_os("UU_ENGINE_DIR").is_some() {
-            "使用 UU_ENGINE_DIR 指定的目录"
+        if component.is_some() {
+            Outcome::Passed
         } else {
-            "使用默认官方组件目录"
+            Outcome::Skipped
         },
+        component.as_ref().map_or_else(
+            || "请下载官方组件".into(),
+            |item| format!("构建 {}", item.build),
+        ),
     ));
-    let environment_ready = diagnostics::environment(&startup, client.source());
+    let environment_ready = diagnostics::environment(&startup, &source);
     startup.check(
         "host_authorization",
         Instant::now(),
         diagnostics::host_authorization(),
         vec![],
     );
-    let catalog_check = Instant::now();
-    let official_catalog = catalog::load(client.source());
-    let catalog_ready = official_catalog.is_ok();
-    let catalog_result = match &official_catalog {
-        Ok(catalog) => Step::new(
-            "本地游戏目录",
-            Outcome::Passed,
-            format!("已载入 {} 款游戏。", catalog.len()),
-        ),
-        Err(error) => Step::new(
-            "本地游戏目录",
-            Outcome::Failed,
-            format!(
-                "无法读取或解析官方 cache.data（{}）。",
-                diagnostics::error_detail(error)
-            ),
-        ),
-    };
-    startup.check("catalog", catalog_check, catalog_result, vec![]);
-    let official_catalog = official_catalog.ok();
+    let catalog_ready = catalog_result.outcome == Outcome::Passed;
+    startup.check("catalog", Instant::now(), catalog_result, vec![]);
     startup.check(
         "steam_accelerated",
         Instant::now(),
@@ -119,11 +106,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         vec![],
     );
-    let engine = Arc::new(Mutex::new(client));
-    let catalog = catalog::routes(official_catalog.clone());
+    let catalog = catalog::routes(components.clone());
     let run = engine_run::EngineRun::default();
     let account = if sms_test {
-        account::routes(official_catalog, run.clone(), journal.clone())
+        account::routes(components.clone(), run.clone(), journal.clone())
     } else {
         startup.check(
             "account",
@@ -134,11 +120,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Router::new()
     };
     let app = web::routes()
-        .merge(diagnostics::routes(engine, journal.clone(), sms_test))
+        .merge(diagnostics::routes(
+            components.clone(),
+            journal.clone(),
+            sms_test,
+        ))
+        .merge(components::routes(
+            components,
+            journal.clone(),
+            !settings.lan_test,
+        ))
         .merge(catalog)
         .merge(account)
         .merge(qr::routes(journal))
-        .layer(middleware::from_fn_with_state(lan_test, web::local_only));
+        .layer(middleware::from_fn_with_state(
+            settings.lan_test,
+            web::local_only,
+        ));
 
     if environment_ready && catalog_ready {
         startup.finish(Outcome::Passed, "控制端已就绪。");

@@ -28,11 +28,9 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    pub(super) fn new(catalog: Option<Arc<Catalog>>) -> Self {
-        Self {
-            catalog,
-            ..Self::default()
-        }
+    pub(super) fn set_catalog(&mut self, catalog: Option<Arc<Catalog>>) {
+        self.catalog = catalog;
+        self.clear();
     }
 
     pub(super) fn clear(&mut self) {
@@ -58,6 +56,15 @@ impl Cache {
             profile: None,
         });
     }
+}
+
+fn lock_game(shared: &Shared) -> Result<std::sync::MutexGuard<'_, LoginState>, HttpError> {
+    let mut state = lock(shared)?;
+    if state.account.is_none() {
+        return Err((StatusCode::UNAUTHORIZED, "请先登录网易账号。".into()));
+    }
+    state.refresh_component()?;
+    Ok(state)
 }
 
 fn require_game<'a>(state: &'a LoginState, gid: &str) -> Result<&'a str, HttpError> {
@@ -178,7 +185,7 @@ async fn game_zones(
     tokio::task::spawn_blocking(move || {
         let op = journal.begin("网页", "游戏配置", "查询区服");
         let result = (|| {
-            let mut state = lock(&shared)?;
+            let mut state = lock_game(&shared)?;
             op.step(Step::new(
                 "目标游戏",
                 Outcome::Passed,
@@ -209,7 +216,7 @@ async fn cached_game_zones(
     State(shared): State<Shared>,
     Path(gid): Path<String>,
 ) -> Result<Json<Option<Vec<Zone>>>, HttpError> {
-    let state = lock(&shared)?;
+    let state = lock_game(&shared)?;
     require_game(&state, &gid)?;
     Ok(Json(state.games.game(&gid).map(|game| game.zones.clone())))
 }
@@ -220,7 +227,7 @@ async fn game_nodes(
     Query(query): Query<NodeQuery>,
 ) -> Result<Json<Nodes>, HttpError> {
     const PAGE_SIZE: usize = 20;
-    let state = lock(&shared)?;
+    let state = lock_game(&shared)?;
     require_game(&state, &gid)?;
     let profile = state
         .games
@@ -250,7 +257,7 @@ async fn game_node(
     Path((gid, index)): Path<(String, usize)>,
     Query(query): Query<NodeDetailQuery>,
 ) -> Result<Json<Map<String, Value>>, HttpError> {
-    let state = lock(&shared)?;
+    let state = lock_game(&shared)?;
     require_game(&state, &gid)?;
     let node = state
         .games
@@ -312,7 +319,7 @@ async fn game_profile(
     tokio::task::spawn_blocking(move || {
         let op = journal.begin("网页", "游戏配置", "刷新节点和加速配置");
         let result = (|| {
-            let mut state = lock(&shared)?;
+            let mut state = lock_game(&shared)?;
             let game = require_game(&state, &gid)?;
             let (index, zone) = state
                 .games
@@ -404,7 +411,7 @@ async fn start_game(
         .try_start()
         .ok_or_else(|| (StatusCode::CONFLICT, "已有加速任务正在启动。".into()))?;
     let (game, node, node_index) = {
-        let state = lock(&shared)?;
+        let state = lock_game(&shared)?;
         let game = require_game(&state, &gid)?.to_owned();
         let cached = state
             .games
@@ -454,7 +461,7 @@ async fn start_game(
     let revision = input.revision;
     let (_start, (grant, session), op) = tokio::task::spawn_blocking(move || {
         let result = (|| {
-            let mut state = lock(&control_state)?;
+            let mut state = lock_game(&control_state)?;
             require_game(&state, &control_game)?;
             let profile = state
                 .games
@@ -463,12 +470,15 @@ async fn start_game(
                 .filter(|cached| cached.revision == revision)
                 .map(|cached| cached.profile.clone())
                 .ok_or_else(|| (StatusCode::CONFLICT, "节点配置已变更，请刷新节点。".into()))?;
+            let component = state.component.clone().expect("selected game component");
             state
                 .request_control(&op, false, |control| {
                     control.authorize_route_with(
                         &profile,
                         node_index,
-                        |grant| crate::steam_probe::Namespace::prepare_route(grant, None),
+                        |grant| {
+                            crate::steam_probe::Namespace::prepare_route(grant, None, &component)
+                        },
                         crate::steam_probe::Namespace::connect_node,
                     )
                 })?
@@ -531,7 +541,14 @@ async fn start_game(
         return Err((StatusCode::CONFLICT, "节点配置已变更，请刷新节点。".into()));
     }
     let guard = run
-        .begin(gid, game, node, node_index, input.revision)
+        .begin(
+            gid,
+            game,
+            node,
+            node_index,
+            input.revision,
+            session.component_build(),
+        )
         .ok_or_else(|| (StatusCode::CONFLICT, "已有加速任务正在处理。".into()))?;
     let active = run.activity().expect("newly reserved session");
     drop(state);
@@ -539,9 +556,10 @@ async fn start_game(
         "游戏区服与节点",
         Outcome::Passed,
         format!(
-            "会话 #{} · 已使用当前控制连接的区服配置 · {} · tun2proxy.dll",
+            "会话 #{} · 已使用当前控制连接的区服配置 · {} · tun2proxy.dll 构建 {}",
             guard.id(),
             active.node,
+            active.component_build,
         ),
     ));
     tokio::task::spawn_blocking(move || guard.serve(&grant, session, op));

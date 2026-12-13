@@ -14,6 +14,7 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 | --- | --- |
 | `src/web.rs`、`web/` | 网页 API、概览、游戏详情与调试界面 |
 | `src/account.rs`、`src/account/`、`src/credentials.rs`、`src/control.rs`、`src/control/` | 登录、凭据持久化、控制连接与节点协商 |
+| `src/config.rs`、`src/components.rs`、`src/components/` | 配置、官方组件下载、自检与版本启用 |
 | `src/catalog.rs`、`src/acceleration.rs` | 游戏目录、区服、节点配置与排序 |
 | `src/engine_run.rs`、`src/wine.rs`、`engine/` | 引擎生命周期、跨进程参数和 Windows DLL 加载 |
 | `src/tun.rs`、`src/host_dns.rs`、`src/host_link.rs`、`packaging/` | 流量交接、宿主机接入、回滚与 systemd 单元 |
@@ -50,9 +51,9 @@ Rust 后端根据已启用组件和有效账号会话决定可执行的操作，
 
 实施顺序和各阶段验收条件见[产品架构重构 TODO](product-todo.md)。
 
-计划由本机更新流程从网易官方渠道下载最新 Windows 安装包，使用 Wine 安装并提取需要的网络协议库。记录版本和哈希，通过加载、启停及流量自检后再切换版本。官方安装包和 DLL 均由用户本机取得。
+组件管理器从网易官方渠道下载安装包，使用独立 Wine prefix 安装并提取本地组件。清单记录构建号、架构和文件哈希。候选版通过冷态调用、目录读取及路由 ABI 检查后原子切换。旧版本目录保留供已启动的会话使用。
 
-交付目标包括手动构建安装、systemd 服务、Arch/pacman、deb、rpm 和容器镜像。容器部署需说明网络权限及流量接入范围，并考虑 root 或 privileged 模式。现有 systemd 宿主机辅助单元服务于原型；自动更新、各发行版包和容器镜像属于后续交付。
+交付目标包括手动构建安装、systemd 服务、Arch/pacman、deb、rpm 和容器镜像。容器部署需说明网络权限及流量接入范围，并考虑 root 或 privileged 模式。现有 systemd 宿主机辅助单元服务于原型；各发行版包和容器镜像属于后续交付。
 
 ## 需要保留的产品行为
 
@@ -65,4 +66,4 @@ Rust 后端根据已启用组件和有效账号会话决定可执行的操作，
 
 原型的网页与 Wine 引擎以普通用户运行。systemd 的 socket 单元监听本地 Unix 套接字，每次连接激活一个辅助服务实例；实例结束时由 `ExecStopPost` 清理该次网络状态。手动安装和发行版包应复用同一接口。容器方案需明确辅助服务和目标流量各自所在的网络命名空间。
 
-账号持久化目前依赖 `systemd-creds --user`，加密失败时会话仅存于当前进程。容器和无 systemd 环境的凭据持久化仍是发布设计待决项。
+账号持久化默认使用 `systemd-creds --user`。文件后端使用独立挂载的密钥加密凭据。容器部署与整卷迁移仍待验收。

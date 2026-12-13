@@ -36,6 +36,7 @@ pub struct Activity {
     game: String,
     pub node: String,
     pub node_index: usize,
+    pub component_build: i32,
     #[serde(skip)]
     pub revision: u64,
     pub ready: bool,
@@ -78,6 +79,7 @@ impl EngineRun {
         node: String,
         node_index: usize,
         revision: u64,
+        component_build: i32,
     ) -> Option<Guard> {
         let mut slot = self.slot.lock().unwrap();
         if slot.active.is_some() {
@@ -94,6 +96,7 @@ impl EngineRun {
             node,
             node_index,
             revision,
+            component_build,
             ready: false,
             host_connected: false,
             stopping: false,
@@ -311,11 +314,11 @@ mod tests {
     fn stale_stop_cannot_cancel_the_next_task() {
         let run = EngineRun::default();
         let first = run
-            .begin("first".into(), "First".into(), "Node".into(), 0, 1)
+            .begin("first".into(), "First".into(), "Node".into(), 0, 1, 5263)
             .unwrap();
         let first_id = run.activity().unwrap().id;
         assert!(
-            run.begin("other".into(), "Other".into(), "Node".into(), 0, 1)
+            run.begin("other".into(), "Other".into(), "Node".into(), 0, 1, 5263)
                 .is_none()
         );
         assert!(matches!(run.stop(first_id), Stop::Requested));
@@ -324,7 +327,7 @@ mod tests {
         assert!(run.activity().is_none());
 
         let next = run
-            .begin("next".into(), "Next".into(), "Node".into(), 0, 2)
+            .begin("next".into(), "Next".into(), "Node".into(), 0, 2, 5263)
             .unwrap();
         assert!(matches!(run.stop(first_id), Stop::Stale));
         assert!(!next.cancel_flag().load(Ordering::Acquire));

@@ -13,7 +13,12 @@ use uu_linux_hybrid::{
     control::{GameControl, NodeRejection, PendingNodeConnection, RouteGrant, RouteNodeLogin},
 };
 
-use crate::{chromium_probe, credentials::Store, tun};
+use crate::{
+    chromium_probe,
+    components::{Component, Components},
+    credentials::Store,
+    tun,
+};
 
 pub const HOST: &str = "steamcommunity.com";
 pub const UPLINK: &str = "uuuplink";
@@ -60,13 +65,13 @@ pub fn run(client: Client) -> Result<()> {
             }
         }
     }
-    let (mut control, profile) = fetch_profile(GAME)?;
+    let (component, mut control, profile) = fetch_profile(GAME)?;
     let index = route_candidate(&profile)?;
     let (grant, mut session) = control
         .authorize_route_with(
             &profile,
             index,
-            |grant| Namespace::prepare_route(grant, Some(client)),
+            |grant| Namespace::prepare_route(grant, Some(client), &component),
             Namespace::connect_node,
         )?
         .ok_or("联测期间节点配置已变更")?;
@@ -89,13 +94,13 @@ pub fn run(client: Client) -> Result<()> {
     Ok(())
 }
 
-fn fetch_profile(game_id: &str) -> Result<(GameControl, Profile)> {
-    let engine = crate::wine::Client::new()?;
-    let catalog = crate::catalog::load(engine.source())?;
+fn fetch_profile(game_id: &str) -> Result<(std::sync::Arc<Component>, GameControl, Profile)> {
+    let component = Components::configured()?.require()?;
+    let catalog = component.catalog.as_ref().ok_or("没有本地游戏目录")?;
     let store = Store::for_user().ok_or("没有找到已保存的登录会话")?;
     let mut credential = store.load()?;
     let (mut control, renewed) = credential
-        .restore()
+        .restore(component.build)
         .map_err(|error| format!("恢复网易控制连接失败（{error}）"))?
         .map_err(|code| format!("网易没有接受已保存的会话（{code}）"))?;
     if renewed {
@@ -114,14 +119,14 @@ fn fetch_profile(game_id: &str) -> Result<(GameControl, Profile)> {
     let profile = control
         .profile(game_id, sid)
         .map_err(|error| format!("查询联测游戏配置失败（{error}）"))?;
-    Ok((control, profile))
+    Ok((component, control, profile))
 }
 
 pub fn inspect_domain(game_id: &str, host: &str) -> Result<()> {
     if !valid_host(host) {
         return Err("请输入有效的域名".into());
     }
-    let (control, profile) = fetch_profile(game_id)?;
+    let (_, control, profile) = fetch_profile(game_id)?;
     let fields = profile.matching_domain_fields(host);
     if fields.is_empty() {
         println!("官方配置里未找到 {host} 的字面匹配。");
@@ -209,15 +214,15 @@ pub fn inspect_domain(game_id: &str, host: &str) -> Result<()> {
     Ok(())
 }
 
-fn fetch_grant(game_id: &str) -> Result<(GameControl, RouteGrant)> {
-    let (mut control, profile) = fetch_profile(game_id)?;
+fn fetch_grant(game_id: &str) -> Result<(std::sync::Arc<Component>, GameControl, RouteGrant)> {
+    let (component, mut control, profile) = fetch_profile(game_id)?;
     let index = route_candidate(&profile)?;
     let grant = control
         .authorize_route(&profile, index)
         .map_err(|error| format!("准备节点控制连接失败（{error}）"))?
         .ok_or("联测期间节点配置已变更")?;
     println!("加速授权与路由节点 ACL 请求已获网易确认。");
-    Ok((control, grant))
+    Ok((component, control, grant))
 }
 
 fn route_candidate(profile: &Profile) -> Result<usize> {
@@ -260,8 +265,9 @@ fn host_resources(targets: &[String]) -> Result<Vec<(&str, &str)>> {
 pub fn check_host_ingress(game: &str, targets: &[String]) -> Result<()> {
     host_resources(targets)?;
     // The Windows client keeps the account control connection while opening the node session.
-    let (_control, grant) = fetch_grant(game)?;
-    let mut simulation = Namespace::start_mode(&grant, Mode::HostFixture(targets))?;
+    let (component, _control, grant) = fetch_grant(game)?;
+    let mut simulation =
+        Namespace::start_mode_with_parent(&grant, Mode::HostFixture(targets), None, &component)?;
     drop(simulation.input.take());
     io::copy(&mut simulation.output, &mut io::stdout().lock())?;
     if !simulation.worker.wait()?.success() {
@@ -281,8 +287,13 @@ pub fn host_fixture_namespace(targets: &[String]) -> Result<()> {
     // Transmit the enclosing namespace identity to the fixture helper through its launcher.
     let unrelated = "example.org";
     let direct_before = dns_lookup(unrelated)?;
-    let mut session =
-        Namespace::start_mode_with_parent(&grant, Mode::HostFixtureRoute, Some(&outside))?;
+    let component = Components::configured()?.require()?;
+    let mut session = Namespace::start_mode_with_parent(
+        &grant,
+        Mode::HostFixtureRoute,
+        Some(&outside),
+        &component,
+    )?;
     let mut browser = resources
         .iter()
         .any(|(host, _)| *host == HOST)
@@ -403,6 +414,7 @@ fn ip_route(address: std::net::Ipv4Addr) -> io::Result<String> {
 }
 
 pub struct Namespace {
+    component_build: i32,
     worker: Child,
     uplink: Option<Child>,
     input: Option<ChildStdin>,
@@ -414,10 +426,14 @@ pub struct Namespace {
 }
 
 impl Namespace {
-    pub fn prepare_route(grant: &RouteGrant, client: Option<Client>) -> io::Result<Self> {
+    pub fn prepare_route(
+        grant: &RouteGrant,
+        client: Option<Client>,
+        component: &Component,
+    ) -> io::Result<Self> {
         let mode = client.map_or(Mode::Route, Mode::Probe);
-        let mut session =
-            Self::prepare(grant, mode).map_err(|error| io::Error::other(error.to_string()))?;
+        let mut session = Self::prepare(grant, mode, component)
+            .map_err(|error| io::Error::other(error.to_string()))?;
         writeln!(session.input.as_mut().unwrap(), "prepare_node")?;
         if session.event(&AtomicBool::new(false), Duration::from_secs(5))? != "node_prepared" {
             return Err(io::Error::other("节点隔离出口未返回就绪状态"));
@@ -439,21 +455,18 @@ impl Namespace {
         self.enable_route(client.map_or(Mode::Route, Mode::Probe), None)
     }
 
-    fn start_mode(grant: &RouteGrant, mode: Mode<'_>) -> Result<Self> {
-        Self::start_mode_with_parent(grant, mode, None)
-    }
-
     fn start_mode_with_parent(
         grant: &RouteGrant,
         mode: Mode<'_>,
         fixture_parent: Option<&std::ffi::OsStr>,
+        component: &Component,
     ) -> Result<Self> {
-        let mut session = Self::prepare(grant, mode)?;
+        let mut session = Self::prepare(grant, mode, component)?;
         session.enable_route(mode, fixture_parent)?;
         Ok(session)
     }
 
-    fn prepare(grant: &RouteGrant, mode: Mode<'_>) -> Result<Self> {
+    fn prepare(grant: &RouteGrant, mode: Mode<'_>, component: &Component) -> Result<Self> {
         let original = fs::read_link("/proc/self/ns/net")?;
         let mut command = Command::new("unshare");
         if matches!(mode, Mode::Probe(Client::Chromium) | Mode::HostFixture(_)) {
@@ -481,12 +494,14 @@ impl Namespace {
                 command.arg("--host-web-namespace").args(targets);
             }
         }
+        component.configure_worker(&mut command);
         let mut worker = command
             .env("UU_TUN_PARENT_NETNS", original)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
         let mut session = Self {
+            component_build: component.build,
             input: worker.stdin.take(),
             output: BufReader::new(worker.stdout.take().unwrap()),
             worker,
@@ -591,6 +606,10 @@ impl Namespace {
             helper.activate()?;
         }
         Ok(())
+    }
+
+    pub fn component_build(&self) -> i32 {
+        self.component_build
     }
 
     pub fn host_connected(&self) -> bool {
@@ -984,6 +1003,7 @@ mod tests {
             .spawn()
             .unwrap();
         let mut session = Namespace {
+            component_build: 5263,
             input: None,
             output: BufReader::new(worker.stdout.take().unwrap()),
             worker,
@@ -1018,6 +1038,7 @@ mod tests {
                 .spawn()
                 .unwrap();
             let mut session = Namespace {
+                component_build: 5263,
                 input: None,
                 output: BufReader::new(worker.stdout.take().unwrap()),
                 worker,

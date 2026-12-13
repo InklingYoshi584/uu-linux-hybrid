@@ -17,3 +17,4 @@ socket2 = "0.6"
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "registry"] }
 regex = { version = "1.13.2", default-features = false, features = ["std"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }

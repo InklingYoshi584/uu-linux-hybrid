@@ -6,17 +6,36 @@ uu-linux-hybrid 是非官方的网易 UU Linux 客户端原型，采用原生 Ru
 
 如果运行在远程主机，在浏览器所在电脑执行 `ssh -N -L 8787:127.0.0.1:8787 用户名@服务器地址`。保持 SSH 窗口打开，再访问本机 `http://localhost:8787/`。如果本机 8787 已占用，改用 `-L 18787:127.0.0.1:8787` 和 `http://localhost:18787/`。
 
-构建需要 Rust 和 `i686-w64-mingw32-gcc`。诊断需要支持 32 位 Windows 模块的 Wine、curl、timeout，以及可用的 Linux 用户和网络命名空间。目录读取需要带 legacy provider 的 OpenSSL 命令行工具。从项目目录运行时，官方 DLL 和目录默认取自 `../UU/5256`。可用 `UU_ENGINE_DIR` 指定样本路径。5256 和 5263 的路由 DLL 均已通过离线转发验收，具体兼容范围见 [样本版本对照](RESEARCH.md#5263-样本对照)。探针和运行副本位于 `.uulinux/engine`。
+构建需要 Rust 和 `i686-w64-mingw32-gcc`。诊断需要支持 32 位 Windows 模块的 Wine、curl、timeout，以及可用的 Linux 用户和网络命名空间。目录读取需要带 legacy provider 的 OpenSSL 命令行工具。组件和运行目录默认使用 XDG 路径。从项目目录启动时，若尚无托管版本且存在 `../UU/5256`，仍可读取该开发样本。可用 `UU_ENGINE_DIR` 指定其他样本路径。5256 和 5263 的路由 DLL 均已通过离线转发验收。 [样本版本对照](RESEARCH.md#5263-样本对照)
 
 5263 已验证网页短信登录、加密会话恢复，以及 Steam 社区经真实节点和宿主 TUN 取得证书有效的 HTTPS 200。停止后已确认 DNS、路由和临时网卡回滚。修正版的已有浏览器场景待复验。当前工作见[产品重构 TODO](docs/product-todo.md)。
 
-无桌面首装脚本可从官网下载并提取两个 x86 引擎所需的六个 DLL。游戏目录另需完整样本中的 `cache.data`，x64 HTTPS helper 也需单独的组件。复现步骤见[无桌面首装](docs/verification.md#无桌面首装)。
+在概览或调试页选择「下载 / 更新客户端」。联网安装需要 curl、7z、32 位 Wine、timeout 和 Linux 用户及网络命名空间。程序检查官网下载入口，仅在有新构建时下载安装包。候选版通过离线检查后启用，现有会话继续使用启动时的版本。手工导入完整本地样本可运行 `cargo run --offline -- --install-components /绝对路径/5263`。现有路由适配依赖已验证的 DLL 布局，遇到布局未知的版本会保留当前构建。 [首装与更新验证](docs/verification.md#组件更新与版本固定)
 
 登录后打开游戏详情，页面自动查询智能匹配区服的节点。切换区服会刷新该区服，左侧「刷新节点」可重查当前区服。翻页和打开节点详情使用本次配置。点击节点可以查看字段并复制脱敏 JSON。运行 `cargo run --offline -- --check-engine-mode 4` 可离线核对已选模式 4 的引擎分支，模式 5 和 8 同样可查。自检会装载对应 DLL、解析启停导出、测试冷态停止并读取合成 PCAP。
 
 「自动加速」按延迟、拥挤度选择路由节点。网易确认加速授权和路由规则后，网页启动持续运行的隔离路由会话。若网易返回 419，请用同一账号在官方 UU 客户端完成实名认证，再回来启动加速。调试页可检测当前 Steam 会话，也可以输入域名检测当前游戏的官方路由规则。选中目标并完成有效的 HTTPS 请求后，结果会记录 HTTP 状态、证书校验和本次回注的 IP 包数。安装系统辅助服务并启用宿主机接入后，网页启动会话时会接管当前 Linux 用户发往系统解析器的 DNS 请求。官方引擎返回的合成地址通过会话路由送入 TUN，其他 DNS 请求由原解析器回答。
 
 概览及当前游戏详情可以停止活动会话。切换游戏或区服配置时先回收上一会话。调试页的「加速控制」和服务日志会显示节点拒绝授权时的结果码、运行中节点连接中断的原因，以及辅助服务是否确认撤销本次 DNS 分流、策略路由和虚拟网卡。离线启停检查可用 `cargo run --offline -- --check-engine-start 5` 和 `cargo run --offline -- --check-engine-start 8` 分别运行。宿主机接入开发使用 `cargo run --offline -- --check-host-link` 在两层隔离网络中验证 veth、目的路由、TUN 转发和自动清理。
+
+### 配置与数据位置
+
+默认读取 `$XDG_CONFIG_HOME/uulinux/config.toml`，未设置 XDG 配置目录时使用 `~/.config`。用 `UU_CONFIG` 指定其他文件。环境变量覆盖 TOML，表中路径在 XDG 变量未设置时使用 Linux 用户目录默认值。TOML 中的数据相对路径以配置文件所在目录为基准，环境变量的相对路径以启动目录为基准。Wine 命令名可通过 PATH 查找。
+
+| TOML 项 | 环境变量 | 默认 |
+| --- | --- | --- |
+| `listen` | `UU_LISTEN`，`UU_LOCAL_PORT` 可覆盖端口 | `127.0.0.1:8787` |
+| `components_dir` | `UU_COMPONENTS_DIR` | `$XDG_DATA_HOME/uulinux/components` |
+| `wine_runtime_dir` | `UU_WINE_RUNTIME_DIR` | `$XDG_DATA_HOME/uulinux/wine`，各引擎的运行 prefix 位于其下 |
+| `cache_dir` | `UU_CACHE_DIR` | `$XDG_CACHE_HOME/uulinux` |
+| `install_temp_dir` | `UU_INSTALL_TEMP_DIR` | 系统临时目录下的 `uulinux-<UID>` |
+| `wine`、`wineserver` | `UU_WINE`、`UU_WINESERVER` | PATH 中的命令。指定 Wine 路径时默认使用同目录的 wineserver |
+| `engine_dir`、`engine_build` | `UU_ENGINE_DIR`、`UU_ENGINE_BUILD` | 托管组件。手动目录优先从清单取得构建号 |
+| `credential_path` | `UU_CREDENTIAL_PATH` | `$XDG_STATE_HOME/uulinux/account.cred`，文件后端默认用同目录的 `account.file.cred` |
+| `credential_backend` | `UU_CREDENTIAL_BACKEND` | `systemd`，也可用 `file` 或 `disabled` |
+| `credential_key_path` | `UU_CREDENTIAL_KEY_PATH` | `file` 后端需要独立密钥文件，由运行用户持有且仅该用户可访问。可用 `(umask 077 && openssl rand -out /path/to/key 32)` 生成 |
+
+托管目录包含 `active` 和各版本的 `manifest.json`。已安装组件受损时，可重新点击更新恢复同一个构建，正在使用的版本目录会保留。组件工作目录须由运行用户持有，并且禁止其他用户写入。清理缓存时保留托管目录与凭据目录。网页更新需要回环监听，远程管理可使用 SSH 转发。
 
 ### 启用宿主机接入
 
@@ -44,10 +63,10 @@ uu-linux-hybrid 是非官方的网易 UU Linux 客户端原型，采用原生 Ru
 
 运行 `cargo run --offline -- --check-login-heartbeat` 可在同一个登录前连接上验证两次网易会话心跳。该诊断不需要手机号。
 
-短信发码诊断可用 `UU_SMS_TEST=1 cargo run --offline` 启动。打开本机控制页后，由使用者单击「获取验证码」。该模式在局域网监听开启时自动禁用。发码与验证码提交复用同一条控制连接，Rust 当前声明的控制版本为 5263。
+短信发码诊断可用 `UU_SMS_TEST=1 cargo run --offline` 启动。打开本机控制页后，由使用者单击「获取验证码」。该模式在局域网监听开启时自动禁用。发码与验证码提交复用同一条控制连接，控制连接声明启动时选定的组件构建号。
 
 控制页默认打开概览。游戏列表可匿名浏览，支持搜索官方名称、别名和拼音，并可按平台或免费状态筛选。Rust 从本地官方 `cache.data` 读取可搜索条目并分页。右上角「登录」打开手机号和微信扫码选项。
 
 短信发码会先在同一控制连接上初始化访客会话。Linux 通过 `ip` 与 sysfs 识别出站网卡，使用该网卡地址和本应用派生的设备标识。可用 `cargo run --offline -- --check-login-guest` 单独验证这一步，命令无需手机号。
 
-启用本机短信登录后，新登录的账号会话使用 `systemd-creds --user` 加密保存。需要支持用户凭据加密的 systemd 256 或更新版本。文件位于 `$XDG_STATE_HOME/uulinux/account.cred`，默认目录是 `~/.local/state`。程序重启时向网易验证保存的会话一次。遇到临时错误时可在网页手动恢复，或者使用短信登录。「退出本机登录」会清除本地会话和加密文件。加密失败时登录仅保留在当前进程内。
+启用本机短信登录后，默认凭据后端使用 `systemd-creds --user` 加密保存。需要支持用户凭据加密的 systemd 256 或更新版本。文件位于 `$XDG_STATE_HOME/uulinux/account.cred`，默认目录是 `~/.local/state`。程序重启时向网易验证保存的会话一次。遇到临时错误时可在网页手动恢复，或者使用短信登录。「退出本机登录」会清除本地会话和加密文件。加密失败时登录仅保留在当前进程内。

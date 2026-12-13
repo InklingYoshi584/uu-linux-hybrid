@@ -18,7 +18,7 @@ use uu_linux_hybrid::control::{
 };
 
 use crate::{
-    catalog::Catalog,
+    components::{Component, Components},
     credentials::Store,
     diagnostics::error_detail,
     journal::{Journal, Operation, Outcome, Step},
@@ -33,6 +33,8 @@ const CHALLENGE_LIFETIME: Duration = Duration::from_secs(300);
 struct LoginState {
     last_send: Option<Instant>,
     pending: Option<Pending>,
+    components: Option<Components>,
+    component: Option<Arc<Component>>,
     account: Option<AccountCredential>,
     control: Option<GameControl>,
     games: games::Cache,
@@ -45,6 +47,32 @@ struct LoginState {
 }
 
 impl LoginState {
+    fn selected_component(&self) -> Result<Arc<Component>, HttpError> {
+        self.components
+            .as_ref()
+            .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "尚未安装官方组件。".into()))?
+            .require()
+            .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error.to_string()))
+    }
+
+    fn refresh_component(&mut self) -> Result<(), HttpError> {
+        let selected = self.selected_component()?;
+        self.use_component(selected);
+        Ok(())
+    }
+
+    fn use_component(&mut self, selected: Arc<Component>) {
+        if self
+            .component
+            .as_ref()
+            .is_none_or(|previous| !Arc::ptr_eq(previous, &selected))
+        {
+            self.games.set_catalog(selected.catalog.clone());
+            self.control = None;
+            self.component = Some(selected);
+        }
+    }
+
     fn expire_challenge(&mut self) {
         if self
             .pending
@@ -84,7 +112,15 @@ impl LoginState {
             }
             request(control)
         };
-        let cached = self.control.take().filter(GameControl::is_usable);
+        let build = self
+            .component
+            .as_ref()
+            .expect("selected game component")
+            .build;
+        let cached = self
+            .control
+            .take()
+            .filter(|control| control.build() == Some(build) && control.is_usable());
         let reused = cached.is_some();
         let mut control = match cached {
             Some(control) => {
@@ -119,12 +155,17 @@ impl LoginState {
     }
 
     fn reconnect_control(&mut self, op: &Operation) -> Result<GameControl, HttpError> {
+        let build = self
+            .component
+            .as_ref()
+            .expect("selected game component")
+            .build;
         let account = self
             .account
             .as_mut()
             .ok_or_else(|| (StatusCode::UNAUTHORIZED, "请先登录网易账号。".into()))?;
         let started = Instant::now();
-        let (control, renewed) = match restore_account(account, op) {
+        let (control, renewed) = match restore_account(account, build, op) {
             Ok(restored) => restored,
             Err(error) => {
                 session_check(op, started, Outcome::Failed, &error.reason);
@@ -195,28 +236,32 @@ struct VerifyResult {
 }
 
 pub fn routes<S: Clone + Send + Sync + 'static>(
-    catalog: Option<Arc<Catalog>>,
+    components: Components,
     run: crate::engine_run::EngineRun,
     journal: Journal,
 ) -> Router<S> {
     let store = Store::for_user();
     let has_saved_account = store.as_ref().is_some_and(Store::exists);
+    let has_components = components
+        .current()
+        .is_ok_and(|selected| selected.is_some());
     let shared = Arc::new(Mutex::new(LoginState {
         store,
-        games: games::Cache::new(catalog),
+        components: Some(components),
+        can_retry_restore: has_saved_account && !has_components,
         ..LoginState::default()
     }));
-    if has_saved_account {
+    if has_saved_account && has_components {
         let _ = start_restore(&shared, &journal, "服务");
     } else {
         let op = journal.begin("服务", "账号", "检查保存的会话");
-        session_check(
-            &op,
-            Instant::now(),
-            Outcome::Skipped,
-            "本机没有已保存的账号会话。",
-        );
-        op.finish(Outcome::Skipped, "本机没有已保存的账号会话。");
+        let reason = if has_saved_account {
+            "请安装官方组件后恢复登录。"
+        } else {
+            "本机没有已保存的账号会话。"
+        };
+        session_check(&op, Instant::now(), Outcome::Skipped, reason);
+        op.finish(Outcome::Skipped, reason);
     }
     Router::new()
         .route("/api/sms/status", get(status))
@@ -306,9 +351,10 @@ enum RestoreRecovery {
 
 fn restore_account(
     account: &mut AccountCredential,
+    build: i32,
     op: &Operation,
 ) -> Result<(GameControl, bool), RestoreFailure> {
-    match account.restore() {
+    match account.restore(build) {
         Ok(Ok(restored)) => {
             op.step(Step::new("官方控制会话", Outcome::Passed, "网易已接受会话"));
             Ok(restored)
@@ -347,13 +393,14 @@ fn start_restore(
             .clone()
             .filter(Store::exists)
             .ok_or_else(|| (StatusCode::NOT_FOUND, "没有保存的账号会话。".into()))?;
+        let component = state.selected_component()?;
         state.restoring = true;
         state.can_retry_restore = false;
         state.notice = None;
-        Ok(store)
+        Ok((store, component))
     };
-    let store = match prepare() {
-        Ok(store) => store,
+    let (store, component) = match prepare() {
+        Ok(prepared) => prepared,
         Err(error) => {
             op.finish(Outcome::Failed, &error.1);
             return Err(error);
@@ -375,7 +422,7 @@ fn start_restore(
                     Outcome::Passed,
                     "加密会话读取成功",
                 ));
-                let (control, renewed) = restore_account(&mut account, &op)?;
+                let (control, renewed) = restore_account(&mut account, component.build, &op)?;
                 Ok((account, control, renewed))
             });
         let Ok(mut state) = shared.lock() else { return };
@@ -388,6 +435,7 @@ fn start_restore(
                 }
                 state.account = Some(account);
                 state.membership = control.membership();
+                state.use_component(component);
                 state.control = Some(control);
                 logged_in_check(&op, started, state.persisted);
                 op.finish(Outcome::Passed, persistence(state.persisted));
@@ -509,7 +557,8 @@ async fn send(
                 )
             })?;
             let id: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
-            let outcome = control::send_login_sms(input.phone.trim().to_owned());
+            let build = state.selected_component()?.build;
+            let outcome = control::send_login_sms(input.phone.trim().to_owned(), build);
             if !matches!(outcome, Err(SmsError::InvalidPhone)) {
                 state.last_send = Some(Instant::now());
             }

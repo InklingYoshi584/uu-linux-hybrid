@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Reproduce first installation into a new directory using the existing offline probes.
+set -euo pipefail
+umask 077
+
+if [[ $# != 2 || $(id -u) == 0 ]]; then
+    echo "Usage (as a non-root user): $0 BUILT_CLIENT NEW_COMPONENT_DIRECTORY" >&2
+    exit 2
+fi
+
+client=$(realpath -e -- "$1")
+output=$(realpath -m -- "$2")
+if [[ ! -x "$client" || ! -d "$(dirname "$output")" || -e "$output" ]]; then
+    echo "Expected a built client and a new component directory under an existing parent." >&2
+    exit 2
+fi
+
+work=$(mktemp -d -- "$(dirname "$output")/.uu-first-install.XXXXXX")
+cleanup() {
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+fetch() {
+    curl --fail --silent --show-error --proto '=https' --max-time 150 \
+        --max-filesize "$3" --output "$2" "$1"
+}
+
+echo "Resolving the official Windows installer."
+fetch 'https://uu.163.com/json/download_info.json' "$work/release.json" 1048576
+fetch 'https://adl.netease.com/d/g/uu/c/gw?type=pc' "$work/adl.html" 1048576
+url=$(python3 - "$work/adl.html" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+page = Path(sys.argv[1]).read_text(encoding="utf-8")
+links = re.findall(r'^\s*var pc_link = "(https://uu\.gdl\.netease\.com/[0-9]+/UU-[0-9.]+\.exe(?:\?[^"\s]*)?)";', page, re.M)
+if len(links) != 1:
+    raise SystemExit("Expected one Windows installer on the NetEase CDN.")
+print(links[0])
+PY
+)
+build=${url#https://uu.gdl.netease.com/}
+build=${build%%/*}
+fetch "$url" "$work/setup.exe" 300000000
+installer_hash=$(sha256sum "$work/setup.exe" | cut -d ' ' -f 1)
+7z l -tPE "$work/setup.exe" > "$work/installer.txt"
+installer_version=$(sed -n 's/^FileVersion: \([0-9.]*\)$/\1/p' "$work/installer.txt")
+[[ -n "$installer_version" ]] || { echo "Installer has no PE file version." >&2; exit 1; }
+
+echo "Installing build $build into a temporary 32-bit Wine prefix."
+installer_exit=0
+env -u DISPLAY -u WAYLAND_DISPLAY WINEPREFIX="$work/install-prefix" WINEARCH=win32 \
+    WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml=' \
+    timeout -k 5s 120s unshare -Urn bash -c '
+        trap "wineserver -k 2>/dev/null || true; timeout 5s wineserver -w || true" EXIT
+        wine "$1" /silent /install_path "C:\UUInstall"
+    ' bash "$work/setup.exe" || installer_exit=$?
+case "$installer_exit" in
+    0) ;;
+    9) echo "Installer returned 9. Checking installed files and offline probes." ;;
+    *) echo "Installation failed with exit code $installer_exit." >&2; exit 1 ;;
+esac
+
+installed="$work/install-prefix/drive_c/UUInstall/$build"
+[[ -f "$installed/uu.exe" ]] || { echo "Installed build does not match the CDN path." >&2; exit 1; }
+7z l -tPE "$installed/uu.exe" > "$work/client.txt"
+client_version=$(sed -n 's/^FileVersion: \([0-9.]*\)$/\1/p' "$work/client.txt")
+[[ -n "$client_version" ]] || { echo "Installed client has no PE file version." >&2; exit 1; }
+components="$work/components"
+mkdir "$components"
+for file in local_proxy.dll tun2proxy.dll uu_fp.dll uu_dp.dll msvcp140.dll vcruntime140.dll; do
+    install -m 0600 "$installed/$file" "$components/$file"
+done
+rm -rf -- "$work/install-prefix" "$work/setup.exe"
+
+echo "Checking both engines after removing the installer and its prefix."
+mkdir "$work/probe"
+(
+    cd "$work/probe"
+    unset DISPLAY WAYLAND_DISPLAY
+    export UU_ENGINE_DIR="$components" WINEARCH=win32
+    "$client" --check-engine-mode 4
+    "$client" --check-engine-mode 8
+)
+
+python3 - "$components" "$build" "$installer_version" "$installer_exit" "$installer_hash" "$client_version" "$work/release.json" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+directory, build, installer_version, installer_exit, installer_hash, client_version, release_file = sys.argv[1:]
+directory = Path(directory)
+release = json.loads(Path(release_file).read_text(encoding="utf-8"))["pc"]
+manifest = {
+    "build": int(build),
+    "architecture": "x86",
+    "website_version": release["version"],
+    "installer_file_version": installer_version,
+    "installer_exit": int(installer_exit),
+    "installer_sha256": installer_hash,
+    "client_file_version": client_version,
+    "files": {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(directory.iterdir())
+    },
+}
+(directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+PY
+mv -T --no-clobber -- "$components" "$output"
+[[ ! -d "$components" ]] || { echo "Output directory already exists." >&2; exit 1; }
+echo "Verified build $build at $output"

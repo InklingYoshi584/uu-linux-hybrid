@@ -12,6 +12,20 @@
 | Linux 接入能否释放资源 | `cargo run --offline -- --check-host-link` | 隔离网络内的 veth、路由及清理路径可用 |
 | Steam 社区能否透明访问 | `cargo run --offline -- --check-steam-host-ingress` | **在线**。复用已保存账号，在测试网络检查已有浏览器的 DNS、TLS、引擎回包及停止回滚 |
 
+## 无桌面首装
+
+以普通用户从仓库根目录运行。实验需要 32 位 Wine、curl、7z、Python 3 和允许用户创建隔离网络命名空间的 Linux 环境。目标目录须尚未创建。建议在仓库忽略的 `.uulinux` 下保存组件。
+
+```sh
+cargo build --locked --offline
+mkdir -p .uulinux
+scripts/check-headless-install target/debug/uu-linux-hybrid .uulinux/first-install-components
+```
+
+脚本读取官网发布信息和 Windows 分发页，从 NetEase CDN 下载安装器，在无网络的临时 Wine prefix 中执行 `/silent /install_path C:\UUInstall`。脚本移除安装包和该 prefix 后，分别运行进程和路由引擎的离线自检。通过后目标目录保存六个 DLL 和 `manifest.json`，其中记录构建号、版本资源、安装器退出码和文件哈希。
+
+5263 安装器返回 `9`，随后已从实际安装目录确认构建号和组件，自检通过。此退出码的官方含义待确认，实验脚本仍要求产物和自检全部通过。 [首装研究记录](../RESEARCH.md#无桌面首装)
+
 ## 如何读 Steam 结果
 
 5256 桌面「Steam商店」包含「steam社区」别名，游戏 ID 为 `59531699e3a8b26643f1c001`。Steam Deck 有独立条目。比较实验时记下游戏 ID、区服、引擎模式、样本版本和构建版本。

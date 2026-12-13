@@ -427,3 +427,13 @@ Rust 已在实际握手中应用官方样本观察到的首包填充范围和字
 ### 从账号会话到加速授权
 
 主窗体 `0x795922` 调用 `0x8b0ac0` 组装 uid、gid、sid 等参数，并在 `0x795950` 分派游戏配置命令 `0x10005`。成功路径 `0x796375` 调用 `0x8c05f0` 处理应答，其中 `0x8c2662` 起解析并保存 `acc_token`。原版将它用于 `0x10015` 申请启动授权及 `0x10014` 获取 ACL。Linux 已取得真实游戏配置，Steam 的 HTTPS 转发已通过实测，普通 TCP 节点授权仍在验证。
+
+
+## 无桌面首装
+
+2026-12-13，验证普通用户能否从官网取得 Windows 组件，并在 Linux 无显示服务的环境中完成静默安装与独立加载。
+
+- 官网发布 JSON 的 `pc.version` 为 `6.25.5`。Windows 下载按钮对应 `adl.netease.com/d/g/uu/c/gw?type=pc`。该入口返回 HTML，其中 `pc_link` 指向 NetEase CDN 的 `/5263/UU-6.25.5.exe`。CDN 构建号与安装后的数字子目录 `5263` 一致。安装器与已安装 `uu.exe` 的 PE 文件版本均为 `6.25.5.94`。 [官网下载页](https://uu.163.com/download/) · [发布 JSON](https://uu.163.com/json/download_info.json)
+- 安装器为 48,982,008 字节的 PE32，SHA-256 为 `2973a169828c56298537f9d4154e127c41ec89745025e1ac08477bb4e430a385`。REA 证据 `ev_a1ecab6dda607c70096bbebd9211c75d31dc76dfb25701d84a5e167080abe20b` 显示其 PKCS#7 内含网易签名者证书。实验依据官网 HTTPS 分发链取得安装器，证书结构检查未验证 Authenticode 信任链。
+- Wine 10.0（Debian）在新建 32 位 prefix 中执行 `/silent /install_path C:\UUInstall`。无显示环境与 Xvfb 对照均退出 `9` 并生成 `drive_c/UUInstall/5263`。安装命令在独立网络命名空间运行。退出码的含义仍待确认。
+- 现有 x86 引擎使用 `local_proxy.dll` 或 `tun2proxy.dll`，依赖 `uu_fp.dll`、`uu_dp.dll`、`msvcp140.dll`、`vcruntime140.dll`。首装脚本仅凭这六个文件，在移除安装器和安装 prefix 后通过两种模式的 DLL 加载、导出检查、冷态停止调用和离线帧读取。随后新工作目录的路由夹具通过正式启停调用（均返回 `0`）、本地 HTTP/UDP 往返和 6 个 IP 包回注。HTTPS helper 使用独立的 x64 组件，本次覆盖进程和路由引擎。

@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::acceleration::{Profile, Zone, ZoneReply};
 
-pub use route_node::{NodeControl, NodeRejection, connect_node_control};
+pub use route_node::{NodeControl, NodeRejection, PendingNodeConnection, connect_node_control};
 use transport::Session;
 pub use transport::{check_hello, connect};
 
@@ -21,8 +21,10 @@ pub const REAL_NAME_REQUIRED: &str =
 pub const MAX_ROUTE_RULE_BYTES: usize = 32_768;
 // Default language initialized by 5256 (0x9bd8ae).
 pub(crate) const CLIENT_LANGUAGE: &str = "en";
+// The 5256 node-selection dialog leaves the initiator empty from profile to node login.
+const NODE_SELECTION_INITIATOR: &str = "";
 pub(crate) const NEW_UDP_FEATURE: i64 = 1016;
-static NEXT_CONTROL_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PROFILE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Deserialize)]
 struct ServiceReply {
@@ -118,15 +120,15 @@ pub struct AccountCredential {
 
 struct RestoreReply {
     result: u16,
-    uid: Option<String>,
+    node_channel: Option<String>,
     membership: Option<Membership>,
     renewed: bool,
 }
 
 pub struct GameControl {
     session: Option<Session>,
-    id: u64,
-    uid: String,
+    latest_profile_id: Option<u64>,
+    node_channel: Option<String>,
     login_id: String,
     membership: Option<Membership>,
     directory_transport: Option<RouteTransportConfig>,
@@ -187,13 +189,19 @@ fn deserialize_new_udp_disabled<'de, D: serde::Deserializer<'de>>(
 }
 
 impl RouteTransportConfig {
-    fn require_plain_tcp(&self) -> io::Result<()> {
-        let primary = [
-            self.tun2proxy_mainlink_tls,
-            self.tun2proxy_mainlink_quic,
-            self.tun2proxy_tcpchannel_tls,
-        ];
-        if primary.into_iter().any(|value| value != Some(0))
+    fn require_plain_tcp(&self, node: &serde_json::Value) -> io::Result<()> {
+        // 5256 also requires a nonzero node port to select main-link TLS
+        // (0x86ebc0) or QUIC (0x85285e).
+        let alternate_link = |setting, field| match setting {
+            Some(0) => false,
+            Some(1) => node.get(field).is_some_and(|port: &serde_json::Value| {
+                !port.is_null() && port.as_u64() != Some(0)
+            }),
+            _ => true,
+        };
+        if alternate_link(self.tun2proxy_mainlink_tls, "tls_port")
+            || alternate_link(self.tun2proxy_mainlink_quic, "quic_port")
+            || self.tun2proxy_tcpchannel_tls != Some(0)
             || self
                 .tun2proxy_tcpchannel_quic
                 .is_some_and(|value| value > 0)
@@ -282,7 +290,9 @@ pub struct RouteNodeSession {
 pub(crate) fn routing_node(profile: &Profile, index: usize) -> io::Result<(Ipv4Addr, u16, u16)> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "响应缺少有效的路由节点授权");
     let node = profile.nodes().get(index).ok_or_else(invalid)?;
-    if node.get("type").and_then(serde_json::Value::as_str) != Some("tun2proxy") {
+    if node.get("type").and_then(serde_json::Value::as_str) != Some("tun2proxy")
+        || profile.node_id(index).is_none()
+    {
         return Err(invalid());
     }
     let port = |field, default| {
@@ -293,7 +303,7 @@ pub(crate) fn routing_node(profile: &Profile, index: usize) -> io::Result<(Ipv4A
                     .and_then(|value| u16::try_from(value).ok())
                     .filter(|port| *port != 0)
             })
-            .unwrap_or(Some(default))
+            .unwrap_or(default)
             .ok_or_else(invalid)
     };
     let address = node
@@ -302,7 +312,13 @@ pub(crate) fn routing_node(profile: &Profile, index: usize) -> io::Result<(Ipv4A
         .and_then(|value| value.parse::<Ipv4Addr>().ok())
         .filter(|node| !node.is_loopback() && !node.is_unspecified() && !node.is_multicast())
         .ok_or_else(invalid)?;
-    Ok((address, port("port", 1194)?, port("netask_port", 1081)?))
+    // 5256 skips entries with no main port (0x8c7762). Only NetAsk
+    // has an implicit port (0x8c7645).
+    Ok((
+        address,
+        port("port", None)?,
+        port("netask_port", Some(1081))?,
+    ))
 }
 
 impl GameControl {
@@ -315,8 +331,19 @@ impl GameControl {
         profile: &Profile,
         index: usize,
     ) -> io::Result<Option<RouteGrant>> {
+        self.authorize_route_with(profile, index, |_| Ok(()), |_| Ok(()))
+            .map(|result| result.map(|(grant, ())| grant))
+    }
+
+    pub fn authorize_route_with<T>(
+        &mut self,
+        profile: &Profile,
+        index: usize,
+        prepare_node: impl FnOnce(&RouteGrant) -> io::Result<T>,
+        connect_node: impl FnOnce(&mut T) -> io::Result<()>,
+    ) -> io::Result<Option<(RouteGrant, T)>> {
         let refreshed;
-        let (profile, index) = if profile.control_id == self.id {
+        let (profile, index) = if self.latest_profile_id == Some(profile.profile_id) {
             (profile, index)
         } else {
             routing_node(profile, index)?;
@@ -337,22 +364,29 @@ impl GameControl {
         };
 
         let mut grant = self.route_grant(profile, index, &profile.game_id)?;
-        self.configure_node_login(&mut grant, profile, index)?;
-        Ok(Some(grant))
+        let pending =
+            self.configure_node_login(&mut grant, profile, index, prepare_node, connect_node)?;
+        Ok(Some((grant, pending)))
     }
 
-    fn configure_node_login(
+    fn configure_node_login<T>(
         &mut self,
         grant: &mut RouteGrant,
         profile: &Profile,
         index: usize,
-    ) -> io::Result<()> {
+        prepare_node: impl FnOnce(&RouteGrant) -> io::Result<T>,
+        connect_node: impl FnOnce(&mut T) -> io::Result<()>,
+    ) -> io::Result<T> {
         grant.password.clear();
         grant.acl_rules.clear();
         grant.node_login = None;
         grant.node_session = None;
         let transport = profile.route_transport_config(self.route_transport_config()?)?;
-        transport.require_plain_tcp()?;
+        let node = profile
+            .nodes()
+            .get(index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "游戏配置缺少所选节点"))?;
+        transport.require_plain_tcp(node)?;
         let login = profile.route_node_login(transport)?;
         let (Some(node_id), Some(token)) = (profile.node_id(index), profile.acceleration_token())
         else {
@@ -401,16 +435,23 @@ impl GameControl {
             result: u16,
             list: Option<serde_json::Value>,
         }
-        let reply: AclReply = self.request(
+        let mut pending = prepare_node(grant)?;
+        let mut session = self
+            .session
+            .take()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "控制连接已关闭，请重试"))?;
+        let reply: AclReply = session.request_after_send(
             0x10014,
             serde_json::json!({
                 "gid": grant.game,
                 "sid": login.server_id,
                 "acc_id": node_id,
                 "acc_token": token,
-                "initiator": "home_page",
+                "initiator": NODE_SELECTION_INITIATOR,
             }),
+            || connect_node(&mut pending),
         )?;
+        self.session = Some(session);
         if reply.result != 200 {
             return Err(io::Error::other(format!(
                 "路由节点 ACL 请求返回 {}",
@@ -432,7 +473,7 @@ impl GameControl {
         grant.password = password;
         grant.acl_rules = rules;
         grant.node_login = Some(login);
-        Ok(())
+        Ok(pending)
     }
 
     pub fn load_directory(&mut self, list_timestamp: &str) -> io::Result<bool> {
@@ -476,12 +517,15 @@ impl GameControl {
         gid: &str,
     ) -> io::Result<RouteGrant> {
         let (node, port, netask_port) = routing_node(profile, index)?;
+        let channel = self.node_channel.as_deref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "账号恢复应答缺少节点登录标识")
+        })?;
         // The selected node receives its password only after the start request succeeds.
         Ok(RouteGrant {
             node,
             port,
             netask_port,
-            username: format!("{}@{}", self.uid, self.login_id),
+            username: format!("{channel}@{}", self.login_id),
             password: String::new(),
             game: gid.to_owned(),
             sni_hosts: profile.route_sni_hosts(),
@@ -506,19 +550,26 @@ impl GameControl {
     }
 
     fn request_profile(&mut self, gid: &str, sid: &str, time_zone: &str) -> io::Result<Profile> {
-        // Matches the home-page entry in 5256. A fresh account path has no
-        // local acceleration history, so no history_acc_ids key is emitted.
+        // 5256 replaces the current acceleration token when it processes a game
+        // profile (0x8c26ea, 0x8c271c). Invalidate stale cached selections as soon
+        // as a new query can reach the server.
+        self.latest_profile_id = None;
         let reply = self.request(
             0x10005,
             serde_json::json!({
-                "uid": self.uid,
+                // 5256 supplies gacc_user_id via 0x7958f8. This is the
+                // saved login ID, also used as the suffix of the node username.
+                "uid": self.login_id,
                 "gid": gid,
                 "sid": sid,
                 "time_zone": time_zone,
-                "initiator": "home_page",
+                "initiator": NODE_SELECTION_INITIATOR,
             }),
         )?;
-        Profile::from_reply(reply, gid, sid, self.id)
+        let profile_id = NEXT_PROFILE_ID.fetch_add(1, Ordering::Relaxed);
+        let profile = Profile::from_reply(reply, gid, sid, profile_id)?;
+        self.latest_profile_id = Some(profile_id);
+        Ok(profile)
     }
 
     pub fn connected(&self) -> bool {
@@ -581,16 +632,16 @@ impl AccountCredential {
         let mut session = Session::connect()?;
         let device = DeviceIdentity::for_ip(session.local_addr()?.ip())?;
         let reply = self.restore_on(&mut session, &device)?;
-        let Some(uid) = reply.uid.filter(|_| reply.result == 200) else {
+        if reply.result != 200 {
             return Ok(Err(reply.result));
-        };
+        }
         Ok(Ok((
             GameControl {
                 session: Some(session),
-                id: NEXT_CONTROL_ID.fetch_add(1, Ordering::Relaxed),
-                uid,
+                latest_profile_id: None,
+                node_channel: reply.node_channel,
                 // The SMS success path stores the phone login ID (0x6e6432).
-                // StartVPN combines that ID with the UID (0x88d89e).
+                // 5263 StartVPN combines that ID with the channel (0x8adcda).
                 login_id: self.phone.clone(),
                 membership: reply.membership,
                 directory_transport: None,
@@ -608,6 +659,7 @@ impl AccountCredential {
         struct Reply {
             result: u16,
             uid: Option<String>,
+            channel: Option<String>,
             token: Option<String>,
             vip: Option<i32>,
         }
@@ -626,10 +678,9 @@ impl AccountCredential {
                 "check_version": true,
             }),
         )?;
-        let uid = reply.uid.filter(|id| !id.is_empty());
         let mut renewed = false;
         if reply.result == 200 {
-            if uid.is_none() {
+            if reply.uid.as_deref().is_none_or(str::is_empty) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "恢复应答缺少账号标识",
@@ -645,7 +696,9 @@ impl AccountCredential {
         }
         Ok(RestoreReply {
             result: reply.result,
-            uid,
+            // 5263 stores the account response's channel in settings slot 0
+            // (0x925fa8 and 0x926ca1), which StartVPN reads for node login.
+            node_channel: reply.channel.filter(|channel| !channel.is_empty()),
             membership: reply.vip.and_then(Membership::from_vip),
             renewed,
         })

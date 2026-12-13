@@ -57,7 +57,7 @@ pub struct Profile {
     fields: Map<String, Value>,
     pub(crate) game_id: String,
     pub(crate) server_id: String,
-    pub(crate) control_id: u64,
+    pub(crate) profile_id: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -392,6 +392,21 @@ impl Profile {
         Ok(config)
     }
 
+    pub fn route_new_udp_enabled(&self, transport: crate::control::RouteTransportConfig) -> bool {
+        // 5256 reads game.flags at 0x8bb17f and checks the directory's disable list.
+        !transport.new_udp_disabled
+            && self
+                .fields
+                .get("game")
+                .and_then(|game| game.get("flags"))
+                .and_then(Value::as_array)
+                .is_some_and(|flags| {
+                    flags
+                        .iter()
+                        .any(|flag| flag.as_i64() == Some(crate::control::NEW_UDP_FEATURE))
+                })
+    }
+
     pub(crate) fn route_node_login(
         &self,
         transport: crate::control::RouteTransportConfig,
@@ -442,16 +457,7 @@ impl Profile {
             zone_name: get(zone, "name")?,
             server_id: get(server, "sid")?,
             server_name: get(server, "name")?,
-            // 5256 reads game.flags at 0x8bb17f and checks the directory's disable list.
-            new_udp: !transport.new_udp_disabled
-                && game
-                    .get("flags")
-                    .and_then(Value::as_array)
-                    .is_some_and(|flags| {
-                        flags
-                            .iter()
-                            .any(|flag| flag.as_i64() == Some(crate::control::NEW_UDP_FEATURE))
-                    }),
+            new_udp: self.route_new_udp_enabled(transport),
             // 5256 reads game.p2p at 0x8bb646 and tests its integer value against 1.
             p2p: game.get("p2p").is_some_and(|value| {
                 value.as_bool() == Some(true)
@@ -516,7 +522,7 @@ impl Profile {
         fields: serde_json::Map<String, serde_json::Value>,
         gid: &str,
         sid: &str,
-        control_id: u64,
+        profile_id: u64,
     ) -> io::Result<Self> {
         let result = fields
             .get("result")
@@ -540,7 +546,7 @@ impl Profile {
             fields,
             game_id: gid.to_owned(),
             server_id: sid.to_owned(),
-            control_id,
+            profile_id,
         })
     }
 

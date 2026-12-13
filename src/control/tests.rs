@@ -7,8 +7,8 @@ use prost::Message;
 use rc4::{KeyInit, Rc4, StreamCipher, consts::U16};
 
 use super::transport::{
-    MAX_LOGIN_REPLY, Packet, hello_packet_5256, hello_public_key_5256, read_frame,
-    read_login_reply, write_frame,
+    MAX_LOGIN_REPLY, Packet, hello_packet, hello_public_key_5256, read_frame, read_login_reply,
+    write_frame,
 };
 
 #[test]
@@ -54,7 +54,7 @@ fn route_transport_uses_game_overrides_and_inherits_directory_settings() {
     let effective = profile.route_transport_config(directory()).unwrap();
     assert_eq!(effective.tun2proxy_mainlink_tls, Some(0));
     assert_eq!(effective.tun2proxy_mainlink_quic, Some(0));
-    effective.require_plain_tcp().unwrap();
+    effective.require_plain_tcp(&serde_json::json!({})).unwrap();
 
     let profile = profile_with(serde_json::json!({
         "tls_config": {"tun2proxy_mainlink_tls": 0},
@@ -67,9 +67,38 @@ fn route_transport_uses_game_overrides_and_inherits_directory_settings() {
     assert_eq!(effective.mainlink_first_packet_random_min_len, Some(4));
     assert_eq!(effective.mainlink_first_packet_random_max_len, Some(8));
     assert_eq!(
-        effective.require_plain_tcp().unwrap_err().kind(),
+        effective
+            .require_plain_tcp(&serde_json::json!({}))
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::Unsupported
     );
+}
+
+#[test]
+fn main_link_transport_requires_the_alternate_port_from_the_selected_node() {
+    let config = RouteTransportConfig {
+        tun2proxy_mainlink_tls: Some(1),
+        tun2proxy_mainlink_quic: Some(1),
+        tun2proxy_tcpchannel_tls: Some(0),
+        ..RouteTransportConfig::default()
+    };
+    for node in [
+        serde_json::json!({"port": 42000}),
+        serde_json::json!({"port": 42000, "tls_port": 0, "quic_port": 0}),
+    ] {
+        config.require_plain_tcp(&node).unwrap();
+    }
+    for node in [
+        serde_json::json!({"tls_port": 443}),
+        serde_json::json!({"quic_port": 443}),
+        serde_json::json!({"quic_port": "invalid"}),
+    ] {
+        assert_eq!(
+            config.require_plain_tcp(&node).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
 }
 
 #[test]
@@ -80,6 +109,8 @@ fn queries_two_games_on_one_restored_stream() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let stream = TcpStream::connect(address).unwrap();
+    let node_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let node_port = node_listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -102,7 +133,7 @@ fn queries_two_games_on_one_restored_stream() {
             (
                 1,
                 0x10001,
-                serde_json::json!({"result": 200, "uid": "test-account", "token": "rotated", "vip": -1}),
+                serde_json::json!({"result": 200, "uid": "123456", "channel": "test-channel", "token": "rotated", "vip": -1}),
             ),
             (2, 0x10003, tcp_config),
             (
@@ -143,7 +174,7 @@ fn queries_two_games_on_one_restored_stream() {
                     "server": {"sid": "test-server", "name": "Test server"},
                     "array": [
                         {"type": "proxy", "ip": "192.0.2.10"},
-                        {"type": "tun2proxy", "ip": "192.0.2.11", "id": "test-route-node"},
+                        {"type": "tun2proxy", "ip": "192.0.2.11", "port": 42000, "id": "test-route-node"},
                         {"type": "rproxy", "ip": "192.0.2.12"},
                     ],
                 }),
@@ -161,10 +192,16 @@ fn queries_two_games_on_one_restored_stream() {
             (
                 7,
                 0x10015,
+                serde_json::json!({"result": 200, "code": "fixture-access-password"}),
+            ),
+            (8, 0x10014, serde_json::json!({"result": 403})),
+            (
+                9,
+                0x10015,
                 serde_json::json!({"result": 419, "code": "ignored"}),
             ),
             (
-                8,
+                10,
                 0x10004,
                 serde_json::json!({
                     "result": 200,
@@ -176,7 +213,7 @@ fn queries_two_games_on_one_restored_stream() {
                 }),
             ),
             (
-                9,
+                11,
                 0x10005,
                 serde_json::json!({
                     "result": 200,
@@ -190,6 +227,7 @@ fn queries_two_games_on_one_restored_stream() {
             let bytes = read_frame(&mut stream, 2048).unwrap();
             let packet = Packet::decode(bytes.as_slice()).unwrap();
             assert_eq!((packet.command, packet.context), (command, Some(context)));
+            assert_eq!(packet.version, Some(5263));
             let mut request_body = packet.body.unwrap();
             receive.apply_keystream(&mut request_body);
             let request: serde_json::Value = serde_json::from_slice(&request_body).unwrap();
@@ -234,7 +272,7 @@ fn queries_two_games_on_one_restored_stream() {
                         "sid": "test-server",
                         "acc_id": "test-route-node",
                         "acc_token": "private-test-token",
-                        "initiator": "home_page",
+                        "initiator": "",
                     })
                 );
             } else {
@@ -248,8 +286,8 @@ fn queries_two_games_on_one_restored_stream() {
                     serde_json::json!({
                         "gid": gid,
                         "sid": sid,
-                        "uid": "test-account",
-                        "initiator": "home_page",
+                        "uid": "10000000000",
+                        "initiator": "",
                         "time_zone": "8",
                     })
                 );
@@ -273,7 +311,26 @@ fn queries_two_games_on_one_restored_stream() {
                 body: Some(body),
                 ..Packet::default()
             };
+            let node = if command == 0x10014 {
+                let (mut node, _) = node_listener.accept().unwrap();
+                node.set_read_timeout(Some(Duration::from_millis(550)))
+                    .unwrap();
+                // The control service holds the reply until the TCP connection exists,
+                // then checks that the client still sent no node login.
+                let error = node.read(&mut [0]).unwrap_err();
+                assert!(matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ));
+                Some(node)
+            } else {
+                None
+            };
             write_frame(&mut stream, &reply.encode_to_vec()).unwrap();
+            if let Some(mut node) = node {
+                node.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(node.read(&mut [0]).unwrap(), 0);
+            }
         }
     });
     stream
@@ -304,8 +361,8 @@ fn queries_two_games_on_one_restored_stream() {
     assert_eq!(account.token, "rotated");
     let mut control = GameControl {
         session: Some(session),
-        id: 1,
-        uid: reply.uid.unwrap(),
+        latest_profile_id: None,
+        node_channel: reply.node_channel,
         login_id: account.phone.clone(),
         membership: reply.membership,
         directory_transport: None,
@@ -318,13 +375,31 @@ fn queries_two_games_on_one_restored_stream() {
         .request_profile(FIRST_GAME, "test-server", "8")
         .unwrap();
     let mut grant = control.route_grant(&profile, 1, FIRST_GAME).unwrap();
-    assert_eq!(grant.username, "test-account@10000000000");
+    assert_eq!(grant.username, "test-channel@10000000000");
     assert_eq!(grant.disable_update_hosts, "one.example_!two.example");
     assert_eq!(grant.tun_dns_mask, Some(11));
     assert!(grant.node_session.is_none());
     assert!(grant.node_login.is_none());
     assert!(grant.password.is_empty());
-    grant = control.authorize_route(&profile, 1).unwrap().unwrap();
+    let prepare = |grant: &RouteGrant| {
+        assert!(grant.password.is_empty());
+        assert!(grant.node_login.is_none());
+        let mut local = grant.clone();
+        local.node = Ipv4Addr::LOCALHOST;
+        local.port = node_port;
+        Ok((local, None))
+    };
+    let connect = |(local, pending): &mut (_, _)| {
+        *pending = Some(PendingNodeConnection::connect(local)?);
+        Ok(())
+    };
+    let (authorized, (_, pending)) = control
+        .authorize_route_with(&profile, 1, prepare, connect)
+        .unwrap()
+        .unwrap();
+    assert!(pending.is_some());
+    drop(pending);
+    grant = authorized;
     assert_eq!(grant.node_login.as_ref().unwrap().server_id, "test-server");
     assert!(grant.node_login.as_ref().unwrap().new_udp);
     assert_eq!(
@@ -335,6 +410,12 @@ fn queries_two_games_on_one_restored_stream() {
     assert_eq!(grant.node_login.as_ref().unwrap().max_udp_connections, -1);
     assert_eq!(grant.password, "fixture-access-password");
     assert_eq!(grant.acl_rules, "whitelist,198.51.100.9/32:443");
+    let acl_error = control
+        .authorize_route_with(&profile, 1, prepare, connect)
+        .err()
+        .unwrap();
+    assert_eq!(acl_error.to_string(), "路由节点 ACL 请求返回 403");
+    assert!(control.connected());
     grant.node_session = Some(RouteNodeSession {
         id: 42.try_into().unwrap(),
         domain_hook: true,
@@ -352,7 +433,13 @@ fn queries_two_games_on_one_restored_stream() {
     assert!(changed_node.acl_rules.is_empty());
     assert!(!control.load_directory("123").unwrap());
     let error = control
-        .configure_node_login(&mut grant, &profile, 1)
+        .configure_node_login(
+            &mut grant,
+            &profile,
+            1,
+            |_| -> io::Result<()> { panic!("start authorization rejected") },
+            |_| Ok(()),
+        )
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(error.to_string(), REAL_NAME_REQUIRED);
@@ -381,7 +468,7 @@ fn queries_two_games_on_one_restored_stream() {
     let next_profile = Profile::from_reply(
         serde_json::from_value(serde_json::json!({
             "result": 200, "gid": SECOND_GAME, "sid": "second-server",
-            "array": [{"type": "tun2proxy", "ip": "192.0.2.22"}],
+            "array": [{"type": "tun2proxy", "ip": "192.0.2.22", "port": 42000, "id": "second-node"}],
         }))
         .unwrap(),
         SECOND_GAME,
@@ -401,12 +488,20 @@ fn queries_two_games_on_one_restored_stream() {
 
 #[test]
 fn reconnect_authorizes_the_same_node_using_the_new_profile() {
+    assert_older_profile_is_refreshed(false);
+}
+
+#[test]
+fn browsing_another_game_on_the_same_connection_refreshes_before_authorization() {
+    assert_older_profile_is_refreshed(true);
+}
+
+fn assert_older_profile_is_refreshed(browse_another_game: bool) {
     let old = serde_json::json!({
         "result": 200,
         "acc_token": "old-grant",
-        "array": [{"type": "tun2proxy", "ip": "192.0.2.11", "id": "selected"}],
+        "array": [{"type": "tun2proxy", "ip": "192.0.2.11", "port": 42000, "id": "selected"}],
     });
-    let old = Profile::from_reply(old.as_object().unwrap().clone(), "game", "server", 1).unwrap();
     let current = serde_json::json!({
         "result": 200,
         "acc_token": "new-grant",
@@ -414,18 +509,19 @@ fn reconnect_authorizes_the_same_node_using_the_new_profile() {
         "zone": {"zid": "zone", "name": "Zone"},
         "server": {"sid": "server", "name": "Server"},
         "array": [
-            {"type": "tun2proxy", "ip": "192.0.2.22", "id": "other"},
+            {"type": "tun2proxy", "ip": "192.0.2.22", "port": 42000, "id": "other"},
             {"type": "proxy", "ip": "192.0.2.11", "id": "selected"},
-            {"type": "tun2proxy", "ip": "192.0.2.33", "id": "selected"},
+            {"type": "tun2proxy", "ip": "192.0.2.33", "port": 42000, "id": "selected"},
         ],
     });
     let withdrawn = serde_json::json!({
         "result": 200, "acc_token": "unused-grant",
-        "array": [{"type": "tun2proxy", "ip": "192.0.2.22", "id": "other"}],
+        "array": [{"type": "tun2proxy", "ip": "192.0.2.22", "port": 42000, "id": "other"}],
     });
     let key = [65_u8; 16];
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let previous = old.clone();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -433,18 +529,28 @@ fn reconnect_authorizes_the_same_node_using_the_new_profile() {
             .unwrap();
         let mut receive = Rc4::<U16>::new(&key.into());
         let mut send = Rc4::<U16>::new(&key.into());
-        for (context, (command, response)) in [
-            (0x10005, current),
+        let mut exchanges = Vec::new();
+        if browse_another_game {
+            exchanges.extend([
+                (0x10005, previous, "game"),
+                (
+                    0x10005,
+                    serde_json::json!({"result": 200, "acc_token": "other-game-grant"}),
+                    "other-game",
+                ),
+            ]);
+        }
+        exchanges.extend([
+            (0x10005, current, "game"),
             (
                 0x10015,
                 serde_json::json!({"result": 200, "code": "new-password"}),
+                "game",
             ),
-            (0x10014, serde_json::json!({"result": 200})),
-            (0x10005, withdrawn),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+            (0x10014, serde_json::json!({"result": 200}), "game"),
+            (0x10005, withdrawn, "game"),
+        ]);
+        for (context, (command, response, game)) in exchanges.into_iter().enumerate() {
             let frame = read_frame(&mut stream, 2048).unwrap();
             let packet = Packet::decode(frame.as_slice()).unwrap();
             assert_eq!(
@@ -455,9 +561,9 @@ fn reconnect_authorizes_the_same_node_using_the_new_profile() {
             receive.apply_keystream(&mut request);
             let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
             if command == 0x10005 {
-                assert_eq!(request["gid"], "game");
+                assert_eq!(request["gid"], game);
                 assert_eq!(request["sid"], "server");
-                assert_eq!(request["uid"], "new-session-account");
+                assert_eq!(request["uid"], "10000000000");
             } else {
                 assert_eq!(request["acc_id"], "selected");
                 assert_eq!(request["acc_token"], "new-grant");
@@ -479,24 +585,54 @@ fn reconnect_authorizes_the_same_node_using_the_new_profile() {
         .unwrap();
     let mut control = GameControl {
         session: Some(Session::from_key(stream, key)),
-        id: 2,
-        uid: "new-session-account".into(),
+        latest_profile_id: None,
+        node_channel: Some("new-session-channel".into()),
         login_id: "10000000000".into(),
         membership: None,
         directory_transport: Some(RouteTransportConfig {
-            tun2proxy_mainlink_tls: Some(0),
-            tun2proxy_mainlink_quic: Some(0),
+            tun2proxy_mainlink_tls: Some(1),
+            tun2proxy_mainlink_quic: Some(1),
             tun2proxy_tcpchannel_tls: Some(0),
             ..RouteTransportConfig::default()
         }),
     };
+    let old = if browse_another_game {
+        let first = control.profile("game", "server").unwrap();
+        control.profile("other-game", "server").unwrap();
+        first
+    } else {
+        Profile::from_reply(old.as_object().unwrap().clone(), "game", "server", 0).unwrap()
+    };
     let grant = control.authorize_route(&old, 0).unwrap().unwrap();
     assert_eq!(grant.node, Ipv4Addr::new(192, 0, 2, 33));
-    assert_eq!(grant.username, "new-session-account@10000000000");
+    assert_eq!(grant.username, "new-session-channel@10000000000");
     assert_eq!(grant.password, "new-password");
     assert!(control.authorize_route(&old, 0).unwrap().is_none());
     drop(control);
     server.join().unwrap();
+}
+
+#[test]
+fn route_selection_requires_a_node_id_and_a_supplied_main_port() {
+    let fields = serde_json::json!({
+        "result": 200,
+        "array": [
+            {"type": "tun2proxy", "ip": "192.0.2.1", "id": "missing-port"},
+            {"type": "tun2proxy", "ip": "192.0.2.2", "id": "zero-port", "port": 0},
+            {"type": "tun2proxy", "ip": "192.0.2.3", "id": "out-of-range", "port": 65536},
+            {"type": "tun2proxy", "ip": "192.0.2.4", "port": 42000},
+            {"type": "tun2proxy", "ip": "192.0.2.5", "id": "valid", "port": 42000}
+        ]
+    });
+    let profile =
+        Profile::from_reply(fields.as_object().unwrap().clone(), "game", "server", 0).unwrap();
+    for index in 0..4 {
+        assert!(!profile.has_route_node(index));
+    }
+    assert_eq!(
+        routing_node(&profile, 4).unwrap(),
+        (Ipv4Addr::new(192, 0, 2, 5), 42000, 1081)
+    );
 }
 
 #[test]
@@ -587,21 +723,21 @@ impl<R: Read> Read for OneByte<R> {
 fn hello_packet_is_framed_without_an_account_or_request_context() {
     let modulus = [0xa7; 64];
     for suffix in [&[][..], &[99; 10][..], &[0; 59][..]] {
-        let hello = hello_packet_5256(&modulus, suffix).unwrap();
+        let hello = hello_packet(&modulus, suffix).unwrap();
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &hello.encode_to_vec()).unwrap();
         let payload = read_frame(&mut Cursor::new(bytes), 256).unwrap();
         let wire = Packet::decode(payload.as_slice()).unwrap();
         assert_eq!(
             (wire.command, wire.context, wire.version, wire.reserve),
-            (1, None, Some(5256), Some(0))
+            (1, None, Some(5263), Some(0))
         );
         let body = wire.body.unwrap();
         assert_eq!(&body[..65], &hello_public_key_5256(&modulus));
         assert_eq!(&body[65..], suffix);
     }
     for invalid in [&[0; 9][..], &[0; 60][..], &[100; 10][..]] {
-        assert!(hello_packet_5256(&modulus, invalid).is_err());
+        assert!(hello_packet(&modulus, invalid).is_err());
     }
 }
 

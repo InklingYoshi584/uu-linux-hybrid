@@ -10,7 +10,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    RouteGrant, RouteNodeSession,
+    NODE_SELECTION_INITIATOR, RouteGrant, RouteNodeSession,
     transport::{read_frame, write_frame},
 };
 
@@ -166,61 +166,92 @@ fn domain_hook_update(key: &str, packet: ProxyPacket) -> io::Result<bool> {
 }
 
 pub fn connect_node_control(grant: &mut RouteGrant) -> io::Result<NodeControl> {
-    grant.node_session = None;
-    let login = grant.node_login.as_ref().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "当前节点缺少已确认的控制配置")
-    })?;
-    let endpoint = SocketAddr::from((grant.node, grant.port));
-    let key = endpoint.to_string();
-    let mut random = [0; 100];
-    openssl::rand::rand_bytes(&mut random).map_err(io::Error::other)?;
-    let rand_data: String = random[..50 + usize::from(random[99] % 50)]
-        .iter()
-        .map(|&byte| byte % 100)
-        // The 5256 JSON writer consumes a C string and stops at the first zero.
-        .take_while(|&byte| byte != 0)
-        .map(char::from)
-        .collect();
-    let mut request = serde_json::json!({
-        "username": grant.username,
-        "password": grant.password,
-        "game_id": grant.game,
-        "game_name": login.game_name,
-        "zone_id": login.zone_id,
-        "zone_name": login.zone_name,
-        "server_id": login.server_id,
-        "server_name": login.server_name,
-        "tcp_proxy_encrypt_on": 1,
-        "is_p2p_game": u8::from(login.p2p),
-        "max_udp_connections": login.max_udp_connections,
-        "need_udp_reconnect": 1,
-        "support_acclink": 0,
-        "udp_header_extend_size": 5,
-        "rand_data": rand_data,
-        "support_quic_extend": 1,
-        "initiator": "home_page",
-    });
-    if login.new_udp {
-        request["use_new_udp_proto"] = 1.into();
-        request["support_kcp"] = 1.into();
-        request["support_pure_grp"] = 1.into();
+    PendingNodeConnection::connect(grant)?.login(grant)
+}
+
+pub struct PendingNodeConnection {
+    stream: TcpStream,
+    endpoint: SocketAddr,
+    login_at: Instant,
+}
+
+impl PendingNodeConnection {
+    pub fn connect(grant: &RouteGrant) -> io::Result<Self> {
+        let endpoint = SocketAddr::from((grant.node, grant.port));
+        let timeout = Duration::from_secs(5);
+        let stream = TcpStream::connect_timeout(&endpoint, timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        Ok(Self {
+            stream,
+            endpoint,
+            login_at: Instant::now() + NODE_LOGIN_DELAY,
+        })
     }
-    let frame = make_node_frame(&key, 1, request)?;
-    let timeout = Duration::from_secs(5);
-    let mut stream = TcpStream::connect_timeout(&endpoint, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    // The 5256 connection callback waits before sending the initial login (0x870d91).
-    std::thread::sleep(NODE_LOGIN_DELAY);
-    write_frame(&mut stream, &frame)?;
-    let session = read_node_session(&mut stream, &key, login.udp_over_tcp)?;
-    grant.node_session = Some(session);
-    Ok(NodeControl {
-        stream,
-        key,
-        next_heartbeat: Instant::now() + HEARTBEAT_INTERVAL,
-        pending: Vec::new(),
-    })
+
+    pub fn login(self, grant: &mut RouteGrant) -> io::Result<NodeControl> {
+        let Self {
+            mut stream,
+            endpoint,
+            login_at,
+        } = self;
+        grant.node_session = None;
+        let login = grant.node_login.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "当前节点缺少已确认的控制配置")
+        })?;
+        if endpoint != SocketAddr::from((grant.node, grant.port)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "节点连接与授权地址不匹配",
+            ));
+        }
+        let key = endpoint.to_string();
+        let mut random = [0; 100];
+        openssl::rand::rand_bytes(&mut random).map_err(io::Error::other)?;
+        let rand_data: String = random[..50 + usize::from(random[99] % 50)]
+            .iter()
+            .map(|&byte| byte % 100)
+            // The 5256 JSON writer consumes a C string and stops at the first zero.
+            .take_while(|&byte| byte != 0)
+            .map(char::from)
+            .collect();
+        let mut request = serde_json::json!({
+            "username": grant.username,
+            "password": grant.password,
+            "game_id": grant.game,
+            "game_name": login.game_name,
+            "zone_id": login.zone_id,
+            "zone_name": login.zone_name,
+            "server_id": login.server_id,
+            "server_name": login.server_name,
+            "tcp_proxy_encrypt_on": 1,
+            "is_p2p_game": u8::from(login.p2p),
+            "max_udp_connections": login.max_udp_connections,
+            "need_udp_reconnect": 1,
+            "support_acclink": 0,
+            "udp_header_extend_size": 5,
+            "rand_data": rand_data,
+            "support_quic_extend": 1,
+            "initiator": NODE_SELECTION_INITIATOR,
+        });
+        if login.new_udp {
+            request["use_new_udp_proto"] = 1.into();
+            request["support_kcp"] = 1.into();
+            request["support_pure_grp"] = 1.into();
+        }
+        let frame = make_node_frame(&key, 1, request)?;
+        // The 5256 connection callback waits before sending the initial login (0x870d91).
+        std::thread::sleep(login_at.saturating_duration_since(Instant::now()));
+        write_frame(&mut stream, &frame)?;
+        let session = read_node_session(&mut stream, &key, login.udp_over_tcp)?;
+        grant.node_session = Some(session);
+        Ok(NodeControl {
+            stream,
+            key,
+            next_heartbeat: Instant::now() + HEARTBEAT_INTERVAL,
+            pending: Vec::new(),
+        })
+    }
 }
 
 fn make_node_frame(key: &str, command: i32, value: serde_json::Value) -> io::Result<Vec<u8>> {
@@ -478,7 +509,7 @@ mod tests {
                 serde_json::json!({
                     "game_id": "fixture-game",
                     "game_name": "Fixture Game",
-                    "initiator": "home_page",
+                    "initiator": "",
                     "is_p2p_game": 1,
                     "max_udp_connections": -1,
                     "need_udp_reconnect": 1,

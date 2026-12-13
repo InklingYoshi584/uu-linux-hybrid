@@ -10,7 +10,7 @@ use std::{
 
 use uu_linux_hybrid::{
     acceleration::{Profile, Zone},
-    control::{GameControl, NodeRejection, RouteGrant},
+    control::{GameControl, NodeRejection, PendingNodeConnection, RouteGrant, RouteNodeLogin},
 };
 
 use crate::{chromium_probe, credentials::Store, tun};
@@ -60,7 +60,16 @@ pub fn run(client: Client) -> Result<()> {
             }
         }
     }
-    let (_control, grant) = fetch_grant(GAME)?;
+    let (mut control, profile) = fetch_profile(GAME)?;
+    let index = route_candidate(&profile)?;
+    let (grant, mut session) = control
+        .authorize_route_with(
+            &profile,
+            index,
+            |grant| Namespace::prepare_route(grant, Some(client)),
+            Namespace::connect_node,
+        )?
+        .ok_or("联测期间节点配置已变更")?;
     println!("已取得 Steam 智能匹配的路由节点授权。");
     println!(
         "官方路由引擎收到 {} 字节的域名规则。",
@@ -71,7 +80,13 @@ pub fn run(client: Client) -> Result<()> {
         "节点数据端口 {}，NetAsk 端口 {}，SNI 端口偏移 {offset}，扩展端口 {ext}，更新端口 {update}。",
         grant.port, grant.netask_port
     );
-    with_uplink(&grant, client)
+    session.finish_route(&grant, Some(client))?;
+    drop(session.input.take());
+    io::copy(&mut session.output, &mut io::stdout().lock())?;
+    if !session.worker.wait()?.success() {
+        return Err("Steam 路由联测未通过".into());
+    }
+    Ok(())
 }
 
 fn fetch_profile(game_id: &str) -> Result<(GameControl, Profile)> {
@@ -147,6 +162,14 @@ pub fn inspect_domain(game_id: &str, host: &str) -> Result<()> {
         }
     );
     let config = profile.route_transport_config(control.route_transport_config()?)?;
+    println!(
+        "节点登录声明新版 UDP、KCP 和 Pure GRP：{}。",
+        if profile.route_new_udp_enabled(config) {
+            "是"
+        } else {
+            "否"
+        }
+    );
     for (name, value) in [
         ("tun2proxy_mainlink_tls", config.tun2proxy_mainlink_tls),
         ("tun2proxy_mainlink_quic", config.tun2proxy_mainlink_quic),
@@ -188,17 +211,22 @@ pub fn inspect_domain(game_id: &str, host: &str) -> Result<()> {
 
 fn fetch_grant(game_id: &str) -> Result<(GameControl, RouteGrant)> {
     let (mut control, profile) = fetch_profile(game_id)?;
-    let node = profile
-        .ranked_candidates()
-        .into_iter()
-        .find(|candidate| profile.has_route_node(candidate.index))
-        .ok_or("智能匹配未提供路由节点")?;
+    let index = route_candidate(&profile)?;
     let grant = control
-        .authorize_route(&profile, node.index)
+        .authorize_route(&profile, index)
         .map_err(|error| format!("准备节点控制连接失败（{error}）"))?
         .ok_or("联测期间节点配置已变更")?;
     println!("加速授权与路由节点 ACL 请求已获网易确认。");
     Ok((control, grant))
+}
+
+fn route_candidate(profile: &Profile) -> Result<usize> {
+    profile
+        .ranked_candidates()
+        .into_iter()
+        .find(|candidate| profile.has_route_node(candidate.index))
+        .map(|candidate| candidate.index)
+        .ok_or_else(|| "智能匹配未提供路由节点".into())
 }
 
 #[derive(Clone, Copy)]
@@ -230,34 +258,9 @@ fn host_resources(targets: &[String]) -> Result<Vec<(&str, &str)>> {
 }
 
 pub fn check_host_ingress(game: &str, targets: &[String]) -> Result<()> {
-    let resources = host_resources(targets)?;
+    host_resources(targets)?;
     // The Windows client keeps the account control connection while opening the node session.
     let (_control, grant) = fetch_grant(game)?;
-    if std::env::var_os("UU_HOST_WEB_TRACE").is_some() {
-        let update_rules = grant
-            .disable_update_hosts
-            .split('_')
-            .filter(|rule| !rule.is_empty())
-            .count();
-        eprintln!("5256 自定义更新规则 {update_rules} 条。");
-        if let Some(mask) = grant.tun_dns_mask {
-            eprintln!("5256 收到游戏配置 tun_dns_cheat 掩码 {mask}。");
-        }
-        for (host, _) in resources {
-            let escaped = host.replace('.', "\\.");
-            let candidates = grant
-                .sni_hosts
-                .split('_')
-                .filter_map(|rule| rule.split_whitespace().next())
-                .filter(|name| name.contains(host) || name.contains(&escaped))
-                .collect::<Vec<_>>();
-            let resolve_mentions =
-                grant.resolve_hosts.contains(host) || grant.resolve_hosts.contains(&escaped);
-            eprintln!(
-                "{host} 直接 SNI 规则 {candidates:?}，resolve_domains 字面子串匹配 {resolve_mentions}。"
-            );
-        }
-    }
     let mut simulation = Namespace::start_mode(&grant, Mode::HostFixture(targets))?;
     drop(simulation.input.take());
     io::copy(&mut simulation.output, &mut io::stdout().lock())?;
@@ -325,27 +328,6 @@ pub fn host_fixture_namespace(targets: &[String]) -> Result<()> {
     stopped?;
     let mut report = String::new();
     session.output.read_to_string(&mut report)?;
-    if std::env::var_os("UU_HOST_WEB_TRACE").is_some() {
-        let stages = report
-            .lines()
-            .filter(|line| {
-                [
-                    "dns_resolution=",
-                    "dns_transport=",
-                    "tcp_route=",
-                    "tun_adapter=",
-                ]
-                .iter()
-                .any(|prefix| line.starts_with(prefix))
-            })
-            .fold(std::collections::BTreeMap::new(), |mut counts, stage| {
-                *counts.entry(stage).or_insert(0u32) += 1;
-                counts
-            });
-        for (stage, count) in stages {
-            eprintln!("{stage} 次数 {count}");
-        }
-    }
     let injected = report
         .lines()
         .find_map(|line| line.strip_prefix("forwarded_packets="))
@@ -420,16 +402,6 @@ fn ip_route(address: std::net::Ipv4Addr) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&route.stdout).into_owned())
 }
 
-fn with_uplink(grant: &RouteGrant, client: Client) -> Result<()> {
-    let mut session = Namespace::start(grant, Some(client))?;
-    drop(session.input.take());
-    io::copy(&mut session.output, &mut io::stdout().lock())?;
-    if !session.worker.wait()?.success() {
-        return Err("Steam 路由联测未通过".into());
-    }
-    Ok(())
-}
-
 pub struct Namespace {
     worker: Child,
     uplink: Option<Child>,
@@ -442,8 +414,29 @@ pub struct Namespace {
 }
 
 impl Namespace {
-    pub fn start(grant: &RouteGrant, client: Option<Client>) -> Result<Self> {
-        Self::start_mode(grant, client.map_or(Mode::Route, Mode::Probe))
+    pub fn prepare_route(grant: &RouteGrant, client: Option<Client>) -> io::Result<Self> {
+        let mode = client.map_or(Mode::Route, Mode::Probe);
+        let mut session =
+            Self::prepare(grant, mode).map_err(|error| io::Error::other(error.to_string()))?;
+        writeln!(session.input.as_mut().unwrap(), "prepare_node")?;
+        if session.event(&AtomicBool::new(false), Duration::from_secs(5))? != "node_prepared" {
+            return Err(io::Error::other("节点隔离出口未返回就绪状态"));
+        }
+        Ok(session)
+    }
+
+    pub fn connect_node(&mut self) -> io::Result<()> {
+        writeln!(self.input.as_mut().unwrap(), "connect_node")
+    }
+
+    pub fn finish_route(&mut self, grant: &RouteGrant, client: Option<Client>) -> Result<()> {
+        let input = self.input.as_mut().unwrap();
+        serde_json::to_writer(
+            &mut *input,
+            &(&grant.password, &grant.acl_rules, &grant.node_login),
+        )?;
+        writeln!(input)?;
+        self.enable_route(client.map_or(Mode::Route, Mode::Probe), None)
     }
 
     fn start_mode(grant: &RouteGrant, mode: Mode<'_>) -> Result<Self> {
@@ -455,6 +448,12 @@ impl Namespace {
         mode: Mode<'_>,
         fixture_parent: Option<&std::ffi::OsStr>,
     ) -> Result<Self> {
+        let mut session = Self::prepare(grant, mode)?;
+        session.enable_route(mode, fixture_parent)?;
+        Ok(session)
+    }
+
+    fn prepare(grant: &RouteGrant, mode: Mode<'_>) -> Result<Self> {
         let original = fs::read_link("/proc/self/ns/net")?;
         let mut command = Command::new("unshare");
         if matches!(mode, Mode::Probe(Client::Chromium) | Mode::HostFixture(_)) {
@@ -538,22 +537,31 @@ impl Namespace {
         if signal != *b"1" {
             return Err("隔离出口没有返回就绪状态".into());
         }
-        session.host = match mode {
+        Ok(session)
+    }
+
+    fn enable_route(
+        &mut self,
+        mode: Mode<'_>,
+        fixture_parent: Option<&std::ffi::OsStr>,
+    ) -> Result<()> {
+        self.host = match mode {
             Mode::HostFixtureRoute => Some(crate::host_link::HostHelper::start_real_fixture(
-                session.worker.id(),
+                self.worker.id(),
                 fixture_parent.expect("outer network identity"),
             )?),
             Mode::Route if crate::host_link::enabled() => {
-                Some(crate::host_link::HostHelper::start(session.worker.id())?)
+                Some(crate::host_link::HostHelper::start(self.worker.id())?)
             }
             _ => None,
         };
-        if session.host.is_some() {
+        let input = self.input.as_mut().unwrap();
+        if self.host.is_some() {
             writeln!(input, "uplink_ready host")?;
         } else {
             writeln!(input, "uplink_ready")?;
         }
-        Ok(session)
+        Ok(())
     }
 
     pub fn wait_ready(&mut self, cancel: &AtomicBool) -> io::Result<()> {
@@ -914,13 +922,38 @@ fn namespace_input() -> Result<(RouteGrant, BufReader<io::Stdin>, String)> {
 
 pub fn in_namespace(client: Option<Client>) -> Result<()> {
     tun::require_isolation()?;
-    let (grant, input, mode) = namespace_input()?;
+    let (mut grant, mut input, mut mode) = namespace_input()?;
+    let mut pending = None;
+    if mode == "prepare_node" {
+        tun::configure_uplink(&grant)?;
+        println!("node_prepared");
+        match read_command(&mut input) {
+            Ok(command) if command == "connect_node" => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            _ => return Err("缺少节点建连指令".into()),
+        }
+        pending = Some(PendingNodeConnection::connect(&grant));
+        let authorization = match read_command(&mut input) {
+            Ok(line) => line,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let (password, acl_rules, login): (String, String, RouteNodeLogin) =
+            serde_json::from_str(&authorization)?;
+        if password.is_empty() {
+            return Err("节点登录缺少启动授权".into());
+        }
+        grant.password = password;
+        grant.acl_rules = acl_rules;
+        grant.node_login = Some(login);
+        mode = read_command(&mut input)?;
+    }
     if mode != "uplink_ready" && (client.is_some() || mode != "uplink_ready host") {
         return Err("缺少隔离出口".into());
     }
     match client {
-        Some(client) => tun::steam_bridge(&grant, client),
-        None => tun::serve_route(&grant, input, mode == "uplink_ready host"),
+        Some(client) => tun::steam_bridge(&grant, client, pending),
+        None => tun::serve_route(&grant, input, mode == "uplink_ready host", pending),
     }
 }
 

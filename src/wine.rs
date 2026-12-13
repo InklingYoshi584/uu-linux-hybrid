@@ -420,15 +420,18 @@ impl Client {
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>();
-                let expected = match engine {
+                let supported = match engine {
                     Engine::LocalProxy => {
-                        "9564b78e97af68005f72e5e866c6db4fadf4bbb027aae54d96e1edba874e5a7e"
+                        hash == "9564b78e97af68005f72e5e866c6db4fadf4bbb027aae54d96e1edba874e5a7e"
                     }
-                    Engine::Tun2Proxy => {
+                    // The 5263 route DLL differs only in PE signing and build metadata.
+                    Engine::Tun2Proxy => matches!(
+                        hash.as_str(),
                         "9605c334181c198a9afb19c6a7ed140559a97404fdfbc5309d48d8e9d5690415"
-                    }
+                            | "e2135afc7017441b4481265d6f5c5fbcc935368bd488c8179349194ed31f6427"
+                    ),
                 };
-                if hash != expected {
+                if !supported {
                     return Err(format!("{module} 的版本校验失败。"));
                 }
             }

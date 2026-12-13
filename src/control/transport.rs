@@ -12,6 +12,7 @@ use rc4::{KeyInit, Rc4, StreamCipher, consts::U16};
 use serde::Deserialize;
 
 pub(super) const MAX_LOGIN_REPLY: usize = 64 * 1024;
+const CONTROL_VERSION: i32 = 5263;
 const MAX_CONFIG_REPLY: usize = 0x00ff_ffff;
 const MAX_DECOMPRESSED_REPLY: usize = 20 * 1024 * 1024;
 
@@ -88,9 +89,9 @@ pub(super) fn hello_public_key_5256(modulus_be: &[u8; 64]) -> [u8; 65] {
     key
 }
 
-/// Assemble the normal 5256 pre-login hello. The caller supplies the public
+/// Assemble the pre-login hello. The caller supplies the public
 /// modulus and the suffix produced for the selected connection configuration.
-pub(super) fn hello_packet_5256(modulus_be: &[u8; 64], suffix: &[u8]) -> io::Result<Packet> {
+pub(super) fn hello_packet(modulus_be: &[u8; 64], suffix: &[u8]) -> io::Result<Packet> {
     if !suffix.is_empty()
         && (!(10..=59).contains(&suffix.len()) || suffix.iter().any(|&byte| byte >= 100))
     {
@@ -104,7 +105,7 @@ pub(super) fn hello_packet_5256(modulus_be: &[u8; 64], suffix: &[u8]) -> io::Res
     Ok(Packet {
         command: 1,
         reserve: Some(0),
-        version: Some(5256),
+        version: Some(CONTROL_VERSION),
         body: Some(body),
         ..Packet::default()
     })
@@ -130,7 +131,7 @@ fn exchange_hello(stream: &mut TcpStream) -> io::Result<[u8; 16]> {
     for byte in &mut padding[..length] {
         *byte %= 100;
     }
-    let request = hello_packet_5256(&modulus, &padding[..length])?;
+    let request = hello_packet(&modulus, &padding[..length])?;
     stream.set_write_timeout(Some(Duration::from_secs(6)))?;
     stream.set_read_timeout(Some(Duration::from_secs(6)))?;
     write_frame(stream, &request.encode_to_vec())?;
@@ -199,6 +200,15 @@ impl Session {
         command: i32,
         value: serde_json::Value,
     ) -> io::Result<T> {
+        self.request_after_send(command, value, || Ok(()))
+    }
+
+    pub(super) fn request_after_send<T: serde::de::DeserializeOwned>(
+        &mut self,
+        command: i32,
+        value: serde_json::Value,
+        after_send: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<T> {
         let context = if command >= 0x10001 {
             let context = self.next_context;
             self.next_context = context.wrapping_add(1);
@@ -212,11 +222,12 @@ impl Session {
             command,
             context,
             reserve: Some(0),
-            version: Some(5256),
+            version: Some(CONTROL_VERSION),
             body: Some(body),
             ..Packet::default()
         };
         write_frame(&mut self.stream, &request.encode_to_vec())?;
+        after_send()?;
         let max_reply = if matches!(command, 0x10003 | 0x10005 | 0x10014) {
             MAX_CONFIG_REPLY
         } else {

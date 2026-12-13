@@ -139,7 +139,7 @@ async fn route_bridge(State(state): State<Diagnostics>) -> Result<StatusCode, Ap
             Ok(()) => Step::new(
                 TITLE,
                 Outcome::Passed,
-                "本地 HTTP 请求已通过 Linux TUN 和 Wine 路由引擎往返，引擎已停止。",
+                "本地 HTTP 和 UDP 已通过 Linux TUN 和 Wine 路由引擎往返，引擎已停止。",
             ),
             Err(reason) => Step::new(TITLE, Outcome::Failed, reason),
         };

@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use uu_linux_hybrid::control::{NodeControl, NodeRejection, RouteGrant};
+use uu_linux_hybrid::control::{NodeControl, NodeRejection, PendingNodeConnection, RouteGrant};
 
 use crate::{
     chromium_probe,
@@ -116,7 +116,7 @@ pub fn diagnose(check: OfflineCheck) -> Result<(), String> {
     } else if stderr.contains("Operation not permitted") || stderr.contains("PermissionDenied") {
         "命名空间内创建或配置 TUN 失败，请检查网卡设备权限"
     } else if matches!(check, OfflineCheck::Bridge) {
-        "Wine 路由引擎启动、本地 HTTP 转发或停止未通过"
+        "Wine 路由引擎的启动、TCP/UDP 转发或停止检测未通过"
     } else {
         "隔离 TUN 样本收发未通过"
     };
@@ -213,14 +213,15 @@ const ORIGIN_PORT: u16 = 42000;
 const ORIGIN_BODY: &str = "uu-linux-hybrid route bridge";
 
 pub fn bridge_fixture() -> Result<(), Box<dyn std::error::Error>> {
-    run_bridge(None, SteamClient::Curl, None, false)
+    run_bridge(None, SteamClient::Curl, None, false, None)
 }
 
 pub(crate) fn steam_bridge(
     grant: &RouteGrant,
     client: SteamClient,
+    pending: Option<io::Result<PendingNodeConnection>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    run_bridge(Some(grant), client, None, false)
+    run_bridge(Some(grant), client, None, false, pending)
 }
 
 enum RouteCommand {
@@ -232,6 +233,7 @@ pub fn serve_route(
     grant: &RouteGrant,
     mut input: impl BufRead + Send + 'static,
     host_connected: bool,
+    pending: Option<io::Result<PendingNodeConnection>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (commands, receiver) = mpsc::sync_channel(1);
     thread::spawn(move || {
@@ -256,6 +258,7 @@ pub fn serve_route(
         SteamClient::Curl,
         Some(receiver),
         host_connected,
+        pending,
     )
 }
 
@@ -264,6 +267,7 @@ fn run_bridge(
     client: SteamClient,
     commands: Option<Receiver<RouteCommand>>,
     host_connected: bool,
+    pending: Option<io::Result<PendingNodeConnection>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     require_isolation()?;
     let mut tun = Tun::create()?;
@@ -272,7 +276,10 @@ fn run_bridge(
     let mut authorised_grant = grant.filter(|grant| grant.node_login.is_some()).cloned();
     let mut node_control = None;
     let (server, _dns_sink) = if let Some(grant) = authorised_grant.as_ref().or(grant) {
-        configure_route(&tun, grant)?;
+        if pending.is_none() {
+            configure_uplink(grant)?;
+        }
+        configure_route(&tun)?;
         (None, Some(UdpSocket::bind((PROBE_DNS, 53))?))
     } else {
         configure_fixture_route(&tun)?;
@@ -280,7 +287,11 @@ fn run_bridge(
         (Some(thread::spawn(move || respond(origin))), None)
     };
     if let Some(grant) = authorised_grant.as_mut() {
-        match uu_linux_hybrid::control::connect_node_control(grant) {
+        let connection = match pending {
+            Some(connection) => connection.and_then(|connection| connection.login(grant)),
+            None => uu_linux_hybrid::control::connect_node_control(grant),
+        };
+        match connection {
             Ok(control) => node_control = Some(control),
             Err(error) => {
                 if commands.is_some() {
@@ -391,7 +402,7 @@ fn run_bridge(
     if let Some(server) = server {
         server.join().map_err(|_| "本地测试源站异常退出")??;
         println!(
-            "本地 HTTP 请求与应答均已通过 Linux TUN 和官方路由 DLL。回注 {injected} 个 IP 包，引擎已停止。"
+            "本地 HTTP 和 UDP 均已通过 Linux TUN 和官方路由 DLL 往返。回注 {injected} 个 IP 包，引擎已停止。"
         );
     } else if persistent {
         println!("forwarded_packets={injected}");
@@ -421,6 +432,7 @@ fn exchange(
     let mut submitted = 0;
     let mut injected = 0;
     let mut app: Option<(Child, Stage)> = None;
+    let mut udp_fixture = None;
     let mut outcome = None;
     let mut engine_ready = node.is_none();
     let mut announced = false;
@@ -511,6 +523,8 @@ fn exchange(
                                 Ok(_) => println!("probe_error 未观察到本次请求的 TUN 回包"),
                                 Err(error) => println!("probe_error {error}"),
                             }
+                        } else if node.is_none() && result.is_ok() {
+                            udp_fixture = Some((start_udp_fixture(), injected));
                         } else {
                             outcome = Some(result.map(|code| {
                                 code.map(|code| format!("Steam 社区 HTTPS {code}，证书校验通过"))
@@ -530,6 +544,26 @@ fn exchange(
                         });
                         drop(child.stdin.take());
                     }
+                }
+            }
+            if let Some((result, before)) = &udp_fixture {
+                let result = match result.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => {
+                        Some(Err(io::Error::other("本地 UDP 检测异常退出")))
+                    }
+                };
+                if let Some(result) = result {
+                    outcome = Some(result.and_then(|()| {
+                        if injected > *before {
+                            Ok(None)
+                        } else {
+                            Err(io::Error::other("未观察到本地 UDP 测试的 TUN 回包"))
+                        }
+                    }));
+                    udp_fixture = None;
+                    drop(child.stdin.take());
                 }
             }
             if stopping || child.stdin.is_none() {
@@ -654,7 +688,7 @@ fn check_curl(output: Output, steam: bool) -> io::Result<Option<u16>> {
     Ok(None)
 }
 
-fn configure_route(tun: &Tun, grant: &RouteGrant) -> io::Result<()> {
+pub(crate) fn configure_uplink(grant: &RouteGrant) -> io::Result<()> {
     let relays = route_sni_relays(&grant.sni_hosts);
     let [offset, extension, update] = grant.sni_ports;
     let sni_ports: BTreeSet<u16> = [443 + offset, extension, update]
@@ -706,7 +740,10 @@ fn configure_route(tun: &Tun, grant: &RouteGrant) -> io::Result<()> {
             UPLINK,
         ])?;
     }
-    ip(&["route", "del", "default", "dev", UPLINK])?;
+    ip(&["route", "del", "default", "dev", UPLINK])
+}
+
+fn configure_route(tun: &Tun) -> io::Result<()> {
     ip(&["addr", "add", &format!("{PROBE_DNS}/32"), "dev", "lo"])?;
     let sysctl = format!("/proc/sys/net/ipv4/conf/{}", tun.name);
     fs::write(format!("{sysctl}/accept_local"), "1")?;
@@ -845,7 +882,7 @@ fn route_curl(host: &str, destination: &str) -> io::Result<Child> {
 
 fn configure_fixture_route(tun: &Tun) -> io::Result<()> {
     let host_route = format!("{ORIGIN_IP}/32");
-    // Only the test curl uses the TUN route. The DLL's unbound socket reaches loopback.
+    // Only the fixture clients use the TUN route. The DLL's unbound sockets reach loopback.
     ip(&["addr", "add", &host_route, "dev", "lo"])?;
     ip(&[
         "route",
@@ -864,6 +901,38 @@ fn configure_fixture_route(tun: &Tun) -> io::Result<()> {
     let sysctl = format!("/proc/sys/net/ipv4/conf/{}", tun.name);
     fs::write(format!("{sysctl}/accept_local"), "1")?;
     fs::write(format!("{sysctl}/rp_filter"), "0")
+}
+
+fn start_udp_fixture() -> Receiver<io::Result<()>> {
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let result = check_udp_fixture()
+            .map_err(|error| io::Error::new(error.kind(), format!("本地 UDP 往返失败（{error}）")));
+        let _ = send.send(result);
+    });
+    receive
+}
+
+fn check_udp_fixture() -> io::Result<()> {
+    const REQUEST: &[u8] = b"uu-linux-hybrid UDP request";
+    const RESPONSE: &[u8] = b"uu-linux-hybrid UDP response";
+    let origin = UdpSocket::bind((ORIGIN_IP, ORIGIN_PORT))?;
+    let client = UdpSocket::bind((BRIDGE_IP, 0))?;
+    origin.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.connect((ORIGIN_IP, ORIGIN_PORT))?;
+    client.send(REQUEST)?;
+    let mut packet = [0; 128];
+    let (size, peer) = origin.recv_from(&mut packet)?;
+    if &packet[..size] != REQUEST {
+        return Err(io::Error::other("本地源站未收到 UDP 测试请求"));
+    }
+    origin.send_to(RESPONSE, peer)?;
+    let size = client.recv(&mut packet)?;
+    if &packet[..size] != RESPONSE {
+        return Err(io::Error::other("测试客户端未收到预期 UDP 应答"));
+    }
+    Ok(())
 }
 
 fn fixture_curl() -> io::Result<Child> {

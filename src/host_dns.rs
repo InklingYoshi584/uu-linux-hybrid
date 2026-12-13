@@ -219,9 +219,6 @@ pub fn start_engine_gateway(rules: &str, resolve_hosts: &str) -> io::Result<()> 
             // redirection requires an engine-generated address for the whole QNAME.
             let eligible = patterns.is_empty() || patterns.is_match(host.as_bytes());
             if !eligible || active.load(Ordering::Relaxed) >= 24 {
-                if std::env::var_os("UU_HOST_WEB_TRACE").is_some() {
-                    eprintln!("DNS 查询走普通解析，已载入 {} 条选择规则。", patterns.len());
-                }
                 let _ = listener.send_to(&question.reply(packet, &[]), source);
                 continue;
             }
@@ -230,11 +227,7 @@ pub fn start_engine_gateway(rules: &str, resolve_hosts: &str) -> io::Result<()> 
             let active = Arc::clone(&active);
             active.fetch_add(1, Ordering::Relaxed);
             thread::spawn(move || {
-                if let Err(error) = serve_engine_query(&listener, &packet, source, question, &host)
-                    && std::env::var_os("UU_HOST_WEB_TRACE").is_some()
-                {
-                    eprintln!("会话 DNS 接入未应答（{error}）");
-                }
+                let _ = serve_engine_query(&listener, &packet, source, question, &host);
                 active.fetch_sub(1, Ordering::Relaxed);
             });
         }
@@ -249,20 +242,12 @@ fn serve_engine_query(
     question: Question,
     host: &str,
 ) -> io::Result<()> {
-    let started = std::time::Instant::now();
     let output = crate::tun::route_dns(host)?.wait_with_output()?;
     let answers = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| line.trim().parse::<Ipv4Addr>().ok())
         .take(32)
         .collect::<Vec<_>>();
-    if std::env::var_os("UU_HOST_WEB_TRACE").is_some() {
-        eprintln!(
-            "会话 DNS 返回 {} 个地址，耗时 {} ms。",
-            answers.len(),
-            started.elapsed().as_millis()
-        );
-    }
     if !output.status.success() || answers.is_empty() {
         return Err(io::Error::other("引擎未返回该域名的 DNS 映射"));
     }
@@ -365,11 +350,6 @@ impl Forward {
             let a = question.query_a(query);
             let engine = SocketAddr::new(crate::host_link::PEER.parse().unwrap(), ENGINE_DNS_PORT);
             let reply = query_udp(engine, &a, self.bypass_mark, Duration::from_millis(2400));
-            if let Err(error) = &reply
-                && std::env::var_os("UU_HOST_WEB_TRACE").is_some()
-            {
-                eprintln!("宿主机 DNS 已送往会话；本次未收到映射（{error}）。");
-            }
             if let Ok(reply) = reply
                 && let Some(addresses) = addresses(&a, &reply)
             {

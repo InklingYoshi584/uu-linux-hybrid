@@ -452,7 +452,7 @@ async fn start_game(
     let control_state = shared.clone();
     let control_game = gid.clone();
     let revision = input.revision;
-    let (_start, grant, op) = tokio::task::spawn_blocking(move || {
+    let (_start, (grant, session), op) = tokio::task::spawn_blocking(move || {
         let result = (|| {
             let mut state = lock(&control_state)?;
             require_game(&state, &control_game)?;
@@ -465,7 +465,12 @@ async fn start_game(
                 .ok_or_else(|| (StatusCode::CONFLICT, "节点配置已变更，请刷新节点。".into()))?;
             state
                 .request_control(&op, false, |control| {
-                    control.authorize_route(&profile, node_index)
+                    control.authorize_route_with(
+                        &profile,
+                        node_index,
+                        |grant| crate::steam_probe::Namespace::prepare_route(grant, None),
+                        crate::steam_probe::Namespace::connect_node,
+                    )
                 })?
                 .ok_or_else(|| {
                     (
@@ -539,7 +544,7 @@ async fn start_game(
             active.node,
         ),
     ));
-    tokio::task::spawn_blocking(move || guard.serve(&grant, op));
+    tokio::task::spawn_blocking(move || guard.serve(&grant, session, op));
     Ok((StatusCode::OK, Json(active)))
 }
 

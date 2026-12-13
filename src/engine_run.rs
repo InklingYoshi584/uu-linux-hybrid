@@ -163,12 +163,23 @@ impl Guard {
         self.id
     }
 
-    pub fn serve(self, grant: &uu_linux_hybrid::control::RouteGrant, op: Operation) {
+    pub fn serve(
+        self,
+        grant: &uu_linux_hybrid::control::RouteGrant,
+        mut session: Namespace,
+        op: Operation,
+    ) {
         let started = Instant::now();
         let mut steps = Vec::new();
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-            let mut session = Namespace::start(grant, None)?;
-            let active = self.run_session(&mut session, &op, started);
+            let active = if self.cancel_flag().load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                session.finish_route(grant, None).and_then(|()| {
+                    self.run_session(&mut session, &op, started)
+                        .map_err(Into::into)
+                })
+            };
             let rollback = session
                 .release_host()
                 .inspect(|result| {

@@ -2,11 +2,11 @@
 
 uu-linux-hybrid 是非官方的网易 UU Linux 客户端原型，采用原生 Rust 控制端和独立的 Wine x86 引擎进程。Rust 提供网页、账号会话和启停管理，Wine 中的轻量加载器直接调用本机的官方网络 DLL。引擎异常退出时，网页和账号会话仍由 Rust 进程维持。首个加速验收目标是让测试浏览器通过官方引擎访问 Steam 社区。
 
-运行 `cargo run`，打开 [本地调试页](http://localhost:8787/#debug)。「运行离线自检」检查本机环境、隔离 TUN、本地凭据和两个官方引擎。每个引擎单独报告 DLL 装载、启停导出、冷态停止和合成 PCAP 帧读取。「检测路由桥接」可单独验证本地 HTTP 流量经 Linux TUN 和 Wine 路由引擎往返。Steam 社区直连需要手动触发。最近操作支持按类型和失败结果筛选，展开可查看发生时间、耗时和脱敏原因。网页保留本次运行的最近 80 条操作，服务运行在 systemd 下时可通过 `journalctl --user -u <服务名>` 查阅服务日志。
+运行 `cargo run`，打开 [本地调试页](http://localhost:8787/#debug)。「运行离线自检」检查本机环境、隔离 TUN、本地凭据和两个官方引擎。每个引擎单独报告 DLL 装载、启停导出、冷态停止和合成 PCAP 帧读取。「检测路由桥接」可单独验证本地 HTTP 和 UDP 流量经 Linux TUN 和 Wine 路由引擎往返。Steam 社区直连需要手动触发。最近操作支持按类型和失败结果筛选，展开可查看发生时间、耗时和脱敏原因。网页保留本次运行的最近 80 条操作，服务运行在 systemd 下时可通过 `journalctl --user -u <服务名>` 查阅服务日志。
 
 如果运行在远程主机，在浏览器所在电脑执行 `ssh -N -L 8787:127.0.0.1:8787 scarecrow@服务器地址`。保持 SSH 窗口打开，再访问本机 `http://localhost:8787/`。如果本机 8787 已占用，改用 `-L 18787:127.0.0.1:8787` 和 `http://localhost:18787/`。
 
-构建需要 Rust 和 `i686-w64-mingw32-gcc`。诊断需要支持 32 位 Windows 模块的 Wine、curl、timeout，以及可用的 Linux 用户和网络命名空间。目录读取需要带 legacy provider 的 OpenSSL 命令行工具。从项目目录运行时，官方 DLL 和目录默认取自 `../UU/5256`。可用 `UU_ENGINE_DIR` 指定其他样本路径。探针和运行副本位于 `.uulinux/engine`。
+构建需要 Rust 和 `i686-w64-mingw32-gcc`。诊断需要支持 32 位 Windows 模块的 Wine、curl、timeout，以及可用的 Linux 用户和网络命名空间。目录读取需要带 legacy provider 的 OpenSSL 命令行工具。从项目目录运行时，官方 DLL 和目录默认取自 `../UU/5256`。可用 `UU_ENGINE_DIR` 指定样本路径。5256 和 5263 的路由 DLL 均已通过离线转发验收，具体兼容范围见 [样本版本对照](RESEARCH.md#5263-样本对照)。探针和运行副本位于 `.uulinux/engine`。
 
 项目和命令行程序名均为 `uu-linux-hybrid`。已有安装继续使用 `uulinux-host.socket`、原 Wine 工作目录和原加密凭据路径，升级名称无需重装辅助服务或重新登录。
 
@@ -28,7 +28,7 @@ uu-linux-hybrid 是非官方的网易 UU Linux 客户端原型，采用原生 Ru
 
 `cargo run --offline -- --check-game-host-ingress <游戏ID> <域名或域名/路径> [更多目标...]` 使用同一个节点会话依次验证多个目标。输出列出每个目标的 DNS、HTTPS 和 TUN 收发结果，并检查停止后的回滚。
 
-运行 `cargo run --offline -- --check-route-bridge` 可在隔离网络中验证 Linux TUN 经 Wine 接入官方路由 DLL、curl 请求本地源站、回包注入及停止。
+运行 `cargo run --offline -- --check-route-bridge` 可在隔离网络中验证 Linux TUN 经 Wine 接入官方路由 DLL、本地 HTTP 和 UDP 请求、回包注入及停止。
 
 `cargo run --offline -- --check-steam-route` 从项目目录运行一次 Steam 社区在线联测。它复用现有的加密登录会话，需要 `dig`、`nft`、`slirp4netns` 和 Wine 可用的 `libpcap`。测试在独立网络命名空间运行，公网出口限于网易配置提供的 UU 节点及 Steam SNI 中继。通过时显示 Steam 的 2xx 状态、证书校验结果和 TUN 回包数量，并正常停止引擎。
 
@@ -44,7 +44,7 @@ uu-linux-hybrid 是非官方的网易 UU Linux 客户端原型，采用原生 Ru
 
 运行 `cargo run --offline -- --check-login-heartbeat` 可在同一个登录前连接上验证两次网易会话心跳。该诊断不需要手机号。
 
-短信发码诊断可用 `UU_SMS_TEST=1 cargo run --offline` 启动。打开本机控制页后，由使用者单击「获取验证码」。该模式在局域网监听开启时自动禁用。发码与验证码提交走同一条 5256 旧式控制连接。
+短信发码诊断可用 `UU_SMS_TEST=1 cargo run --offline` 启动。打开本机控制页后，由使用者单击「获取验证码」。该模式在局域网监听开启时自动禁用。发码与验证码提交复用同一条控制连接，Rust 当前声明的控制版本为 5263。
 
 控制页默认打开概览。游戏列表可匿名浏览，支持搜索官方名称、别名和拼音，并可按平台或免费状态筛选。Rust 从本地官方 `cache.data` 读取可搜索条目并分页。右上角「登录」打开手机号和微信扫码选项。
 

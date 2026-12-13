@@ -295,7 +295,13 @@ fn persistence(persisted: bool) -> &'static str {
 
 struct RestoreFailure {
     reason: String,
-    retryable: bool,
+    recovery: RestoreRecovery,
+}
+
+enum RestoreRecovery {
+    Retry,
+    CloseOtherClient,
+    SignIn,
 }
 
 fn restore_account(
@@ -307,12 +313,17 @@ fn restore_account(
             op.step(Step::new("官方控制会话", Outcome::Passed, "网易已接受会话"));
             Ok(restored)
         }
+        // The 5256 sign-in handler maps 425 to an existing acceleration session (0x6e72bc).
+        Ok(Err(425)) => Err(RestoreFailure {
+            recovery: RestoreRecovery::CloseOtherClient,
+            reason: "网易报告已有加速会话（425）。请退出另一台电脑上的 UU，再恢复登录。".into(),
+        }),
         Ok(Err(code)) => Err(RestoreFailure {
-            retryable: false,
+            recovery: RestoreRecovery::SignIn,
             reason: format!("网易未接受保存的会话（{code}）。"),
         }),
         Err(error) => Err(RestoreFailure {
-            retryable: true,
+            recovery: RestoreRecovery::Retry,
             reason: format!("恢复官方控制会话失败（{}）。", error_detail(&error)),
         }),
     }
@@ -355,7 +366,7 @@ fn start_restore(
         let restored = store
             .load()
             .map_err(|error| RestoreFailure {
-                retryable: true,
+                recovery: RestoreRecovery::Retry,
                 reason: format!("读取或解密保存的会话失败（{}）。", error_detail(&error)),
             })
             .and_then(|mut account| {
@@ -381,13 +392,13 @@ fn start_restore(
                 logged_in_check(&op, started, state.persisted);
                 op.finish(Outcome::Passed, persistence(state.persisted));
             }
-            Err(RestoreFailure { reason, retryable }) => {
-                if retryable {
-                    state.notice = Some("暂时无法恢复登录，可稍后重试或使用短信登录。".into());
-                    state.can_retry_restore = true;
-                } else {
-                    state.notice = Some(format!("{reason}请使用短信登录。"));
-                }
+            Err(RestoreFailure { reason, recovery }) => {
+                state.can_retry_restore = !matches!(recovery, RestoreRecovery::SignIn);
+                state.notice = Some(match recovery {
+                    RestoreRecovery::Retry => "暂时无法恢复登录，可稍后重试或使用短信登录。".into(),
+                    RestoreRecovery::CloseOtherClient => reason.clone(),
+                    RestoreRecovery::SignIn => format!("{reason}请使用短信登录。"),
+                });
                 session_check(&op, started, Outcome::Failed, &reason);
                 op.finish(Outcome::Failed, reason);
             }

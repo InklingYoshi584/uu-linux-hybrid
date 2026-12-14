@@ -34,7 +34,7 @@ bash helper.sh install
 
 | 设置 | 默认值和作用 |
 | --- | --- |
-| `UU_CONTAINER_IMAGE` | 默认使用项目的 GHCR 镜像。可改用本地标签或固定镜像摘要 |
+| `UU_CONTAINER_IMAGE` | 默认使用项目的 GHCR 镜像。仅保留最新构建，需要回滚时请事先在本地备份镜像 |
 | `UU_CONTAINER_DATA` | 默认 `./data`。仅指定专用目录，镜像会将其权限设为 `0700` |
 | `UU_CONTAINER_CONFIG` | 完整版挂载 `./config` 为只读，可指定其他目录 |
 | `network_mode: host`、`pid: host` | 与宿主共用网络和进程视图，辅助服务才能识别工作进程。容器能看到宿主进程，网页只绑定本机 |

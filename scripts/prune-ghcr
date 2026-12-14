@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+
+# Only this single-platform package is managed here. The publish step has logged out.
+[[ $IMAGE == ghcr.io/scarecrow928/uu-linux-hybrid:latest ]]
+versions=/users/Scarecrow928/packages/container/uu-linux-hybrid/versions
+docker pull "$IMAGE"
+[[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE") == "$GITHUB_SHA" ]]
+ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+[[ $ref =~ ^ghcr\.io/scarecrow928/uu-linux-hybrid@sha256:[a-f0-9]{64}$ ]]
+echo "$ref" >> "$GITHUB_STEP_SUMMARY"
+
+# An OCI index can reference untagged manifests. Never prune in that case.
+docker buildx imagetools inspect "$ref" --raw |
+    jq -e 'has("config") and (.layers | type == "array") and (has("manifests") | not)' >/dev/null
+
+# Snapshot all pages before deleting. Fail closed on stale metadata or other tags.
+ids=$(gh api --paginate --slurp "$versions?per_page=100" |
+    jq -r --arg digest "${ref##*@}" '
+        add |
+        if all(.[]; (.metadata.container.tags | type) == "array") and
+           ([.[] | select(.metadata.container.tags != []) | {name, tags: .metadata.container.tags}]
+            == [{name: $digest, tags: ["latest"]}])
+        then .[] | select(.name != $digest and .metadata.container.tags == []) | .id
+        else error("Unexpected GHCR tags or digest. Skipping cleanup.")
+        end')
+for id in $ids; do
+    [[ $id =~ ^[0-9]+$ ]]
+    gh api --method DELETE "$versions/$id"
+done

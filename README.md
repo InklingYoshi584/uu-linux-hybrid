@@ -84,7 +84,7 @@ services:
 | --- | --- | --- |
 | `UU_CONTAINER_PORT` | `8787` | 本机网页端口 |
 | `UU_CONTAINER_DATA` | `./data` | 专用数据目录，保存组件、登录密文和密钥。启动时权限设为 `0700` |
-| `UU_CONTAINER_IMAGE` | GHCR 的 `latest` | 可改用本地镜像或固定镜像摘要 |
+| `UU_CONTAINER_IMAGE` | GHCR 的 `latest` | 仅保留最新构建，也可指定本地镜像 |
 
 例如，想换用 8788 端口，可在安装目录的 `.env` 文件中写入 `UU_CONTAINER_PORT=8788`，再运行 `podman-compose up -d`。
 

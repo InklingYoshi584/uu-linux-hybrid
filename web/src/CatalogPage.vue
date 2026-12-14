@@ -35,7 +35,7 @@ async function load(page = 1) {
   const hash = params.size ? `#games?${params}` : '#games'
   history.replaceState(null, '', hash)
   emit('catalog', hash)
-  try { result.value = await api<GamePage>(`catalog?${params}`, undefined, task.signal) }
+  try { result.value = await api<GamePage>(`catalog?${params}`, undefined, { signal: task.signal }) }
   catch (e) { if (!task.signal.aborted) error.value = message(e) }
   finally { if (!task.signal.aborted) loading.value = false }
 }

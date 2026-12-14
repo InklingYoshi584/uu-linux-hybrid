@@ -1,0 +1,53 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+[ "$(id -u)" != 0 ] || fail '请以宿主机授权的普通用户运行。'
+command -v podman >/dev/null || fail '请先安装 Podman。'
+command -v podman-compose >/dev/null || fail '请先安装 podman-compose。'
+[ -n "${XDG_RUNTIME_DIR:-}" ] || fail '请从 systemd 用户会话运行。'
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+export UU_CONTAINER_UID="$(id -u)" UU_CONTAINER_GID="$(id -g)"
+export UU_CONTAINER_DATA="${UU_CONTAINER_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/uulinux-container}"
+case "$UU_CONTAINER_DATA" in /*) ;; *) fail 'UU_CONTAINER_DATA 需要绝对路径。' ;; esac
+export UU_CONTAINER_KEY="${UU_CONTAINER_KEY:-$UU_CONTAINER_DATA/account.key}"
+case "$UU_CONTAINER_KEY" in /*) ;; *) fail 'UU_CONTAINER_KEY 需要绝对路径。' ;; esac
+
+if [ "$#" -eq 0 ]; then
+    set -- up -d --build
+fi
+if [ "$1" = up ]; then
+    [ -S /run/uulinux-host/control.sock ] && [ -w /run/uulinux-host/control.sock ] ||
+        fail '需要管理员启用宿主辅助服务，并授权当前用户。见 README 的「启用宿主机接入」。'
+    umask 077
+    for directory in "$UU_CONTAINER_DATA" "$UU_CONTAINER_DATA/config" "$UU_CONTAINER_DATA/data"; do
+        mkdir -p -- "$directory"
+        [ ! -L "$directory" ] && [ "$(stat -c %u -- "$directory")" = "$UU_CONTAINER_UID" ] &&
+            [ -z "$(find "$directory" -maxdepth 0 -perm /022 -print)" ] ||
+            fail "容器目录需由当前用户持有，且其他用户没有写权限（$directory）。"
+    done
+    if [ ! -e "$UU_CONTAINER_KEY" ] && [ ! -L "$UU_CONTAINER_KEY" ]; then
+        command -v openssl >/dev/null || fail '请先安装 OpenSSL。'
+        (set -C; openssl rand 32 > "$UU_CONTAINER_KEY")
+    fi
+    [ ! -L "$UU_CONTAINER_KEY" ] && [ -f "$UU_CONTAINER_KEY" ] &&
+        [ "$(stat -c '%u:%a:%s' -- "$UU_CONTAINER_KEY")" = "$UU_CONTAINER_UID:600:32" ] ||
+        fail '账号密钥须为当前用户持有的 0600 文件，长度为 32 字节。'
+    for unit in uulinux-host-relay.socket uulinux-host-relay.service; do
+        if ! systemctl --user cat "$unit" >/dev/null 2>&1; then
+            units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+            install -d -- "$units"
+            install -m 0644 -- "$root/packaging/$unit" "$units/"
+        fi
+    done
+    systemctl --user daemon-reload
+    systemctl --user enable --now uulinux-host-relay.socket
+fi
+
+exec podman-compose -p "${UU_CONTAINER_PROJECT:-uulinux}" \
+    -f "$root/compose.yaml" -f "$root/compose.podman.yaml" -f "$root/compose.rootless.yaml" "$@"

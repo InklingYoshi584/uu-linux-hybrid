@@ -3,7 +3,10 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Write},
     net::{Ipv4Addr, UdpSocket},
-    os::fd::{AsRawFd, FromRawFd},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStringExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -25,7 +28,7 @@ impl HostLink {
         format!("uuin{pid:x}")
     }
 
-    fn attach(pid: u32) -> io::Result<Self> {
+    fn attach(pid: u32, namespace: &fs::File) -> io::Result<Self> {
         let routes = Command::new("/usr/sbin/ip")
             .args([
                 "-j",
@@ -46,18 +49,10 @@ impl HostLink {
             return Err(io::Error::other("宿主机接入的链路网段已被占用"));
         }
         let name = Self::name(pid);
+        let target = format!("/proc/{}/fd/{}", std::process::id(), namespace.as_raw_fd());
         ip(&[
-            "link",
-            "add",
-            "name",
-            &name,
-            "type",
-            "veth",
-            "peer",
-            "name",
-            PEER_LINK,
-            "netns",
-            &pid.to_string(),
+            "link", "add", "name", &name, "type", "veth", "peer", "name", PEER_LINK, "netns",
+            &target,
         ])?;
         let link = Self { name };
         ip(&["addr", "add", &format!("{HOST}/30"), "dev", &link.name])?;
@@ -191,11 +186,13 @@ pub fn check() -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 enum FixtureExit {
     Stop,
     ControllerLost,
     StartupAborted,
     HelperKilled,
+    WorkerKilled,
 }
 
 pub fn fixture() -> Result<(), Box<dyn std::error::Error>> {
@@ -207,10 +204,13 @@ pub fn fixture() -> Result<(), Box<dyn std::error::Error>> {
         FixtureExit::ControllerLost,
         FixtureExit::StartupAborted,
         FixtureExit::HelperKilled,
+        FixtureExit::WorkerKilled,
     ] {
         fixture_run(exit)?;
     }
-    println!("已验证默认 DNS 分流、正常停止、控制退出、启动中断及辅助进程强制退出后的回滚。");
+    println!(
+        "已验证默认 DNS 分流、正常停止、控制退出、启动中断、引擎退出及辅助进程强制退出后的回滚。"
+    );
     Ok(())
 }
 
@@ -232,7 +232,7 @@ fn fixture_run(exit: FixtureExit) -> Result<(), Box<dyn std::error::Error>> {
     }
     let status = child.wait()?;
     result?;
-    if !status.success() && !aborted {
+    if !status.success() && !aborted && !matches!(exit, FixtureExit::WorkerKilled) {
         return Err("接入链路测试端异常退出".into());
     }
     Ok(())
@@ -251,17 +251,23 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
     command
         .arg("--host-ingress-fixture-helper")
         .arg(child.id().to_string());
-    let state = matches!(exit, FixtureExit::HelperKilled)
-        .then(|| {
-            use std::os::unix::fs::DirBuilderExt;
-            let directory = std::env::temp_dir().join(format!("uu-host-check-{}", child.id()));
-            fs::DirBuilder::new().mode(0o700).create(&directory)?;
-            let path = directory.join("lease");
-            command.env("UU_HOST_FIXTURE_STATE", &path);
-            Ok::<_, io::Error>(path)
-        })
-        .transpose()?;
+    let mut template = std::ffi::CString::new(
+        std::env::temp_dir()
+            .join("uulinux-host-fixture-XXXXXX")
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
+    .map_err(io::Error::other)?
+    .into_bytes_with_nul();
+    if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    template.pop();
+    let scratch = crate::components::Scratch(PathBuf::from(std::ffi::OsString::from_vec(template)));
+    let state = scratch.0.join("lease");
+    command.env("UU_HOST_FIXTURE_STATE", &state);
     let mut helper = HostHelper::spawn(&mut command)?;
+    let record: LeaseRecord = serde_json::from_slice(&fs::read(&state)?)?;
     if matches!(exit, FixtureExit::StartupAborted) {
         drop(helper.input.take());
         helper.expect("host_stopped", "启动中断后未收到回滚结果")?;
@@ -270,7 +276,7 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
         }
         helper.stopped = true;
         assert_dns("route.example", false, &FIXTURE_DNS.to_string())?;
-        return assert_fixture_cleanup(child.id());
+        return assert_fixture_cleanup(&record);
     }
     let mut input = child.stdin.take().unwrap();
     writeln!(input, "link_ready")?;
@@ -299,13 +305,20 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
     if &reply[..size] != b"uu-ingress" {
         return Err(io::Error::other("接入链路测试应答不匹配"));
     }
-    if let Some(state) = state {
+    if matches!(exit, FixtureExit::HelperKilled) {
         let worker = helper.child.as_mut().unwrap();
         worker.kill()?;
         worker.wait()?;
         helper.stopped = true;
         cleanup_lease(&state)?;
-        fs::remove_dir(state.parent().unwrap())?;
+    } else if matches!(exit, FixtureExit::WorkerKilled) {
+        child.kill()?;
+        child.wait()?;
+        helper.expect("host_stopped", "引擎进程退出后未收到回滚结果")?;
+        if !helper.child.as_mut().unwrap().wait()?.success() {
+            return Err(io::Error::other("引擎退出后辅助进程未正常结束"));
+        }
+        helper.stopped = true;
     } else if matches!(exit, FixtureExit::ControllerLost) {
         drop(helper.input.take());
         helper.expect("host_stopped", "控制管道意外关闭后未收到回滚结果")?;
@@ -320,12 +333,12 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
     }
     assert_udp_reuse(&browser_dns, 3, Ipv4Addr::new(127, 0, 0, 2))?;
     assert_dns("route.example", false, &ordinary_addr)?;
-    assert_fixture_cleanup(child.id())
+    assert_fixture_cleanup(&record)
 }
 
-fn assert_fixture_cleanup(pid: u32) -> io::Result<()> {
+fn assert_fixture_cleanup(record: &LeaseRecord) -> io::Result<()> {
     let link = Command::new("/usr/sbin/ip")
-        .args(["link", "show", "dev", &format!("uuin{pid:x}")])
+        .args(["link", "show", "dev", &HostLink::name(record.pid)])
         .output()?;
     let rules = Command::new("/usr/sbin/ip")
         .args(["rule", "show"])
@@ -334,9 +347,8 @@ fn assert_fixture_cleanup(pid: u32) -> io::Result<()> {
         .args(["list", "tables"])
         .output()?;
     if link.status.success()
-        || String::from_utf8_lossy(&rules.stdout)
-            .contains(&(1_000_000 + u64::from(pid)).to_string())
-        || String::from_utf8_lossy(&firewall.stdout).contains(&format!("uulinux_dns_{pid}"))
+        || String::from_utf8_lossy(&rules.stdout).contains(&PolicyRoutes::table(record.id))
+        || String::from_utf8_lossy(&firewall.stdout).contains(&DnsRedirect::table(record.id))
     {
         return Err(io::Error::other(
             "接入测试退出后仍存在网卡、路由策略或 DNS 重定向",
@@ -756,7 +768,7 @@ impl PolicyRoutes {
         let user = format!("{uid}-{uid}");
         // Pick a per-worker table and reserve an exact UID scoped rule ahead of the main table.
         ip(&[
-            "rule", "add", "pref", "15999", "uidrange", &user, "lookup", &table,
+            "rule", "add", "pref", "15999", "uidrange", &user, "lookup", &table, "protocol", "242",
         ])?;
         Ok(Self {
             table,
@@ -802,7 +814,7 @@ impl PolicyRoutes {
 
     fn remove_rule(table: &str, user: &str) -> io::Result<()> {
         let result = ip(&[
-            "rule", "del", "pref", "15999", "uidrange", user, "lookup", table,
+            "rule", "del", "pref", "15999", "uidrange", user, "lookup", table, "protocol", "242",
         ]);
         if result.is_err() {
             let output = Command::new("/usr/sbin/ip")
@@ -911,16 +923,39 @@ pub fn helper(in_fixture: bool) -> io::Result<()> {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
     }
+    request_timeout(5)?;
     let uid = peer_uid(libc::STDIN_FILENO)?;
     let pid = crate::steam_probe::read_command(&mut io::stdin().lock())?
         .parse::<u32>()
         .map_err(io::Error::other)?;
+    // Wine can take several seconds to initialise while the veth is still inactive.
+    request_timeout(60)?;
     let state = if in_fixture {
         None
     } else {
         Some(service_state()?)
     };
     lease(pid, uid, system_resolvers()?, in_fixture, state.as_deref())
+}
+
+fn request_timeout(seconds: libc::time_t) -> io::Result<()> {
+    let timeout = libc::timeval {
+        tv_sec: seconds,
+        tv_usec: 0,
+    };
+    if unsafe {
+        libc::setsockopt(
+            libc::STDIN_FILENO,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&timeout as *const libc::timeval).cast(),
+            std::mem::size_of_val(&timeout) as _,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn service_state() -> io::Result<PathBuf> {
@@ -942,14 +977,21 @@ pub fn cleanup_service() -> io::Result<()> {
     cleanup_lease(&service_state()?)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LeaseRecord {
+    pid: u32,
+    uid: u32,
+    id: u32,
+}
+
 fn cleanup_lease(path: &Path) -> io::Result<()> {
-    let (pid, uid): (u32, u32) = match fs::read(path) {
+    let LeaseRecord { pid, uid, id } = match fs::read(path) {
         Ok(data) => serde_json::from_slice(&data)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let dns = DnsRedirect::remove(&DnsRedirect::table(pid));
-    let routes = PolicyRoutes::remove_rule(&PolicyRoutes::table(pid), &format!("{uid}-{uid}"));
+    let dns = DnsRedirect::remove(&DnsRedirect::table(id));
+    let routes = PolicyRoutes::remove_rule(&PolicyRoutes::table(id), &format!("{uid}-{uid}"));
     let link = HostLink::remove_named(&HostLink::name(pid));
     dns.and(routes).and(link)?;
     fs::remove_file(path)
@@ -974,17 +1016,29 @@ extern "C" fn end_lease(_: libc::c_int) {
     HELPER_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn watch_controller(input: &mut impl Read) -> io::Result<()> {
+fn watch_controller(worker: &OwnedFd) -> io::Result<()> {
     use std::sync::atomic::Ordering;
-    let mut event = libc::pollfd {
-        fd: libc::STDIN_FILENO,
-        events: libc::POLLIN,
-        revents: 0,
-    };
+    let mut events = [
+        libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: worker.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
     while !HELPER_STOP.load(Ordering::Relaxed) {
-        let result = unsafe { libc::poll(&mut event, 1, 150) };
+        let result = unsafe { libc::poll(events.as_mut_ptr(), 2, 150) };
         if result > 0 {
-            let _ = input.read(&mut [0; 1])?;
+            if events[0].revents & libc::POLLIN != 0 {
+                let mut bytes = [0u8; 64];
+                let _ = unsafe {
+                    libc::read(libc::STDIN_FILENO, bytes.as_mut_ptr().cast(), bytes.len())
+                };
+            }
             break;
         }
         if result < 0 {
@@ -997,6 +1051,31 @@ fn watch_controller(input: &mut impl Read) -> io::Result<()> {
     Ok(())
 }
 
+fn verified_namespace(pid: u32, uid: u32) -> io::Result<(fs::File, OwnedFd)> {
+    let process = fs::File::open(format!("/proc/{pid}"))?;
+    let worker_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if worker_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let worker = unsafe { OwnedFd::from_raw_fd(worker_fd as _) };
+    // openat resolves against the original proc entry even if the numeric PID is reused.
+    let namespace =
+        unsafe { libc::openat(process.as_raw_fd(), c"ns/net".as_ptr(), libc::O_CLOEXEC) };
+    if namespace < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let namespace = unsafe { fs::File::from_raw_fd(namespace) };
+    let net = namespace.metadata()?;
+    let host = fs::metadata("/proc/self/ns/net")?;
+    if process.metadata()?.uid() != uid || (host.dev(), host.ino()) == (net.dev(), net.ino()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "接入目标必须为请求用户的独立网络命名空间",
+        ));
+    }
+    Ok((namespace, worker))
+}
+
 fn lease(
     pid: u32,
     uid: u32,
@@ -1007,16 +1086,20 @@ fn lease(
     if resolvers.is_empty() {
         return Err(io::Error::other("无法读取原系统 DNS 解析器"));
     }
-    let process = std::path::PathBuf::from(format!("/proc/{pid}"));
-    if (!in_fixture && unsafe { libc::geteuid() } != 0)
-        || process.metadata()?.uid() != uid
-        || fs::read_link(process.join("ns/net"))? == fs::read_link("/proc/self/ns/net")?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "接入目标必须为请求用户的独立网络命名空间",
-        ));
+    if !in_fixture && unsafe { libc::geteuid() } != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
+    let (namespace, worker) = verified_namespace(pid, uid)?;
+    // The established link subnet is shared by all sessions on the host.
+    let _exclusive = if in_fixture {
+        None
+    } else {
+        let directory = fs::File::open("/run/uulinux-host")?;
+        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+            return Err(io::Error::other("宿主机已有网络接入会话"));
+        }
+        Some(directory)
+    };
     let mut handler: libc::sigaction = unsafe { std::mem::zeroed() };
     handler.sa_sigaction = end_lease as *const () as usize;
     for signal in [libc::SIGTERM, libc::SIGINT] {
@@ -1024,11 +1107,27 @@ fn lease(
             return Err(io::Error::last_os_error());
         }
     }
-    let link = HostLink::attach(pid)?;
-    if let Some(state) = state {
-        fs::write(state, serde_json::to_vec(&(pid, uid))?)?;
+    // Use a fresh resource identifier for each lease, independent of worker PID reuse.
+    let mut random = [0; 4];
+    openssl::rand::rand_bytes(&mut random).map_err(io::Error::other)?;
+    let id = u32::from_ne_bytes(random) & 0x7fff_ffff;
+    let named = format!("/sys/class/net/{}", HostLink::name(pid));
+    // sysfs can reflect a different network namespace in the isolated test.
+    if !in_fixture && Path::new(&named).try_exists()? {
+        return Err(io::Error::other("宿主机接入网卡名称已被占用"));
     }
-    let mark = 0x554c_0000 | (pid & 0xffff);
+    if let Some(state) = state {
+        // Publish the recovery record before making any network changes.
+        let candidate = state.with_extension("pending");
+        fs::write(
+            &candidate,
+            serde_json::to_vec(&LeaseRecord { pid, uid, id })?,
+        )?;
+        fs::rename(candidate, state)?;
+    }
+    let link = HostLink::attach(pid, &namespace)?;
+    drop(namespace);
+    let mark = 0x554c_0000 | (id & 0xffff);
     let _engine_dns = crate::host_dns::Proxy::start_engine_resolver(resolvers.clone(), mark)?;
     println!("link_ready");
     let mut input = io::stdin().lock();
@@ -1041,17 +1140,17 @@ fn lease(
         Err(error) => return Err(error),
         _ => return Err(io::Error::other("缺少宿主机接入启动信号")),
     }
-    let routes = Arc::new(PolicyRoutes::start(pid, &link, uid)?);
+    let routes = Arc::new(PolicyRoutes::start(id, &link, uid)?);
     let registered = routes.clone();
     let proxy = crate::host_dns::Proxy::start(
         resolvers.clone(),
         mark,
         Arc::new(move |addresses| registered.add(addresses)),
     )?;
-    let mut redirect = DnsRedirect::start(pid, uid, mark, proxy.port, &resolvers)?;
+    let mut redirect = DnsRedirect::start(id, uid, mark, proxy.port, &resolvers)?;
     println!("host_ready");
     // stdin belongs to the controller. An unexpected controller exit also releases the lease.
-    let result = watch_controller(&mut input);
+    let result = watch_controller(&worker);
     let dns = redirect.stop();
     drop(proxy);
     let rules = routes.stop();

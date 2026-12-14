@@ -72,13 +72,13 @@ async function qr() {
   pending.value = 'qr'
   status.value = ''
   try {
-    const result = await api<{ attempt: string; image: string }>('qr/start', {}, controller.signal)
+    const result = await api<{ attempt: string; image: string }>('qr/start', {}, { signal: controller.signal })
     qrImage.value = URL.createObjectURL(new Blob([Uint8Array.from(atob(result.image), char => char.charCodeAt(0))]))
     status.value = '等待微信扫码…'
     while (!controller.signal.aborted) {
       await new Promise(resolve => setTimeout(resolve, 3000))
       if (controller.signal.aborted) break
-      const { state } = await api<{ state: string }>('qr/status', { attempt: result.attempt }, controller.signal)
+      const { state } = await api<{ state: string }>('qr/status', { attempt: result.attempt }, { signal: controller.signal })
       if (state === 'waiting') continue
       if (state === 'scanned') { status.value = '已扫码，请在微信上确认。'; continue }
       status.value = state === 'confirmed' ? '网易已收到扫码确认。请使用手机验证码建立本地会话。' : '登录码已失效。'

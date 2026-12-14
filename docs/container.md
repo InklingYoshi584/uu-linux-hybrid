@@ -2,34 +2,25 @@
 
 适用于 Linux amd64。容器内以普通用户运行控制端与 32 位 Wine。现有 systemd 宿主辅助服务负责 DNS 和路由。浏览器和 Steam 应由辅助服务授权的同一宿主用户运行。新安装可按 README 启用宿主辅助服务，已有安装直接复用。 [宿主机接入](../README.md#启用宿主机接入)
 
-容器共享宿主网络和 PID 命名空间，辅助服务按宿主 PID 查找独立的 Wine worker。Compose 移除容器 capabilities，只读挂载授权套接字目录和用于登录设备标识的宿主 machine-id，并限制网页监听在宿主回环。Podman 覆盖文件允许 worker 在新建网络命名空间内写入 TUN 所需的 sysctl。Docker 覆盖文件还允许创建这些命名空间，本机尚无 Docker 引擎可供联测。 [网络权限设计](phase-0.md#容器如何获得宿主网络授权) [Docker seccomp](https://docs.docker.com/engine/security/seccomp/)
+容器共享宿主网络和 PID 命名空间，辅助服务按宿主 PID 查找独立的 Wine worker。Compose 移除容器 capabilities，只读挂载授权套接字目录和用于登录设备标识的宿主 machine-id，并限制网页监听在宿主回环。Podman 覆盖文件允许 worker 在新建网络命名空间内写入 TUN 所需的 sysctl。Docker 覆盖文件还允许创建这些命名空间，Docker 部署目前为实验性支持。 [网络权限设计](phase-0.md#容器如何获得宿主网络授权) [Docker seccomp](https://docs.docker.com/engine/security/seccomp/)
 
 ## 首次启动
 
-从仓库根目录以授权用户执行一次。业务数据卷保存组件和账号密文。配置、密钥、缓存和 Wine 运行文件分别挂载。
+在宿主辅助服务已授权的普通用户下，从仓库执行：
 
 ```sh
-umask 077
-export UU_CONTAINER_UID="$(id -u)" UU_CONTAINER_GID="$(id -g)"
-export UU_CONTAINER_DATA="$PWD/.uulinux/container"
-export UU_CONTAINER_KEY="$UU_CONTAINER_DATA/account.key"
-mkdir -p "$UU_CONTAINER_DATA"/config "$UU_CONTAINER_DATA"/data \
-  "$UU_CONTAINER_DATA"/cache "$UU_CONTAINER_DATA"/runtime
-if [ ! -e "$UU_CONTAINER_KEY" ]; then
-  (set -C; openssl rand 32 > "$UU_CONTAINER_KEY")
-fi
+scripts/podman-rootless
 ```
 
-Podman 优先使用 rootless。从仓库根目录安装用户侧套接字和服务。systemd 按需启动 `systemd-socket-proxyd`，把同一用户的控制请求转给已安装的宿主辅助服务。中继只传递 Unix 套接字的控制消息，游戏数据继续走 TUN。
+脚本检查 Podman、宿主授权、目录权限与密钥，安装或复用 systemd 用户中继，再用 Compose 构建并启动容器。首次打开 [本地网页](http://127.0.0.1:8787/)，由用户下载官方组件及登录。
 
-```sh
-units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-install -d "$units"
-install -m 0644 packaging/uulinux-host-relay.socket packaging/uulinux-host-relay.service "$units/"
-systemctl --user daemon-reload
-systemctl --user enable --now uulinux-host-relay.socket
-podman-compose -f compose.yaml -f compose.podman.yaml -f compose.rootless.yaml up -d --build
-```
+控制端默认使用 `${XDG_DATA_HOME:-$HOME/.local/share}/uulinux-container`。可用 `UU_CONTAINER_DATA` 指定其他绝对路径。目录下的 `config` 可留空，`data` 保存组件和加密账号状态。独立的 `account.key` 默认位于同一备份根目录，也可通过 `UU_CONTAINER_KEY` 指定其他路径。照常保护密钥及其备份。缓存和 Wine 临时文件在容器内自动创建，删除容器后可重新生成。
+
+镜像默认启用仅限本机访问的短信登录。可在 `config/config.toml` 中设置 `sms_login = false`，也可向容器传入 `UU_SMS_LOGIN=0`。
+
+日常管理使用 `scripts/podman-rootless stop`、`scripts/podman-rootless start` 和 `scripts/podman-rootless logs -f`。容器由用户手动启动，重启控制端可恢复登录，用户自行选择是否再次加速。多个实例请显式设置不同的 `UU_CONTAINER_PROJECT`、`UU_CONTAINER_DATA` 和 `UU_CONTAINER_PORT`，同一宿主一次只开一个透明加速会话。
+
+手动使用 Compose 时，先设置普通用户的 `UU_CONTAINER_UID`、`UU_CONTAINER_GID`、数据目录 `UU_CONTAINER_DATA` 和密钥 `UU_CONTAINER_KEY`。创建数据目录下的 `config`、`data`，并准备 0600 的独立 32 字节密钥。Podman rootless 组合 `compose.yaml`、`compose.podman.yaml` 和 `compose.rootless.yaml`。systemd 用户中继按需把控制请求转给宿主辅助服务，游戏数据仍走 TUN。
 
 `keep-id` 让容器和中继能校验同一个普通用户 UID。中继目录和套接字分别使用 `0700` 和 `0600`，容器只读挂载该目录，并校验目录、套接字和对端的 UID。宿主辅助服务继续校验中继的宿主 UID，以及目标 worker 的 UID 与网络命名空间。 [systemd-socket-proxyd](https://www.freedesktop.org/software/systemd/man/latest/systemd-socket-proxyd.html)
 
@@ -42,7 +33,7 @@ sudo --preserve-env=UU_CONTAINER_UID,UU_CONTAINER_GID,UU_CONTAINER_DATA,UU_CONTA
 
 如果宿主审计日志显示容器 AppArmor 配置拒绝 `userns_create`，可为此服务追加 `-f compose.apparmor.yaml`，并用 `--force-recreate` 重新创建容器。该覆盖只关闭这个容器的 AppArmor 配置。Compose 仍以授权的普通用户运行服务，保留 capabilities 清除和 `no-new-privileges`。重建后，先在容器中执行 `unshare --map-root-user --net --mount true` 检查 worker 所需的命名空间。
 
-使用宿主系统 Docker 服务时，可用以下命令。容器用户必须映射到宿主辅助服务授权的 UID。
+测试实验性的宿主 Docker 部署时，可用以下命令。容器用户必须映射到宿主辅助服务授权的 UID。
 
 ```sh
 export UU_CONTAINER_USERNS=host
@@ -57,7 +48,7 @@ docker compose -f compose.yaml -f compose.docker.yaml up -d --build
 
 用相同的配置重新创建容器，组件和账号状态会从挂载目录读取。迁移到另一台主机时，先停止旧容器，再复制 `data` 和独立密钥。如果配置有改动，也复制 `config`。缓存和运行目录可重新创建。目录与密钥须由新宿主上的容器运行用户持有，密钥保持 `0600`，通过 `UU_CONTAINER_KEY` 指定位置。若恢复提示检查密钥，先核对绑定文件和权限，换回原密钥后，从网页右上角打开账号页，点击「恢复会话」，或重启容器。错误密钥导致的恢复失败会保留加密文件。
 
-使用启动时相同的 Compose 参数和运行用户执行 `stop`。控制端向辅助服务申请清理。可用网页调试日志或宿主 journal 核对回滚。停止容器会保留绑定目录。安装器和候选更新在各自的临时目录处理。
+使用启动时相同的 Compose 参数和运行用户执行 `stop`。Compose 给控制端 30 秒停止宽限。控制端停止接受新操作，取消进行中的下载或安装，并向辅助服务申请清理。可用网页调试日志或宿主 journal 核对回滚。停止容器会保留绑定目录。安装器和候选更新在各自的临时目录处理。
 
 ## 当前验收
 

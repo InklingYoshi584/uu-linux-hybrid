@@ -27,20 +27,19 @@ RUN dpkg --add-architecture i386 \
        7zip ca-certificates curl dnsutils fonts-wine iproute2 libpcap0.8t64:i386 \
        nftables openssl slirp4netns util-linux wine wine32:i386 \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /var/lib/uulinux/components /var/lib/uulinux/state /run/uulinux /var/cache/uulinux \
-    && chown -R 1000:1000 /var/lib/uulinux /run/uulinux /var/cache/uulinux
+    && install -d -o 1000 -g 1000 -m 0700 /var/lib/uulinux
 COPY --from=build /usr/local/bin/uu-linux-hybrid /usr/local/bin/uu-linux-hybrid
-ENV HOME=/run/uulinux \
+ENV HOME=/var/lib/uulinux \
     XDG_CONFIG_HOME=/etc \
     UU_LISTEN=127.0.0.1:8787 \
-    UU_SMS_TEST=1 \
+    UU_SMS_LOGIN_DEFAULT=1 \
     UU_COMPONENTS_DIR=/var/lib/uulinux/components \
     UU_CREDENTIAL_BACKEND=file \
     UU_CREDENTIAL_PATH=/var/lib/uulinux/state/account.file.cred \
     UU_CREDENTIAL_KEY_PATH=/run/secrets/uulinux-key \
-    UU_CACHE_DIR=/var/cache/uulinux \
-    UU_WINE_RUNTIME_DIR=/run/uulinux/wine \
-    UU_INSTALL_TEMP_DIR=/run/uulinux/install
+    UU_CACHE_DIR=/tmp/uulinux-cache \
+    UU_WINE_RUNTIME_DIR=/tmp/uulinux-runtime/wine \
+    UU_INSTALL_TEMP_DIR=/tmp/uulinux-runtime/install
 WORKDIR /
 USER 1000:1000
 STOPSIGNAL SIGTERM

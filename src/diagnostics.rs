@@ -90,14 +90,15 @@ async fn probe(
             return Err((StatusCode::CONFLICT, reason));
         };
 
-        let source = state
-            .components
-            .probe_source()
-            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "组件目录不可用。"))?;
         let settings = crate::config::get()
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "运行配置不可用。"))?;
-        let client = Client::at(settings.wine_runtime_dir.clone(), source)
-            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Wine 运行目录不可用。"))?;
+        let client = Client::from_store(settings.wine_runtime_dir.clone(), &state.components)
+            .map_err(|_| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "组件或 Wine 运行目录不可用。",
+                )
+            })?;
         let mut failed = 0;
         let mut skipped = 0;
         if check_environment {

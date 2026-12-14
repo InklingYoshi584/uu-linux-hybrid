@@ -25,6 +25,12 @@ if [ ! -x "$binary" ]; then
     exit 1
 fi
 
+# Let the installed helper finish network cleanup before replacing its executable.
+if systemctl cat uulinux-host.socket >/dev/null 2>&1; then
+    systemctl stop uulinux-host.socket
+fi
+systemctl stop 'uulinux-host@*.service'
+
 install -d -o root -g root -m 0755 /usr/local/libexec /etc/systemd/system/uulinux-host.socket.d
 install -o root -g root -m 0755 "$binary" /usr/local/libexec/uulinux-host
 install -o root -g root -m 0644 "$directory/uulinux-host.socket" "$directory/uulinux-host@.service" /etc/systemd/system/

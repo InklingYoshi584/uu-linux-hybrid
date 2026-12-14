@@ -20,6 +20,7 @@ pub enum CredentialBackend {
 #[serde(default, deny_unknown_fields)]
 struct FileConfig {
     listen: Option<SocketAddr>,
+    sms_login: Option<bool>,
     components_dir: Option<PathBuf>,
     wine_runtime_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
@@ -38,7 +39,7 @@ struct FileConfig {
 pub struct Config {
     pub listen: SocketAddr,
     pub lan_test: bool,
-    pub sms_test: bool,
+    pub sms_login: bool,
     pub components_dir: PathBuf,
     pub wine_runtime_dir: PathBuf,
     pub cache_dir: PathBuf,
@@ -128,8 +129,17 @@ impl Config {
         if listen.port() == 0 {
             return Err(io::Error::other("网页监听端口不能为 0"));
         }
-        let sms_test =
-            !lan_test && listen.ip().is_loopback() && env::var("UU_SMS_TEST").as_deref() == Ok("1");
+        let sms_login = !lan_test
+            && listen.ip().is_loopback()
+            && parse_env::<u8>("UU_SMS_LOGIN")?
+                .map(|value| match value {
+                    0 => Ok(false),
+                    1 => Ok(true),
+                    _ => Err(io::Error::other("UU_SMS_LOGIN 只接受 0 或 1")),
+                })
+                .transpose()?
+                .or(file.sms_login)
+                .unwrap_or_else(|| env::var("UU_SMS_LOGIN_DEFAULT").as_deref() == Ok("1"));
         let wine = executable("UU_WINE", file.wine).unwrap_or_else(|| "wine".into());
         let wineserver = executable("UU_WINESERVER", file.wineserver).unwrap_or_else(|| {
             if wine.is_absolute() {
@@ -177,7 +187,7 @@ impl Config {
         Ok(Self {
             listen,
             lan_test: lan_test || !listen.ip().is_loopback(),
-            sms_test,
+            sms_login,
             components_dir: required(
                 path("UU_COMPONENTS_DIR", file.components_dir).or_else(|| {
                     xdg("XDG_DATA_HOME", ".local/share").map(|p| p.join("uulinux/components"))

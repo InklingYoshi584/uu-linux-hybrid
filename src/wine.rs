@@ -1,9 +1,10 @@
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::atomic::AtomicBool,
     thread,
     time::{Duration, Instant},
 };
@@ -122,6 +123,7 @@ impl StartProbe {
 pub struct Client {
     root: PathBuf,
     source: PathBuf,
+    _component_lease: Option<std::sync::Arc<File>>,
 }
 
 pub struct RouteProbe {
@@ -185,10 +187,21 @@ fn stop_server(prefix: &std::path::Path) -> io::Result<()> {
 impl Client {
     pub fn new() -> Result<Self, String> {
         let settings = crate::config::get().map_err(|error| error.to_string())?;
-        let source = crate::components::Components::configured()
-            .and_then(|components| components.probe_source())
+        let components =
+            crate::components::Components::configured().map_err(|error| error.to_string())?;
+        Self::from_store(settings.wine_runtime_dir.clone(), &components)
+    }
+
+    pub fn from_store(
+        root: PathBuf,
+        components: &crate::components::Components,
+    ) -> Result<Self, String> {
+        let (source, lease) = components
+            .probe_source()
             .map_err(|error| error.to_string())?;
-        Self::at(settings.wine_runtime_dir.clone(), source)
+        let mut client = Self::at(root, source)?;
+        client._component_lease = lease;
+        Ok(client)
     }
 
     pub fn at(root: PathBuf, source: PathBuf) -> Result<Self, String> {
@@ -197,7 +210,11 @@ impl Client {
             .mode(0o700)
             .create(&root)
             .map_err(|error| error.to_string())?;
-        Ok(Self { root, source })
+        Ok(Self {
+            root,
+            source,
+            _component_lease: None,
+        })
     }
 
     pub fn stop_probe_server(&self) -> io::Result<()> {
@@ -209,14 +226,22 @@ impl Client {
     }
 
     pub fn probe_engine(&self, engine: Engine) -> Probe {
-        self.load(engine).unwrap_or_else(|error| Probe {
+        self.probe(engine, None)
+    }
+
+    pub fn component_probe(&self, engine: Engine, cancelled: &AtomicBool) -> Probe {
+        self.probe(engine, Some(cancelled))
+    }
+
+    fn probe(&self, engine: Engine, cancelled: Option<&AtomicBool>) -> Probe {
+        self.load(engine, cancelled).unwrap_or_else(|error| Probe {
             detail: error,
             ..Probe::default()
         })
     }
 
     pub fn probe_start(&self, engine: Engine) -> Result<StartProbe, String> {
-        let output = self.run_probe(engine, true)?;
+        let output = self.run_probe(engine, true, None)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let result = |prefix| {
             stdout
@@ -303,7 +328,12 @@ impl Client {
         Ok(process)
     }
 
-    fn run_probe(&self, engine: Engine, start_fixture: bool) -> Result<Output, String> {
+    fn run_probe(
+        &self,
+        engine: Engine,
+        start_fixture: bool,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Output, String> {
         let (_lock, loader) = self.prepare_probe(&self.root, engine, start_fixture)?;
         let mut command = Command::new("timeout");
         command.args([
@@ -324,9 +354,36 @@ impl Client {
         if start_fixture {
             command.arg("start_fixture");
         }
+        let output = match cancelled {
+            Some(cancelled) => self.run_update_probe(&mut command, cancelled),
+            None => command.output(),
+        };
+        output.map_err(|error| format!("运行隔离加载器失败（{error}）"))
+    }
+
+    fn run_update_probe(
+        &self,
+        command: &mut Command,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Output> {
+        // The update uses a private scratch prefix. File output lets the updater wait for
+        // the process group without blocking on a pipe held open by a Wine child.
+        let stdout = self.root.join("probe.stdout");
+        let stderr = self.root.join("probe.stderr");
         command
-            .output()
-            .map_err(|error| format!("运行隔离加载器失败（{error}）"))
+            .stdout(File::create(&stdout)?)
+            .stderr(File::create(&stderr)?);
+        let status = crate::components::run_update_command(command, cancelled)?;
+        let read = |path| -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            File::open(path)?.take(128 * 1024).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        Ok(Output {
+            status,
+            stdout: read(stdout)?,
+            stderr: read(stderr)?,
+        })
     }
 
     pub fn route_probe(
@@ -428,8 +485,8 @@ impl Client {
         Ok((lock, loader))
     }
 
-    fn load(&self, engine: Engine) -> Result<Probe, String> {
-        let output = self.run_probe(engine, false)?;
+    fn load(&self, engine: Engine, cancelled: Option<&AtomicBool>) -> Result<Probe, String> {
+        let output = self.run_probe(engine, false, cancelled)?;
         let result = String::from_utf8_lossy(&output.stdout);
         let has = |key: &str| result.lines().any(|line| line.trim_end() == key);
         let dll_loaded = has("loaded=1");

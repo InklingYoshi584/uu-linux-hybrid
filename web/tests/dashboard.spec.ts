@@ -15,6 +15,8 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
   let completeUpdate: () => void = () => {}
   const updateComplete = new Promise<void>(resolve => { completeUpdate = resolve })
   let inUpdate = false
+  let updateStep = 2
+  const stageLabels = ["检查官方版本", "下载官方安装包", "安装并提取组件", "校验并启用组件"]
   let zone = 'auto'
   let startGate: Promise<void> | undefined
   let approveStart: () => void = () => {}
@@ -26,6 +28,7 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
     switch (path) {
       case 'events': return route.fulfill({ status: 204 })
       case 'service': return route.fulfill({ json: { account_enabled: true, management_auth: false, host_ingress: true, stopping: false } })
+      case 'components/repair':
       case 'components':
         if (post) {
           if (failedUpdates > 0) {
@@ -38,7 +41,7 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
           inUpdate = false
           return route.fulfill({ json: { build: state.build, changed: true } })
         }
-        return route.fulfill({ json: { build: state.build, catalog_ready: Boolean(state.build), error: null, managed: true, updating: inUpdate, update_stage: inUpdate ? '下载官方安装包' : null } })
+        return route.fulfill({ json: { build: state.build, catalog_ready: Boolean(state.build), error: null, managed: true, updating: inUpdate, update_stage: inUpdate ? stageLabels[updateStep - 1] : null, update_step: inUpdate ? updateStep : null } })
       case 'sms/status': return route.fulfill({ json: state.account })
       case 'sms/send': return route.fulfill({ json: { result: 200, attempt: 'fixture' } })
       case 'sms/verify':
@@ -77,6 +80,7 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
   })
   return {
     state, actions, completeUpdate,
+    setUpdateStep: (step: number) => { updateStep = step },
     holdStart: () => { startGate = new Promise(resolve => { approveStart = resolve }) },
     approveStart: () => approveStart(),
   }
@@ -171,4 +175,108 @@ test('失败的首装可重试，过期会话返回登录入口', async ({ page 
   await expect(page.getByRole('status')).toContainText('请使用短信登录')
   await page.getByRole('button', { name: '登录', exact: true }).click()
   await expect(page.getByRole('dialog')).toBeVisible()
+})
+
+test('组件和账号查询失败时，概览仍能发现并停止已运行的会话', async ({ page }) => {
+  const backend = await fixture(page, { active: { ...session } })
+  await page.route('**/api/components', route => route.fulfill({ status: 503 }))
+  await page.route('**/api/sms/status', route => route.fulfill({ status: 503 }))
+  await page.goto('/')
+  await expect(page.getByRole('alert')).toContainText('组件状态可能已过期')
+  await expect(page.getByRole('alert')).toContainText('账号状态可能已过期')
+  await expect(page.getByRole('heading', { name: game.name })).toBeVisible()
+  await page.getByRole('button', { name: '停止加速' }).click()
+  await expect.poll(() => backend.actions).toContain('acceleration/stop')
+  await expect(page.getByRole('button', { name: '停止加速' })).toBeHidden()
+})
+
+test('普通查询超时后仍可重新读取状态', async ({ page }) => {
+  await fixture(page)
+  let recover: () => void = () => {}
+  const recovered = new Promise<void>(resolve => { recover = resolve })
+  let reads = 0
+  await page.route('**/api/sms/status', async route => {
+    ++reads
+    await recovered
+    await route.fulfill({ json: { ...signedOut, authenticated: true, account_label: '本地测试账号' } }).catch(() => {})
+  })
+  await page.goto('/')
+  await expect.poll(() => reads).toBe(1)
+  await expect(page.getByRole('alert')).toContainText('账号状态可能已过期（读取超时）', { timeout: 10_000 })
+  recover()
+  await expect(page.getByRole('button', { name: '本地测试账号' })).toBeVisible()
+})
+
+
+test('重新下载需要确认，显示实际阶段并保留现有加速', async ({ page }) => {
+  const backend = await fixture(page, { active: { ...session } })
+  await page.goto('/#components')
+  const repair = page.getByRole('button', { name: '重新下载并修复' })
+  await repair.click()
+  await page.getByRole('button', { name: '取消', exact: true }).click()
+  expect(backend.actions).toEqual([])
+  await repair.click()
+  await page.getByRole('button', { name: '重新下载', exact: true }).click()
+  await expect(page.getByRole('status')).toContainText(/2\/4.*下载官方安装包/s)
+  await expect(repair).toBeDisabled()
+  backend.setUpdateStep(4)
+  await expect(page.getByRole('status')).toContainText(/4\/4.*校验并启用组件/s)
+  backend.completeUpdate()
+  await expect(page.getByRole('status')).toContainText('已重新下载并启用构建 5263')
+  await page.getByRole('link', { name: '概览', exact: true }).click()
+  await expect(page.getByRole('button', { name: '停止加速' })).toBeEnabled()
+  expect(backend.actions).toEqual(['components/repair'])
+})
+
+test('首装完成时等待旧查询结束，再用新的状态恢复登录', async ({ page }) => {
+  const backend = await fixture(page, { build: null, account: { ...signedOut, can_retry_restore: true } })
+  let releaseOldRead: () => void = () => {}
+  const oldRead = new Promise<void>(resolve => { releaseOldRead = resolve })
+  let held = false
+  await page.route('**/api/components', async route => {
+    if (route.request().method() === 'GET' && backend.actions.includes('components') && !held) {
+      held = true
+      await oldRead
+      return route.fulfill({ json: { build: null, catalog_ready: false, managed: true, updating: true } })
+    }
+    return route.fallback()
+  })
+
+  await page.goto('/')
+  await page.getByRole('button', { name: '下载 / 更新客户端' }).click()
+  await expect.poll(() => held).toBe(true)
+  const response = page.waitForResponse(res => res.url().endsWith('/api/components') && res.request().method() === 'POST')
+  backend.completeUpdate()
+  await response
+  releaseOldRead()
+  await expect.poll(() => backend.actions).toContain('sms/restore')
+  await expect(page.getByRole('button', { name: '网易账号', exact: true })).toBeVisible()
+})
+
+test('离线自检使用独立超时，页面显示后台任务仍在运行', async ({ page }) => {
+  await fixture(page)
+  await page.addInitScript(() => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    Object.defineProperty(window, 'testTimeouts', { value: [] })
+    AbortSignal.timeout = (ms) => {
+      (window as unknown as { testTimeouts: number[] }).testTimeouts.push(ms)
+      return timeout(ms)
+    }
+  })
+  let running = false
+  await page.route('**/api/diagnostics', route => route.fulfill({ json: {
+    checks: [], operations: running ? [{ id: 1, timestamp: Date.now(), name: '离线自检', category: '自检', outcome: 'running', summary: '', steps: [] }] : [],
+  } }))
+  await page.route('**/api/probe', route => {
+    running = true
+    return route.fulfill({ status: 504, body: '仍在执行' })
+  })
+  await page.goto('/#debug')
+  const probe = page.getByRole('button', { name: '运行离线自检' })
+  await probe.click()
+  await expect(page.getByRole('alert')).toContainText('仍在执行')
+  await expect(probe).toBeDisabled()
+  expect(await page.evaluate(() => (window as unknown as { testTimeouts: number[] }).testTimeouts)).toContain(120_000)
+  running = false
+  await expect(probe).toBeEnabled()
 })

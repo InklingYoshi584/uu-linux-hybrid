@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { darkTheme, NButton, NConfigProvider, NPopconfirm } from 'naive-ui'
-import { Activity as ActivityIcon, ArrowRight, CircleHelp, Download, Gamepad2, Gauge, Layers3, Menu, Moon, Network, Settings2, Sun, Terminal, X } from 'lucide-vue-next'
-import { account, activity, activityLabel, components, componentBusy, componentNotice, installed, refresh, service, stateError, stopAcceleration, updateComponents } from './state'
+import { Activity as ActivityIcon, ArrowRight, Gamepad2, Gauge, Layers3, Menu, Moon, Network, Settings2, Sun, Terminal, X } from 'lucide-vue-next'
+import { account, activity, activityLabel, components, componentBusy, installed, refresh, service, stateError, stopAcceleration } from './state'
 import { api, message } from './api'
 import AccountPage from './AccountPage.vue'
 import CatalogPage from './CatalogPage.vue'
+import ComponentsPanel from './ComponentsPanel.vue'
 import GamePage from './GamePage.vue'
 import DiagnosticsPage from './DiagnosticsPage.vue'
 
@@ -81,7 +82,7 @@ onMounted(() => {
   })
   stream.onerror = () => { void refresh() }
   timer = window.setInterval(() => {
-    if (!document.hidden && (componentBusy.value || account.value?.restoring || activity.value || stream?.readyState !== 1)) void refresh()
+    if (!document.hidden && (stateError.value || componentBusy.value || account.value?.restoring || activity.value || stream?.readyState !== 1)) void refresh()
   }, 1600)
 })
 onUnmounted(() => {
@@ -118,7 +119,7 @@ async function logout() {
         </nav>
         <a class="side-footer" href="#settings" @click="menu = false">
           <span class="side-signal" :class="{ off: !service || stateError }"></span>
-          <span><strong>本机控制服务</strong><small>{{ stateError ? '连接中断' : service ? '运行中' : '连接中' }}</small></span>
+          <span><strong>本机控制服务</strong><small>{{ stateError ? '部分状态不可用' : service ? '运行中' : '连接中' }}</small></span>
         </a>
       </aside>
       <button v-if="menu" class="menu-scrim" aria-label="关闭导航" @click="menu = false"></button>
@@ -148,30 +149,17 @@ async function logout() {
           <p v-if="service?.stopping" class="notice" role="status">控制服务正在停止。</p>
           <p v-if="installed && page !== 'account' && !account?.authenticated && !account?.restoring && account?.notice" class="notice" role="status">{{ account.notice }}</p>
 
-          <template v-if="!components">
+          <template v-if="!components && !(activity && page === 'overview')">
             <div v-if="!stateError" class="panel empty" role="status">正在连接本机控制服务…</div>
           </template>
 
-          <template v-else-if="(page === 'components') || (!installed && ['overview','game','games','account'].includes(page))">
-            <div class="page-heading"><h1>{{ installed ? '客户端组件' : '准备客户端' }}</h1>
-              <p>{{ installed ? '管理网易官方网络组件和本地游戏目录。' : '下载并校验官方组件后，即可浏览游戏并登录网易账号。' }}</p>
-            </div>
-            <section class="panel install-panel">
-              <span class="feature-icon"><Layers3 :size="28" /></span>
-              <div class="grow"><h2>{{ installed ? '官方组件' : '安装官方组件' }}</h2>
-                <p class="muted">{{ components.error || (installed ? `当前构建 ${components.build}` : '尚未安装可用的组件') }}</p>
-                <p v-if="componentNotice || componentBusy" class="action-status" role="status">{{ componentBusy ? components.update_stage || '正在检查官方组件…' : componentNotice }}</p>
-                <p v-if="!components.managed" class="muted">当前服务以只读方式管理组件。</p>
-              </div>
-              <NButton type="primary" :loading="componentBusy" :disabled="!components.managed || service?.stopping" @click="updateComponents">
-                <template #icon><Download :size="17" /></template>下载 / 更新客户端
-              </NButton>
-            </section>
-            <a class="standalone-link" href="#debug"><CircleHelp :size="17" /> 查看环境诊断 <ArrowRight :size="15" /></a>
-          </template>
+          <ComponentsPanel
+            v-else-if="components && (page === 'components' || (!installed && !(activity && page === 'overview') && ['overview','game','games','account'].includes(page)))"
+            :status="components"
+          />
 
-          <CatalogPage v-else-if="page === 'games'" :route="route" @catalog="catalogHash = $event" />
-          <GamePage v-else-if="page === 'game'" :key="gameId" :id="gameId" :back="catalogHash" @login="openAccount" />
+          <CatalogPage v-else-if="page === 'games' && installed" :route="route" @catalog="catalogHash = $event" />
+          <GamePage v-else-if="page === 'game' && installed" :key="gameId" :id="gameId" :back="catalogHash" @login="openAccount" />
           <DiagnosticsPage v-else-if="page === 'debug'" :revision="revision" />
 
           <template v-else-if="page === 'settings'">
@@ -223,7 +211,7 @@ async function logout() {
               </div>
             </section>
             <p v-if="error" class="notice error" role="alert">{{ error }}</p>
-            <section class="overview-status" aria-label="客户端状态">
+            <section v-if="components" class="overview-status" aria-label="客户端状态">
               <a class="panel status-card" href="#components"><span class="feature-icon"><Layers3 :size="21" /></span><div><h3>客户端组件</h3><p>{{ componentBusy ? components.update_stage || '更新中' : `构建 ${components.build}` }}</p></div><ArrowRight :size="16" /></a>
               <button class="panel status-card" @click="openAccount"><span class="feature-icon"><span class="small-initial">U</span></span><span><strong>网易账号</strong><small>{{ phase }}</small></span><ArrowRight :size="16" /></button>
               <a class="panel status-card" href="#debug"><span class="feature-icon"><Network :size="21" /></span><div><h3>流量接入</h3><p>{{ activity?.host_connected ? '宿主机已接入' : service?.host_ingress ? '宿主机接入待命' : '隔离模式' }}</p></div><ArrowRight :size="16" /></a>

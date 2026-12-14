@@ -415,6 +415,7 @@ fn ip_route(address: std::net::Ipv4Addr) -> io::Result<String> {
 
 pub struct Namespace {
     component_build: i32,
+    _component_lease: Option<std::sync::Arc<fs::File>>,
     worker: Child,
     uplink: Option<Child>,
     input: Option<ChildStdin>,
@@ -502,6 +503,7 @@ impl Namespace {
             .spawn()?;
         let mut session = Self {
             component_build: component.build,
+            _component_lease: component.lease.clone(),
             input: worker.stdin.take(),
             output: BufReader::new(worker.stdout.take().unwrap()),
             worker,
@@ -1004,6 +1006,7 @@ mod tests {
             .unwrap();
         let mut session = Namespace {
             component_build: 5263,
+            _component_lease: None,
             input: None,
             output: BufReader::new(worker.stdout.take().unwrap()),
             worker,
@@ -1039,6 +1042,7 @@ mod tests {
                 .unwrap();
             let mut session = Namespace {
                 component_build: 5263,
+                _component_lease: None,
                 input: None,
                 output: BufReader::new(worker.stdout.take().unwrap()),
                 worker,

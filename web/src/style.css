@@ -245,3 +245,11 @@ details[open] summary svg { transform: rotate(180deg); }
   .event time { margin-left: 0; }
   .event summary > svg { margin-left: auto; }
 }
+
+.install-panel { flex-wrap: wrap; }
+.component-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.component-progress { flex-basis: 100%; }
+.component-segments { grid-template-columns: repeat(4, 1fr); }
+@media (max-width: 600px) {
+  .component-actions { width: 100%; }
+}

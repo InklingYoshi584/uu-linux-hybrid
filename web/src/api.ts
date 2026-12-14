@@ -4,18 +4,30 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T = void>(path: string, body?: unknown, signal?: AbortSignal) {
-  const response = await fetch(`/api/${path}`, {
-    method: body === undefined ? 'GET' : 'POST',
-    headers: {
-      'x-uu-linux-hybrid': '1',
-      ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal,
-  })
-  if (!response.ok) throw new ApiError(response.status, (await response.text()).trim() || `请求失败（${response.status}）`)
-  return (response.status === 204 ? undefined : await response.json()) as T
+export async function api<T = void>(
+  path: string,
+  body?: unknown,
+  { signal, timeoutMs = body === undefined ? 8_000 : 45_000 }: { signal?: AbortSignal; timeoutMs?: number } = {},
+) {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  try {
+    const response = await fetch(`/api/${path}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {
+        'x-uu-linux-hybrid': '1',
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    })
+    if (!response.ok) throw new ApiError(response.status, (await response.text()).trim() || `请求失败（${response.status}）`)
+    return (response.status === 204 ? undefined : await response.json()) as T
+  } catch (error) {
+    if (timeout.aborted && !signal?.aborted) {
+      throw new Error(body === undefined ? '读取超时' : '等待操作结果超时，请查看当前状态。')
+    }
+    throw error
+  }
 }
 
 export const message = (error: unknown) => error instanceof Error ? error.message : '操作失败，请重试。'
@@ -27,6 +39,7 @@ export type ComponentState = {
   updating: boolean
   catalog_ready: boolean
   update_stage: string | null
+  update_step?: number | null
 }
 export type AccountState = {
   authenticated: boolean

@@ -1,12 +1,18 @@
 mod installer;
 
+pub(crate) use installer::run as run_update_command;
+
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Write},
+    os::fd::AsRawFd,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -42,6 +48,7 @@ pub struct Component {
     pub build: i32,
     pub directory: PathBuf,
     pub catalog: Option<Arc<catalog::Catalog>>,
+    pub lease: Option<Arc<File>>,
 }
 
 impl Component {
@@ -51,12 +58,13 @@ impl Component {
             .env("UU_ENGINE_BUILD", self.build.to_string());
     }
 
-    fn load(directory: PathBuf, build: i32) -> Arc<Self> {
+    fn load(directory: PathBuf, build: i32, lease: Arc<File>) -> Arc<Self> {
         let catalog = catalog::load(&directory).ok();
         Arc::new(Self {
             build,
             directory,
             catalog,
+            lease: Some(lease),
         })
     }
 }
@@ -68,14 +76,45 @@ pub struct Components {
     override_build: Option<i32>,
     selected: Arc<Mutex<Option<Arc<Component>>>>,
     update: Arc<Mutex<Update>>,
+    shutting_down: Arc<AtomicBool>,
 }
 
-type UpdateReply = Result<UpdateResult, String>;
+type UpdateReply = Result<UpdateResult, (StatusCode, String)>;
+type UpdateWatch = watch::Receiver<Option<UpdateReply>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateMode {
+    Check,
+    Repair,
+}
+
+#[derive(Clone, Copy)]
+enum UpdateStage {
+    Check = 1,
+    Download,
+    Install,
+    Validate,
+}
+
+impl UpdateStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Check => "检查官方版本",
+            Self::Download => "下载官方安装包",
+            Self::Install => "安装并提取组件",
+            Self::Validate => "校验并启用组件",
+        }
+    }
+}
+
+fn update_failure(error: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::BAD_GATEWAY, error.to_string())
+}
 
 #[derive(Default)]
 struct Update {
-    stage: Option<&'static str>,
-    running: Option<watch::Receiver<Option<UpdateReply>>>,
+    stage: Option<UpdateStage>,
+    running: Option<(UpdateMode, UpdateWatch)>,
     recent: Option<(Instant, UpdateResult)>,
 }
 
@@ -98,6 +137,7 @@ impl Components {
             override_build: settings.engine_build,
             selected: Default::default(),
             update: Default::default(),
+            shutting_down: Default::default(),
         })
     }
 
@@ -107,6 +147,7 @@ impl Components {
             if let Some(component) = selected.as_ref() {
                 return Ok(Some(component.clone()));
             }
+            let lease = pin_directory(path)?;
             let build = match read_manifest(path) {
                 Ok(manifest) => {
                     if self
@@ -121,13 +162,13 @@ impl Components {
                     match self.override_build {
                         Some(build) if build > 0 => build,
                         Some(_) => return Err(invalid("组件构建号无效")),
-                        None => legacy_build(path)?,
+                        None => local_build(path)?,
                     }
                 }
                 Err(error) => return Err(error),
             };
             verify_claimed_build(build, &command_dll_hashes(path)?)?;
-            let component = Component::load(path.clone(), build);
+            let component = Component::load(path.clone(), build, lease);
             *selected = Some(component.clone());
             return Ok(Some(component));
         }
@@ -144,16 +185,7 @@ impl Components {
                 }
                 Some(load_managed(path, build)?)
             }
-            None => {
-                let legacy = std::env::current_dir()?.join("../UU/5256");
-                legacy.join("tun2proxy.dll").is_file().then(|| {
-                    selected
-                        .as_ref()
-                        .filter(|item| item.directory == legacy)
-                        .cloned()
-                        .unwrap_or_else(|| Component::load(legacy, 5256))
-                })
-            }
+            None => None,
         };
         *selected = component.clone();
         Ok(component)
@@ -164,15 +196,20 @@ impl Components {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "尚未安装官方组件"))
     }
 
-    pub fn probe_source(&self) -> io::Result<PathBuf> {
+    pub fn probe_source(&self) -> io::Result<(PathBuf, Option<Arc<File>>)> {
         // Developer probes also accept an incomplete explicit sample.
         if let Some(path) = &self.override_dir {
-            return Ok(path.clone());
+            let lease = match pin_directory(path) {
+                Ok(lease) => Some(lease),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            return Ok((path.clone(), lease));
         }
-        Ok(self
-            .current()?
-            .map(|component| component.directory.clone())
-            .unwrap_or_else(|| self.root.join("versions")))
+        Ok(match self.current()? {
+            Some(component) => (component.directory.clone(), component.lease.clone()),
+            None => (self.root.join("versions"), None),
+        })
     }
 
     #[cfg(test)]
@@ -228,6 +265,7 @@ impl Components {
     fn install(
         &self,
         build: i32,
+        mode: UpdateMode,
         extract: impl FnOnce(&Path) -> io::Result<()>,
         validate: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<UpdateResult> {
@@ -237,21 +275,29 @@ impl Components {
             .verified_active()
             .filter(|current| current.build >= build)
         {
-            return Ok(UpdateResult {
-                build: current.build,
-                changed: false,
-            });
+            if mode == UpdateMode::Check {
+                return Ok(UpdateResult {
+                    build: current.build,
+                    changed: false,
+                });
+            }
+            if current.build > build {
+                return Err(invalid("官网当前提供的是较旧版本，已保留本地组件"));
+            }
         }
+        let previous = self.active_version().ok().flatten().map(|(_, path)| path);
         let stage = Scratch::new(&versions, "stage")?;
         let original = versions.join(build.to_string());
-        let candidates = fs::read_dir(&versions)?
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .filter(|entry| entry.file_name().to_str().and_then(version_build) == Some(build));
-        let component = if let Some(verified) = candidates
-            .filter_map(|entry| load_managed(entry.path(), build).ok())
-            .next()
-        {
+        let recovered = if mode == UpdateMode::Check {
+            fs::read_dir(&versions)?
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .filter(|entry| entry.file_name().to_str().and_then(version_build) == Some(build))
+                .find_map(|entry| load_managed(entry.path(), build).ok())
+        } else {
+            None
+        };
+        let component = if let Some(verified) = recovered {
             // A previous update may have published the version before it replaced the pointer.
             verified
         } else {
@@ -274,6 +320,7 @@ impl Components {
                 build,
                 directory: destination,
                 catalog: candidate.catalog.clone(),
+                lease: candidate.lease.clone(),
             })
         };
         let pointer = stage.0.join("active");
@@ -284,10 +331,15 @@ impl Components {
             .expect("managed version directory name");
         write_file(&pointer, format!("{name}\n").as_bytes())?;
         let mut selected = lock(&self.selected);
+        installer::check_cancelled(&self.shutting_down)?;
         fs::rename(pointer, self.root.join("active"))?;
-        *selected = Some(component);
+        *selected = Some(component.clone());
+        drop(selected);
         if let Err(error) = File::open(&self.root).and_then(|dir| dir.sync_all()) {
             tracing::warn!(%error, "组件版本已切换，目录同步失败");
+        }
+        if let Err(error) = prune_versions(&versions, &component.directory, previous.as_deref()) {
+            tracing::warn!(%error, "清理旧组件版本失败");
         }
         Ok(UpdateResult {
             build,
@@ -296,12 +348,13 @@ impl Components {
     }
 
     pub fn install_local(&self, source: &Path) -> io::Result<UpdateResult> {
+        let _source_lease = pin_directory(source)?;
         let build = match read_manifest(source) {
             Ok(manifest) => {
                 check_manifest(source, manifest.build)?;
                 manifest.build
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => legacy_build(source)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => local_build(source)?,
             Err(error) => return Err(error),
         };
         verify_claimed_build(build, &command_dll_hashes(source)?)?;
@@ -309,26 +362,44 @@ impl Components {
             let work = self.work_dirs()?;
             self.install(
                 build,
+                UpdateMode::Check,
                 |target| copy_components(source, target),
-                |path| validate_engines(path, &work.temp, build),
+                |path| validate_engines(path, &work.temp, build, &self.shutting_down),
             )
         })
     }
 
-    fn official_update(&self, op: &Operation) -> io::Result<UpdateResult> {
-        let stage = |name| {
-            lock(&self.update).stage = Some(name);
-            op.step(Step::new(name, Outcome::Running, ""));
+    pub fn shutdown(&self) {
+        let _update = lock(&self.update);
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
+    pub async fn wait_for_update(&self) {
+        let running = lock(&self.update)
+            .running
+            .as_ref()
+            .map(|(_, task)| task.clone());
+        if let Some(mut task) = running {
+            let _ = task.wait_for(Option::is_some).await;
+        }
+    }
+
+    fn official_update(&self, mode: UpdateMode, op: &Operation) -> io::Result<UpdateResult> {
+        let stage = |stage: UpdateStage| {
+            lock(&self.update).stage = Some(stage);
+            op.step(Step::new(stage.label(), Outcome::Running, ""));
         };
         self.with_update_lock(|| {
             let work = self.work_dirs()?;
-            let release = installer::Release::discover(&work.cache)?;
+            let release = installer::Release::discover(&work.cache, &self.shutting_down)?;
             self.install(
                 release.build,
-                |target| release.extract(target, &work, &stage),
+                mode,
+                |target| release.extract(target, &work, stage, &self.shutting_down),
                 |path| {
-                    stage("校验目录与网络引擎");
-                    validate_engines(path, &work.temp, release.build)
+                    stage(UpdateStage::Validate);
+                    installer::check_cancelled(&self.shutting_down)?;
+                    validate_engines(path, &work.temp, release.build, &self.shutting_down)
                 },
             )
         })
@@ -348,13 +419,22 @@ impl Components {
 
     async fn update_with(
         &self,
+        mode: UpdateMode,
         work: impl FnOnce() -> UpdateReply + Send + 'static,
     ) -> UpdateReply {
         let mut receiver = {
             let mut state = lock(&self.update);
-            if let Some(running) = &state.running {
+            installer::check_cancelled(&self.shutting_down).map_err(update_failure)?;
+            if let Some((running_mode, running)) = &state.running {
+                if mode == UpdateMode::Repair && *running_mode != UpdateMode::Repair {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "组件正在更新，请完成后再重新下载。".into(),
+                    ));
+                }
                 running.clone()
-            } else if let Some((finished, result)) = state.recent
+            } else if mode == UpdateMode::Check
+                && let Some((finished, result)) = state.recent
                 && finished.elapsed() < Duration::from_secs(30)
                 && self.current().is_ok_and(|current| {
                     current.is_some_and(|current| current.build == result.build)
@@ -366,13 +446,13 @@ impl Components {
                 });
             } else {
                 let (sender, receiver) = watch::channel(None);
-                state.running = Some(receiver.clone());
-                state.stage = Some("检查官方版本");
+                state.running = Some((mode, receiver.clone()));
+                state.stage = Some(UpdateStage::Check);
                 let update = self.update.clone();
                 tokio::spawn(async move {
                     let result = tokio::task::spawn_blocking(work)
                         .await
-                        .unwrap_or_else(|_| Err("组件更新任务异常退出".into()));
+                        .unwrap_or_else(|_| Err(update_failure("组件更新任务异常退出")));
                     let mut state = lock(&update);
                     state.recent = result.as_ref().ok().map(|result| (Instant::now(), *result));
                     sender.send_replace(Some(result));
@@ -389,7 +469,7 @@ impl Components {
             receiver
                 .changed()
                 .await
-                .map_err(|_| "组件更新任务未返回结果")?;
+                .map_err(|_| update_failure("组件更新任务未返回结果"))?;
         }
     }
 }
@@ -402,11 +482,19 @@ struct Status {
     updating: bool,
     catalog_ready: bool,
     update_stage: Option<&'static str>,
+    update_step: Option<u8>,
 }
 
 pub fn routes(components: Components, journal: Journal, writable: bool) -> Router {
     Router::new()
-        .route("/api/components", get(status).post(update))
+        .route(
+            "/api/components",
+            get(status).post(|State(state)| update(state, UpdateMode::Check)),
+        )
+        .route(
+            "/api/components/repair",
+            axum::routing::post(|State(state)| update(state, UpdateMode::Repair)),
+        )
         .with_state((components, journal, writable))
 }
 
@@ -425,12 +513,14 @@ async fn status(
         managed: writable && components.override_dir.is_none(),
         updating: update.running.is_some(),
         catalog_ready,
-        update_stage: update.stage,
+        update_stage: update.stage.map(UpdateStage::label),
+        update_step: update.stage.map(|stage| stage as u8),
     })
 }
 
 async fn update(
-    State((components, journal, writable)): State<(Components, Journal, bool)>,
+    (components, journal, writable): (Components, Journal, bool),
+    mode: UpdateMode,
 ) -> Result<Json<UpdateResult>, (StatusCode, String)> {
     if !writable {
         return Err((
@@ -440,22 +530,26 @@ async fn update(
     }
     let worker = components.clone();
     components
-        .update_with(move || {
-            let op = journal.begin("网页", "组件", "检查官方组件更新");
-            let result = worker.official_update(&op).map_err(|err| err.to_string());
+        .update_with(mode, move || {
+            let action = match mode {
+                UpdateMode::Check => "检查官方组件更新",
+                UpdateMode::Repair => "重新下载官方组件",
+            };
+            let op = journal.begin("网页", "组件", action);
+            let result = worker.official_update(mode, &op);
+
             if result.as_ref().is_ok_and(|result| result.changed) {
                 let started = Instant::now();
                 op.check("catalog", started, catalog_check(&worker.current()), vec![]);
             }
             match &result {
                 Ok(result) => op.finish(Outcome::Passed, format!("当前组件构建 {}", result.build)),
-                Err(reason) => op.finish(Outcome::Failed, reason),
+                Err(reason) => op.finish(Outcome::Failed, reason.to_string()),
             }
-            result
+            result.map_err(update_failure)
         })
         .await
         .map(Json)
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error))
 }
 
 fn version_build(name: &str) -> Option<i32> {
@@ -472,7 +566,7 @@ fn version_build(name: &str) -> Option<i32> {
         .filter(|build| *build > 0 && build.to_string() == name)
 }
 
-fn legacy_build(path: &Path) -> io::Result<i32> {
+fn local_build(path: &Path) -> io::Result<i32> {
     let hash = hash_file(&path.join("tun2proxy.dll"))?;
     let known = wine::engine_build(Engine::Tun2Proxy, &hash);
     if let Some(build) = path
@@ -513,7 +607,20 @@ fn verify_claimed_build(build: i32, hashes: &BTreeMap<String, String>) -> io::Re
     Ok(())
 }
 
+fn pin_directory(path: &Path) -> io::Result<Arc<File>> {
+    let lease = File::open(path)?;
+    lease.try_lock_shared().map_err(io::Error::other)?;
+    // A collector could have removed the name before we obtained the lock.
+    let opened = lease.metadata()?;
+    let named = path.metadata()?;
+    if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(Arc::new(lease))
+}
+
 fn load_managed(path: PathBuf, build: i32) -> io::Result<Arc<Component>> {
+    let lease = pin_directory(&path)?;
     let manifest = check_manifest(&path, build)?;
     verify_claimed_build(build, &manifest.files)?;
     let catalog = catalog::load(&path)
@@ -522,7 +629,107 @@ fn load_managed(path: PathBuf, build: i32) -> io::Result<Arc<Component>> {
         build,
         directory: path,
         catalog: Some(catalog),
+        lease: Some(lease),
     }))
+}
+
+// Called under the store update lock after publishing the new active version.
+fn prune_versions(parent: &Path, active: &Path, previous: Option<&Path>) -> io::Result<()> {
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(build) = entry.file_name().to_str().and_then(version_build) else {
+            continue;
+        };
+        if path == active
+            || previous.and_then(Path::file_name) == path.file_name()
+            || !entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let dir = open_component_directory(&path)?;
+        match dir.try_lock() {
+            Ok(()) => {
+                if let Err(error) = remove_verified_version(&path, &dir, build) {
+                    tracing::warn!(%error, path = %path.display(), "保留无法安全回收的组件目录");
+                }
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn open_component_directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+fn remove_verified_version(path: &Path, dir: &File, build: i32) -> io::Result<()> {
+    let uid = unsafe { libc::geteuid() };
+    if dir.metadata()?.uid() != uid {
+        return Err(invalid("组件目录所有者不符"));
+    }
+    let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let mut x64 = None;
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let metadata = entry.path().symlink_metadata()?;
+        if metadata.uid() != uid {
+            return Err(invalid("组件文件所有者不符"));
+        }
+        if name == "x64" && metadata.is_dir() {
+            let directory = open_component_directory(&entry.path())?;
+            if directory.metadata()?.uid() != uid {
+                return Err(invalid("x64 组件目录所有者不符"));
+            }
+            let anchored = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+            for file in fs::read_dir(&anchored)? {
+                let file = file?;
+                let metadata = file.path().symlink_metadata()?;
+                if !metadata.is_file()
+                    || metadata.uid() != uid
+                    || !file
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| wine::HTTPS_MODULES.contains(&name))
+                {
+                    return Err(invalid("x64 目录包含未知文件或非普通文件"));
+                }
+            }
+            x64 = Some((directory, anchored));
+        } else if !metadata.is_file()
+            || !name.to_str().is_some_and(|name| {
+                matches!(name, "manifest.json" | "cache.data") || X86_FILES.contains(&name)
+            })
+        {
+            return Err(invalid("组件目录包含未知文件或非普通文件"));
+        }
+    }
+
+    let manifest = check_manifest(&root, build)?;
+    if !manifest.files.contains_key("cache.data") {
+        return Err(invalid("组件清单缺少游戏目录"));
+    }
+    // Unlink only inventoried files. If a new file appears during cleanup,
+    // remove_dir leaves it in place. The x64 descriptor prevents following a replacement link.
+    for name in manifest.files.keys() {
+        if let Some(name) = name.strip_prefix("x64/") {
+            let (_, anchored) = x64.as_ref().ok_or_else(|| invalid("x64 组件目录已变更"))?;
+            fs::remove_file(anchored.join(name))?;
+        } else {
+            fs::remove_file(root.join(name))?;
+        }
+    }
+    if x64.is_some() {
+        fs::remove_dir(root.join("x64"))?;
+    }
+    fs::remove_file(root.join("manifest.json"))?;
+    fs::remove_dir(path)
 }
 
 fn read_manifest(path: &Path) -> io::Result<Manifest> {
@@ -599,7 +806,12 @@ fn sync_component(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-fn validate_engines(path: &Path, parent: &Path, build: i32) -> io::Result<()> {
+fn validate_engines(
+    path: &Path,
+    parent: &Path,
+    build: i32,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
     for engine in [Engine::Tun2Proxy, Engine::LocalProxy] {
         let name = engine.dll();
         let hash = hash_file(&path.join(name))?;
@@ -610,9 +822,11 @@ fn validate_engines(path: &Path, parent: &Path, build: i32) -> io::Result<()> {
     let scratch = Scratch::new(parent, "probe")?;
     let client = wine::Client::at(scratch.0.clone(), path.to_owned()).map_err(io::Error::other)?;
     for engine in [Engine::LocalProxy, Engine::Tun2Proxy] {
-        let report = client.probe_engine(engine);
+        installer::check_cancelled(cancelled)?;
+        let report = client.component_probe(engine, cancelled);
         // End the validation prefix's wineserver before dropping the scratch directory.
         client.stop_probe_server()?;
+        installer::check_cancelled(cancelled)?;
         if !report.passed() {
             return Err(io::Error::other(format!(
                 "{} 自检失败（{}）",
@@ -783,6 +997,7 @@ mod tests {
             override_build: None,
             selected: Default::default(),
             update: Default::default(),
+            shutting_down: Default::default(),
         }
     }
 
@@ -816,9 +1031,19 @@ mod tests {
     }
 
     fn install_fixture(store: &Components, build: i32, good: bool) -> io::Result<UpdateResult> {
+        install_fixture_with_mode(store, build, good, UpdateMode::Check)
+    }
+
+    fn install_fixture_with_mode(
+        store: &Components,
+        build: i32,
+        good: bool,
+        mode: UpdateMode,
+    ) -> io::Result<UpdateResult> {
         store.with_update_lock(|| {
             store.install(
                 build,
+                mode,
                 |directory| {
                     for name in X86_FILES {
                         write_file(
@@ -886,6 +1111,123 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn repair_bypasses_recent_checks_and_reinstalls_the_same_build() {
+        let test = test_scratch("uu-components-test");
+        let store = new_store(&test.0);
+        install_fixture(&store, 5263, true).unwrap();
+        let original = store.require().unwrap();
+        let worker = store.clone();
+        store
+            .update_with(UpdateMode::Check, move || {
+                install_fixture(&worker, 5263, true).map_err(update_failure)
+            })
+            .await
+            .unwrap();
+
+        let worker = store.clone();
+        let repaired = store
+            .update_with(UpdateMode::Repair, move || {
+                install_fixture_with_mode(&worker, 5263, true, UpdateMode::Repair)
+                    .map_err(update_failure)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            repaired,
+            UpdateResult {
+                build: 5263,
+                changed: true
+            }
+        );
+        let current = store.require().unwrap();
+        assert_ne!(current.directory, original.directory);
+        assert!(original.directory.join("tun2proxy.dll").exists());
+
+        assert!(install_fixture_with_mode(&store, 5263, false, UpdateMode::Repair).is_err());
+        assert!(install_fixture_with_mode(&store, 5256, true, UpdateMode::Repair).is_err());
+        assert_eq!(
+            new_store(&test.0).require().unwrap().directory,
+            current.directory
+        );
+    }
+
+    #[test]
+    fn repair_prunes_unreferenced_versions_but_preserves_a_shared_lease() {
+        let test = test_scratch("uu-components-test");
+        let store = new_store(&test.0);
+        install_fixture(&store, 5263, true).unwrap();
+        let reader = new_store(&test.0);
+        let held = reader.require().unwrap();
+        let held_path = held.directory.clone();
+        drop(reader);
+
+        for _ in 0..3 {
+            install_fixture_with_mode(&store, 5263, true, UpdateMode::Repair).unwrap();
+        }
+        assert!(held_path.join("tun2proxy.dll").is_file());
+        assert_eq!(fs::read_dir(test.0.join("versions")).unwrap().count(), 3);
+
+        drop(held);
+        install_fixture_with_mode(&store, 5263, true, UpdateMode::Repair).unwrap();
+        assert!(!held_path.exists());
+        assert_eq!(fs::read_dir(test.0.join("versions")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn pruning_preserves_unrecognized_or_modified_component_directories() {
+        let test = test_scratch("uu-components-test");
+        let store = new_store(&test.0);
+        install_fixture(&store, 5263, true).unwrap();
+        let original = store.require().unwrap();
+        let versions = test.0.join("versions");
+        let create_candidate = |id, build| {
+            let path = versions.join(format!("5263-{id:032x}"));
+            private_dir(&path).unwrap();
+            copy_components(&original.directory, &path).unwrap();
+            private_dir(&path.join("x64")).unwrap();
+            for name in wine::HTTPS_MODULES {
+                fs::write(path.join("x64").join(name), b"fixture").unwrap();
+            }
+            write_manifest(&path, build).unwrap();
+            path
+        };
+        let known = create_candidate(1, 5263);
+        let backup = create_candidate(2, 5263);
+        let nested_backup = create_candidate(3, 5263);
+        let bad_manifest = create_candidate(4, 5263);
+        let wrong_build = create_candidate(5, 5256);
+        let modified = create_candidate(6, 5263);
+        let linked = create_candidate(7, 5263);
+        fs::write(backup.join("notes"), b"manually saved").unwrap();
+        fs::write(nested_backup.join("x64/saved"), b"manually saved").unwrap();
+        fs::write(bad_manifest.join("manifest.json"), b"invalid JSON").unwrap();
+        fs::write(modified.join("tun2proxy.dll"), b"manually saved").unwrap();
+        let external = test.0.join("preserved.dll");
+        fs::copy(linked.join("tun2proxy.dll"), &external).unwrap();
+        fs::remove_file(linked.join("tun2proxy.dll")).unwrap();
+        std::os::unix::fs::symlink(&external, linked.join("tun2proxy.dll")).unwrap();
+
+        install_fixture_with_mode(&store, 5263, true, UpdateMode::Repair).unwrap();
+
+        assert!(!known.exists());
+        for candidate in [
+            backup,
+            nested_backup,
+            bad_manifest,
+            wrong_build,
+            modified,
+            linked,
+        ] {
+            assert!(
+                candidate.join("x64/uu_neths_helper.exe").is_file(),
+                "{candidate:?}"
+            );
+            assert!(candidate.join("manifest.json").is_file(), "{candidate:?}");
+        }
+        assert!(external.is_file());
+    }
+
     #[test]
     fn resumes_a_verified_build_published_before_activation() {
         let test = test_scratch("uu-components-test");
@@ -902,6 +1244,7 @@ mod tests {
             .with_update_lock(|| {
                 reopened.install(
                     5263,
+                    UpdateMode::Check,
                     |_| panic!("verified payload is already published"),
                     |_| panic!("published payload already passed validation"),
                 )
@@ -949,6 +1292,7 @@ mod tests {
         let missing = store.with_update_lock(|| {
             store.install(
                 5263,
+                UpdateMode::Check,
                 |directory| {
                     for name in X86_FILES {
                         write_file(&directory.join(name), b"fixture")?;
@@ -1012,18 +1356,27 @@ mod tests {
             async move {
                 let worker = store.clone();
                 store
-                    .update_with(move || {
+                    .update_with(UpdateMode::Check, move || {
                         checks.fetch_add(1, Ordering::SeqCst);
                         started.send(()).unwrap();
                         wait.recv_timeout(Duration::from_secs(3)).unwrap();
-                        install_fixture(&worker, 5256, true).map_err(|error| error.to_string())
+                        install_fixture(&worker, 5256, true).map_err(update_failure)
                     })
                     .await
             }
         });
         ready.await.unwrap();
+        let conflict = store
+            .update_with(UpdateMode::Repair, || {
+                panic!("repair must not join a normal check")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.0, StatusCode::CONFLICT);
 
-        let second = store.update_with(|| panic!("duplicate discovery while checking"));
+        let second = store.update_with(UpdateMode::Check, || {
+            panic!("duplicate discovery while checking")
+        });
         tokio::pin!(second);
         tokio::select! {
             biased;
@@ -1040,7 +1393,9 @@ mod tests {
         assert_eq!(second.await.unwrap(), result);
         assert_eq!(
             store
-                .update_with(|| panic!("immediate repeat should use the recent result"))
+                .update_with(UpdateMode::Check, || panic!(
+                    "immediate repeat should use the recent result"
+                ))
                 .await
                 .unwrap(),
             result

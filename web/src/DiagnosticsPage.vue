@@ -13,6 +13,8 @@ const props = defineProps<{ revision: number }>()
 const data = ref<Snapshot>({ checks: [], operations: [] })
 const error = ref('')
 const action = ref('')
+const offlineBusy = computed(() => data.value.operations.some(row => row.name === '离线自检' && row.outcome === 'running'))
+const busy = computed(() => Boolean(action.value) || offlineBusy.value)
 const outcome = ref('')
 const category = ref('')
 const domain = ref('')
@@ -45,23 +47,30 @@ async function read() {
   request?.abort()
   const task = new AbortController()
   request = task
-  try { data.value = await api<Snapshot>('diagnostics', undefined, task.signal) }
+  try { data.value = await api<Snapshot>('diagnostics', undefined, { signal: task.signal }) }
   catch (e) { if (!task.signal.aborted) error.value = message(e) }
+  finally { if (request === task) request = undefined }
 }
 async function run(endpoint: string, body = {}) {
-  if (action.value || service.value?.stopping) return
+  if (busy.value || service.value?.stopping) return
   action.value = endpoint
   error.value = ''
-  try { await api(endpoint, body) } catch (e) { error.value = message(e) }
-  finally { action.value = ''; await read() }
+  const timeoutMs = endpoint === 'probe' ? 120_000 : endpoint.startsWith('probe/') ? 60_000 : undefined
+  try { await api(endpoint, body, { timeoutMs }) } catch (e) { error.value = message(e) }
+  finally { await read(); action.value = '' }
 }
 watch(() => props.revision, read, { immediate: true })
+watch(offlineBusy, (running, _, onCleanup) => {
+  if (!running) return
+  const poll = window.setInterval(() => { if (!request) void read() }, 3000)
+  onCleanup(() => window.clearInterval(poll))
+})
 onUnmounted(() => request?.abort())
 </script>
 
 <template>
   <div class="page-heading heading-actions"><div><h1>诊断</h1><p>查看组件、宿主接入和最近操作的检测结果。</p></div>
-    <NButton type="primary" :loading="action === 'probe'" :disabled="Boolean(action)" @click="run('probe')"><template #icon><Trace :size="17" /></template>运行离线自检</NButton>
+    <NButton type="primary" :loading="action === 'probe' || offlineBusy" :disabled="busy" @click="run('probe')"><template #icon><Trace :size="17" /></template>运行离线自检</NButton>
   </div>
   <p v-if="error" class="notice error" role="alert">{{ error }}</p>
   <section class="diagnostics-grid" aria-label="检测项目">
@@ -75,7 +84,7 @@ onUnmounted(() => request?.abort())
         :disabled="!!action || (check.key === 'steam_accelerated' && !activity?.ready)" @click="run(actions[check.key][0])">{{ actions[check.key][1] }}</NButton>
       <form v-if="check.key === 'route_check'" class="code-row" @submit.prevent="run('diagnostics/route-check', { host: domain })">
         <NInput v-model:value="domain" placeholder="steamcommunity.com" :maxlength="253" :input-props="{ 'aria-label': '检测域名' }" />
-        <NButton size="small" attr-type="submit" :disabled="!activity?.ready || !domain.trim() || Boolean(action)">检测域名</NButton>
+        <NButton size="small" attr-type="submit" :disabled="!activity?.ready || !domain.trim() || busy">检测域名</NButton>
       </form>
     </article>
   </section>

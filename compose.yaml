@@ -18,8 +18,6 @@ services:
     volumes:
       - ${UU_CONTAINER_DATA:-./.uulinux/container}/config:/etc/uulinux:ro
       - ${UU_CONTAINER_DATA:-./.uulinux/container}/data:/var/lib/uulinux
-      - ${UU_CONTAINER_DATA:-./.uulinux/container}/cache:/var/cache/uulinux
-      - ${UU_CONTAINER_DATA:-./.uulinux/container}/runtime:/run/uulinux
       - ${UU_CONTAINER_KEY:-./.uulinux/container/account.key}:/run/secrets/uulinux-key:ro
       - /etc/machine-id:/etc/machine-id:ro
       - /run/uulinux-host:/run/uulinux-host:ro
@@ -27,4 +25,4 @@ services:
       test: ["CMD-SHELL", "curl --noproxy '*' -fsS -o /dev/null -H 'x-uu-linux-hybrid: 1' http://$$UU_LISTEN/api/components"]
       interval: 15s
       timeout: 3s
-    stop_grace_period: 8m
+    stop_grace_period: 30s

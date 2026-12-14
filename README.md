@@ -6,11 +6,11 @@ uu-linux-hybrid 是非官方的网易 UU Linux 客户端原型，采用原生 Ru
 
 如果运行在远程主机，在浏览器所在电脑执行 `ssh -N -L 8787:127.0.0.1:8787 用户名@服务器地址`。保持 SSH 窗口打开，再访问本机 `http://localhost:8787/`。如果本机 8787 已占用，改用 `-L 18787:127.0.0.1:8787` 和 `http://localhost:18787/`。
 
-构建需要 Rust、Node.js 24 LTS 和 `i686-w64-mingw32-gcc`。Vue 页面由 Vite 构建后嵌入 Rust 二进制，运行时直接由 Rust 提供。诊断需要支持 32 位 Windows 模块的 Wine、curl、timeout，以及可用的 Linux 用户和网络命名空间。目录读取需要带 legacy provider 的 OpenSSL 命令行工具。组件和运行目录默认使用 XDG 路径。从项目目录启动时，若尚无托管版本且存在 `../UU/5256`，仍可读取该开发样本。可用 `UU_ENGINE_DIR` 指定其他样本路径。5256 和 5263 的路由 DLL 均已通过离线转发验收。 [样本版本对照](RESEARCH.md#5263-样本对照)
+构建需要 Rust、Node.js 24 LTS 和 `i686-w64-mingw32-gcc`。Vue 页面由 Vite 构建后嵌入 Rust 二进制，运行时直接由 Rust 提供。诊断需要支持 32 位 Windows 模块的 Wine、curl、timeout，以及可用的 Linux 用户和网络命名空间。目录读取需要带 legacy provider 的 OpenSSL 命令行工具。组件和运行目录默认使用 XDG 路径。开发调试可用 `UU_ENGINE_DIR` 显式指定本地样本。5256 和 5263 的路由 DLL 均已通过离线转发验收。 [样本版本对照](RESEARCH.md#5263-样本对照)
 
-5263 已验证网页短信登录、加密会话恢复，以及 Steam 社区经真实节点和宿主 TUN 取得证书有效的 HTTPS 200。停止后已确认 DNS、路由和临时网卡回滚。修正版的已有浏览器场景待复验。当前工作见[产品重构 TODO](docs/product-todo.md)。
+5263 已验证网页短信登录、加密会话恢复，以及 Steam 社区经真实节点和宿主 TUN 取得证书有效的 HTTPS 200。宿主 Chromium 已通过 rootless Podman 访问 Steam 社区。停止后已确认 DNS、路由和临时网卡回滚。 [当前验收](docs/container.md#当前验收) [产品重构 TODO](docs/product-todo.md)
 
-在首次启动页或「客户端组件」页选择「下载 / 更新客户端」。联网安装需要 curl、7z、32 位 Wine、timeout 和 Linux 用户及网络命名空间。程序检查官网下载入口，仅在有新构建时下载安装包。候选版通过离线检查后启用，现有会话继续使用启动时的版本。手工导入完整本地样本可运行 `cargo run --offline -- --install-components /绝对路径/5263`。现有路由适配依赖已验证的 DLL 布局，遇到布局未知的版本会保留当前构建。 [首装与更新验证](docs/verification.md#组件更新与版本固定)
+在首次启动页或「客户端组件」页选择「下载 / 更新客户端」。联网安装需要 curl、7z、32 位 Wine、timeout 和 Linux 用户及网络命名空间。常规更新会检查官网下载入口，当前构建完整且已是最新版时跳过下载。候选版通过离线检查后启用，现有会话继续使用启动时的版本。「重新下载并修复」会重新下载安装包，即使当前已经是最新构建。页面按检查、下载、安装提取、校验启用四个阶段显示进度。修复出错时保留原组件和登录状态。手工导入完整本地样本可运行 `cargo run --offline -- --install-components /绝对路径/5263`。现有路由适配依赖已验证的 DLL 布局，遇到布局未知的版本会保留当前构建。 [首装与更新验证](docs/verification.md#组件更新与版本固定)
 
 登录后打开游戏详情，页面自动查询智能匹配区服的节点。切换区服会刷新该区服，左侧「刷新节点」可重查当前区服。翻页和打开节点详情使用本次配置。点击节点可以查看字段并复制脱敏 JSON。运行 `cargo run --offline -- --check-engine-mode 4` 可离线核对已选模式 4 的引擎分支，模式 5 和 8 同样可查。自检会装载对应 DLL、解析启停导出、测试冷态停止并读取合成 PCAP。
 
@@ -25,6 +25,7 @@ uu-linux-hybrid 是非官方的网易 UU Linux 客户端原型，采用原生 Ru
 | TOML 项 | 环境变量 | 默认 |
 | --- | --- | --- |
 | `listen` | `UU_LISTEN`，`UU_LOCAL_PORT` 可覆盖端口 | `127.0.0.1:8787` |
+| `sms_login` | `UU_SMS_LOGIN`，取值 `0` 或 `1` | 原生默认关闭，容器默认启用。需要回环监听 |
 | `components_dir` | `UU_COMPONENTS_DIR` | `$XDG_DATA_HOME/uulinux/components` |
 | `wine_runtime_dir` | `UU_WINE_RUNTIME_DIR` | `$XDG_DATA_HOME/uulinux/wine`，各引擎的运行 prefix 位于其下 |
 | `cache_dir` | `UU_CACHE_DIR` | `$XDG_CACHE_HOME/uulinux` |
@@ -45,9 +46,11 @@ uu-linux-hybrid 是非官方的网易 UU Linux 客户端原型，采用原生 Ru
 
 ### 启用宿主机接入
 
-从项目目录构建后，管理员执行一次 `sudo packaging/install-host-helper`，授权当前 Linux 用户使用系统辅助服务。安装仅启动本地 Unix 授权套接字。使用 `UU_SMS_TEST=1 cargo run --offline` 启动网页服务，再按游戏条目点击「自动加速」。当前用户有授权套接字时会启用宿主机接入，可用 `UU_HOST_INGRESS=0` 运行隔离会话。管理员安装与网页启停均支持无图形环境。普通浏览器使用系统 DNS 时，在已打开的浏览器中刷新目标页即可触发新连接。
+从项目目录构建后，管理员执行一次 `sudo packaging/install-host-helper`，授权当前 Linux 用户使用系统辅助服务。安装仅启动本地 Unix 授权套接字。使用 `UU_SMS_LOGIN=1 cargo run --offline` 启动网页服务，再按游戏条目点击「自动加速」。当前用户有授权套接字时会启用宿主机接入，可用 `UU_HOST_INGRESS=0` 运行隔离会话。管理员安装与网页启停均支持无图形环境。普通浏览器使用系统 DNS 时，在已打开的浏览器中刷新目标页即可触发新连接。
 
-系统辅助服务使用管理员权限创建临时 veth 和当前 Linux 用户的 DNS 分流、目的路由。网页、登录会话和 Wine 引擎以普通用户运行，日常启停直接在网页完成。
+系统辅助服务使用管理员权限创建临时 veth 和当前 Linux 用户的 DNS 分流、目的路由。网页、登录会话和 Wine 引擎以普通用户运行，日常启停直接在网页完成。宿主辅助服务使用 pidfd，需要 Linux 5.3 或更新的内核。
+
+重新安装宿主辅助服务时，安装脚本会先停止接入套接字和辅助会话，等待网络回滚后再替换程序。当前透明加速会话会随之结束。
 
 `cargo run --offline -- --check-steam-host-ingress` 在嵌套的测试网络中用真实节点验收原有 DNS、宿主机分流、无头 Chromium 和停止回滚。需要当前账户已加密保存登录，且安装了 Chromium 和 ChromeDriver。浏览器自带加密 DNS、已缓存的解析结果和 IPv6 直连需要分别核对。
 
@@ -69,7 +72,7 @@ uu-linux-hybrid 是非官方的网易 UU Linux 客户端原型，采用原生 Ru
 
 运行 `cargo run --offline -- --check-login-heartbeat` 可在同一个登录前连接上验证两次网易会话心跳。该诊断不需要手机号。
 
-短信发码诊断可用 `UU_SMS_TEST=1 cargo run --offline` 启动。打开本机控制页后，由使用者单击「获取验证码」。该模式在局域网监听开启时自动禁用。发码与验证码提交复用同一条控制连接，控制连接声明启动时选定的组件构建号。
+短信登录可用 `UU_SMS_LOGIN=1 cargo run --offline` 启动。打开本机控制页后，由使用者单击「获取验证码」。该模式仅在回环监听下启用。发码与验证码提交复用同一条控制连接，控制连接声明启动时选定的组件构建号。
 
 控制页默认打开概览。游戏列表可匿名浏览，支持搜索官方名称、别名和拼音，并可按平台或免费状态筛选。Rust 从本地官方 `cache.data` 读取可搜索条目并分页。右上角「登录」打开手机号和微信扫码选项。
 

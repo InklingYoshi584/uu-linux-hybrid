@@ -31,13 +31,21 @@ async fn shutdown_signal() {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     if let Some(command) = args.next() {
         return cli::run(&command, args);
     }
 
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(serve());
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    result
+}
+
+async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_writer(std::io::stderr)
@@ -48,7 +56,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let access = web::Access::new(settings.lan_test, settings.web_password_file.as_deref())?;
     let components = components::Components::configured()?;
     let address = settings.listen;
-    let sms_test = settings.sms_test;
+    let sms_login = settings.sms_login;
     let listener = match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -75,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let source = components
         .probe_source()
+        .map(|(path, _)| path)
         .unwrap_or_else(|_| settings.components_dir.join("versions"));
     startup.step(Step::new(
         "官方组件配置",
@@ -88,6 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             |item| format!("构建 {}", item.build),
         ),
     ));
+    drop(component);
     let environment_ready = diagnostics::environment(&startup, &source);
     startup.check(
         "host_authorization",
@@ -109,7 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let catalog = catalog::routes(components.clone());
     let run = engine_run::EngineRun::default();
-    let account = if sms_test {
+    let account = if sms_login {
         account::routes(components.clone(), run.clone(), journal.clone())
     } else {
         startup.check(
@@ -122,18 +132,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let (shutdown_flag, shutting_down) = tokio::sync::watch::channel(false);
     let app = web::routes(web::Service {
-        account_enabled: sms_test,
+        account_enabled: sms_login,
         management_auth: access.password_required(),
         journal: journal.clone(),
-        shutting_down,
+        shutting_down: shutting_down.clone(),
     })
     .merge(diagnostics::routes(
         components.clone(),
         journal.clone(),
-        sms_test,
+        sms_login,
     ))
     .merge(components::routes(
-        components,
+        components.clone(),
         journal.clone(),
         !settings.lan_test,
     ))
@@ -149,17 +159,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("uu-linux-hybrid http://{address}/");
     let shutdown_run = run.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            shutdown_run.shutdown();
-            shutdown_flag.send_replace(true);
-        })
-        .await?;
-    run.shutdown();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-    while run.activity().is_some() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+    let shutdown_components = components.clone();
+    let mut shutdown_notice = shutting_down.clone();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown_run.shutdown();
+        shutdown_components.shutdown();
+        shutdown_flag.send_replace(true);
+    });
+    let grace = std::time::Duration::from_secs(20);
+    tokio::select! {
+        result = async {
+            server.await?;
+            components.wait_for_update().await;
+            while run.activity().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            }
+            Ok::<(), std::io::Error>(())
+        } => result?,
+        _ = async {
+            let _ = shutdown_notice.changed().await;
+            tokio::time::sleep(grace).await;
+        } => {
+            tracing::warn!("等待后台任务退出超时");
+            return Ok(());
+        }
     }
     Ok(())
 }

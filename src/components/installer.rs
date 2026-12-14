@@ -1,10 +1,14 @@
 use std::{
     fs, io,
+    os::unix::process::CommandExt,
     path::Path,
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
 };
 
-use super::{Scratch, WorkDirs, copy_components, invalid};
+use super::{Scratch, UpdateStage, WorkDirs, copy_components, invalid};
 use crate::config;
 
 const WINDOWS_DOWNLOAD: &str = "https://adl.netease.com/d/g/uu/c/gw?type=pc";
@@ -15,10 +19,10 @@ pub(super) struct Release {
 }
 
 impl Release {
-    pub fn discover(cache: &Path) -> io::Result<Self> {
+    pub fn discover(cache: &Path, cancelled: &AtomicBool) -> io::Result<Self> {
         let scratch = Scratch::new(cache, "release")?;
         let page = scratch.0.join("download.html");
-        fetch(WINDOWS_DOWNLOAD, &page, "1048576")?;
+        fetch(WINDOWS_DOWNLOAD, &page, "1048576", cancelled)?;
         Self::from_page(&fs::read_to_string(page)?)
     }
 
@@ -48,19 +52,21 @@ impl Release {
         &self,
         destination: &Path,
         work: &WorkDirs,
-        stage: impl Fn(&'static str),
+        stage: impl Fn(UpdateStage),
+        cancelled: &AtomicBool,
     ) -> io::Result<()> {
         let settings = config::get()?;
-        stage("下载官方安装包");
+        stage(UpdateStage::Download);
         let cache = Scratch::new(&work.cache, "download")?;
         let package = cache.0.join("setup.exe");
-        fetch(&self.url, &package, "300000000")?;
+        fetch(&self.url, &package, "300000000", cancelled)?;
         check_pe(&package)?;
 
-        stage("运行隔离 Wine 安装");
+        stage(UpdateStage::Install);
         let staging = Scratch::new(&work.temp, "install")?;
         let prefix = staging.0.join("prefix");
-        let status = Command::new("timeout")
+        let mut command = Command::new("timeout");
+        command
             .args([
                 "-k",
                 "5s",
@@ -97,8 +103,8 @@ impl Release {
             .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .stderr(Stdio::null());
+        let status = run(&mut command, cancelled)
             .map_err(|error| io::Error::other(format!("无法启动隔离安装器（{error}）")))?;
         // 5263 returns 9 even after installing the complete payload. Activation
         // additionally requires the matching build directory and both offline probes.
@@ -136,8 +142,9 @@ fn check_pe(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn fetch(url: &str, output: &Path, max_size: &str) -> io::Result<()> {
-    let result = Command::new("curl")
+fn fetch(url: &str, output: &Path, max_size: &str, cancelled: &AtomicBool) -> io::Result<()> {
+    let mut command = Command::new("curl");
+    command
         .args([
             "--disable",
             "--fail",
@@ -151,14 +158,58 @@ fn fetch(url: &str, output: &Path, max_size: &str) -> io::Result<()> {
             "--output",
         ])
         .arg(output)
-        .arg(url)
-        .status()?;
+        .arg(url);
+    let result = run(&mut command, cancelled)?;
     if result.success() {
         Ok(())
     } else {
         Err(io::Error::other(format!(
             "下载官方分发信息或安装包失败（{result}）"
         )))
+    }
+}
+
+pub(super) fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "服务停止，组件更新已取消",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+// run each installer stage in its own process group, including the Wine cleanup trap.
+pub(crate) fn run(command: &mut Command, cancelled: &AtomicBool) -> io::Result<ExitStatus> {
+    check_cancelled(cancelled)?;
+    let mut child = command.process_group(0).spawn()?;
+    let group = -(child.id() as libc::pid_t);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if let Err(error) = check_cancelled(cancelled) {
+            unsafe {
+                libc::kill(group, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline {
+                if child.try_wait()?.is_some() {
+                    // timeout may exit before the installation shell finishes its trap.
+                    if unsafe { libc::kill(group, 0) } < 0 {
+                        return Err(error);
+                    }
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            unsafe {
+                libc::kill(group, libc::SIGKILL);
+            }
+            child.wait()?;
+            return Err(error);
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

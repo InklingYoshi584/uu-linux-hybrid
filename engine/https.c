@@ -68,7 +68,7 @@ int wmain(void) {
         }
     }
 
-    HANDLE stop = CreateEventA(NULL, TRUE, FALSE, "UULinuxHybridHTTPSStop");
+    HANDLE stop = CreateEventA(NULL, TRUE, FALSE, "uu-linux-hybrid-https-stop");
     if (stop == NULL || GetLastError() == ERROR_ALREADY_EXISTS) {
         return 3;
     }

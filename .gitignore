@@ -3,5 +3,8 @@
 /web/dist/
 /web/test-results/
 /web/playwright-report/
-/.uulinux/
+/.uu-linux-hybrid/
+/data/
+/config/
+/.env
 /rea-*-evidence.json

@@ -1,92 +1,96 @@
 # 验证与交接
 
-## 按问题选入口
+从项目根目录以普通用户运行。先按[源码构建](manual-install.md)准备依赖。`--offline` 只限制 Cargo 下载依赖，不能阻止程序联网。
 
-下表命令从仓库根目录执行。Cargo 的 `--offline` 只约束依赖获取，运行中的程序仍可联网。
+## 本地回归
 
-| 要回答的问题 | 检查入口 | 通过时能确认什么 |
-| --- | --- | --- |
-| Rust 控制逻辑是否回归 | `cargo test --locked --offline` | 回环与单元测试通过。记录跳过项 |
-| 所选 DLL 能否加载 | 网页调试页「运行离线自检」 | 对应 DLL 的装载、导出和冷态检查通过 |
-| 官方路由 DLL 能否转发本地流量 | `cargo run --offline -- --check-route-bridge` | 隔离环境的本地 HTTP 和 UDP 往返、TUN 回注和引擎停止 |
-| Linux 接入能否释放资源 | `cargo run --offline -- --check-host-link` | 隔离网络内的 veth、路由及清理路径可用 |
-| Steam 社区能否透明访问 | `cargo run --offline -- --check-steam-host-ingress` | **在线**。复用已保存账号，在测试网络检查已有浏览器的 DNS、TLS、引擎回包及停止回滚 |
-
-产品化的容器、网页状态和停机检查见 [Phase 0 回归基线](phase-0.md#可重复回归)。
-
-## Phase 1B 网页验收
-
-在仓库根目录运行。Playwright 默认使用自己安装的 Chromium，也可以通过 `PLAYWRIGHT_CHROMIUM_PATH` 指定本机 Chromium。
+根据改动选择检查。浏览器夹具使用模拟接口。没有系统 Chromium 时，可用 `npm --prefix web exec -- playwright install chromium` 安装，再去掉下面的浏览器路径变量。
 
 ```sh
-npm --prefix web ci
+cargo test --workspace --locked --offline
+cargo build --locked --offline -p uu-linux-hybrid-hostd
+cargo build --locked --offline -p uu-linux-hybrid-controld
+scripts/check-product-baseline
+target/debug/uu-linux-hybrid-controld --check-host-link
 npm --prefix web run typecheck
-npm --prefix web exec -- playwright install chromium
-npm --prefix web test
-cargo test --locked --offline
+PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 ```
 
-浏览器夹具覆盖首装失败重试、匿名搜索、手机号登录、区服和节点、加速启停、更新期间停止、密钥恢复和已失效会话。桌面浅色与手机深色截图由测试写到 `web/test-results`。
+- 基线脚本检查首装、损坏组件恢复、管理接口访问保护、SSE、下载中断和停机。组件测试还应覆盖同版本修复、校验失败保留原版、更新时活动会话固定旧版本、未使用版本的安全回收。
+- 宿主链路检查在隔离网络内验证正常停止、控制退出、启动中断、工作进程退出及辅助进程异常退出。比较 DNS、策略路由、nftables 和 veth。
+- 网页夹具覆盖首装、账号恢复、匿名搜索、登录及启停进度。组件或账号查询失败时仍应能停止已有会话。桌面与手机截图见 `web/test-results`。
+- 支持用户凭据的 systemd 环境另跑 `cargo test --locked --offline credential_survives_reopen_without_plaintext_on_disk -- --ignored`。容器用临时目录验证重建、迁移和错误密钥保留密文。禁止拿用户唯一的数据卷做破坏性测试。
 
-游戏详情的进度按启动请求、路由会话登记和引擎就绪三个节点切换。夹具分别卡住授权应答和引擎就绪，验证页面显示 `1/3`、`2/3` 和 `3/3`，并核对仅宿主接入成功时才显示「已加速」。
+## 安装布局
 
-实际验收使用构建 5263。Podman 运行镜像通过新版嵌入网页从空卷下载安装。随后用同一套页面和组件在原生 Rust 服务复用已加密的账号，从游戏库通过网页启动 Steam 商店加速。Steam 社区探针完成证书校验，返回 HTTPS 200，回注 49 个 IP 包。加速期间向主进程发送 SIGTERM，SSE 正常关闭，辅助服务确认清理 DNS 分流、策略路由和虚拟网卡。停止前后的宿主规则和解析配置一致。
+准备网页依赖后执行 `make build` 和 `scripts/check-install-layout`。脚本在临时根目录比对手动安装、发行版和自定义前缀的文件、权限及单元路径，测试仅安装宿主程序、重复安装及卸载。它会拦截构建、服务管理和系统用户管理命令，检查卸载后保留的用户数据和自定义单元配置。
 
-另用独立本地实例验证管理账号密码、嵌入式资源、跨源拒绝及打开 SSE 时的优雅停机。Podman 镜像在构建阶段运行 Node.js，运行阶段由 Rust 直接提供网页。
+## GHCR 发布
 
-## 无桌面首装
-
-以普通用户从仓库根目录运行。实验需要 32 位 Wine、curl、7z、Python 3 和允许用户创建隔离网络命名空间的 Linux 环境。目标目录须尚未创建。建议在仓库忽略的 `.uulinux` 下保存组件。
+[镜像工作流](../.github/workflows/image.yml) 复用根目录 Dockerfile。提交前用 `actionlint .github/workflows/image.yml` 检查语法。在 Linux amd64 上可运行以下离线冒烟检查，构建步骤仍需下载依赖。
 
 ```sh
-cargo build --locked --offline
-mkdir -p .uulinux
-scripts/check-headless-install target/debug/uu-linux-hybrid .uulinux/first-install-components
+podman build --platform linux/amd64 -t localhost/uu-linux-hybrid:check .
+CONTAINER_ENGINE=podman scripts/check-image localhost/uu-linux-hybrid:check
 ```
 
-脚本读取官网发布信息和 Windows 分发页，从 NetEase CDN 下载安装器，在无网络的临时 Wine prefix 中执行 `/silent /install_path C:\UUInstall`。脚本移除安装包和该 prefix 后，分别运行进程和路由引擎的离线自检。通过后目标目录保存六个 DLL 和 `manifest.json`，其中记录构建号、版本资源、安装器退出码和文件哈希。
+1. 工作流进入默认分支后，在 Actions 的 Container image 中手动运行，核对目标提交。手动运行只构建和测试。检查包含架构、默认入口、本地健康检查、安装器载荷、Compose 文件和已知网易组件文件名。Wine 自带的系统 DLL 属于运行依赖。
+2. 手动验证通过并获发布授权后，为同一提交推送版本标签。稳定版如 `v0.1.0` 发布版本、`sha-完整提交号` 和 `latest`。预发布版如 `v0.1.0-rc.1` 只发布版本和 SHA。工作流使用内置 GITHUB_TOKEN，权限为 contents 只读、packages 可写。
+3. 首次发布后在 GitHub Packages 核对包归属、关联仓库和可见性。若包仍为私有，取得授权后再公开。在未登录 GHCR 的干净环境执行下列命令，将三个摘要与 Actions 运行摘要核对。预发布版跳过 latest。确认匿名拉取成功后再更新 README 发布提示。
 
-5263 安装器返回 `9`，随后已从实际安装目录确认构建号和组件，自检通过。此退出码的官方含义待确认，实验脚本仍要求产物和自检全部通过。 [首装研究记录](../RESEARCH.md#无桌面首装)
+```sh
+image=ghcr.io/scarecrow928/uu-linux-hybrid
+version=v0.1.0
+for tag in "$version" "sha-$(git rev-parse "$version^{commit}")" latest; do
+  podman pull "$image:$tag" || break
+  podman image inspect --format '{{.Digest}}' "$image:$tag"
+done
+```
 
-## 组件更新与版本固定
+## Compose
 
-使用临时目录配置托管组件、下载缓存、Wine 运行目录和安装临时目录。导入本地 5256 样本后，从概览或调试页调用 `POST /api/components`。并发请求共用一个更新任务，30 秒内重复检查可复用刚完成的结果。可通过调试页操作数量和 `GET /api/components` 核对。
+运行 `scripts/check-compose 本地镜像名 [测试端口]`，默认端口为 38765。用镜像导出的两份配置分别启动、停止、重启、重建并执行健康检查。只将中继挂载替换为空目录。检查宿主数据目录和密钥的属主、权限、密钥复用、独立密钥及异常输入。脚本不安装服务、不登录。另用非 1000 的宿主账号检查容器内为 1000:1000，挂载文件在宿主归该账号所有。真实中继和游戏流量另验。
 
-- 将含损坏 DLL 的 5263 本地样本导入。确认 Wine 自检失败，`active` 仍为 5256，重启后仍能离线加载旧版。
-- 启用 5263 后，核对新会话的控制握手、业务请求及 Wine 组件路径。已建立的旧会话继续使用 5256。回归测试以回环控制服务查看两个连接的版本字段，并验证启用切换时两个组件路径各自仍返回对应的 DLL。
-- 使用 `--check-route-bridge` 检验实际 DLL 的启停和 Linux TUN 往返。核对已验证的构建与其 DLL 布局。版本声明来自会话选定的构建，路由启动仍需通过现有 ABI 校验。
+## 镜像安装器
 
-实测用 5256 和 5263 跑通了升级、重复检查、破坏版拒绝、重启恢复和两版路由桥接。网页更新入口使用真实 HTTP API 验证。控制版本对照使用本地回环服务。 [配置](../README.md#配置与数据位置)
+运行 `scripts/check-container-helper 本地镜像名`。脚本只用本地镜像，在断网临时容器内模拟 sudo、组管理和 systemd，检查管道与文件安装、输入截断、校验失败、取消授权、原生文件冲突、未清理租约、重复安装及卸载。真实验收另用隔离虚拟机，在下述 UDP 回显成功后保持连接并重装，检查重装返回时网络已恢复，再次建链、停止并卸载两次。确认已有成员、数据与密钥保留。
 
-- 导入候选必须包含可读取的 `cache.data`，两个引擎 DLL 的已知哈希须与构建号对应。损坏的活动版本在网页显示错误，仍可通过更新重装。同构建重装会使用新目录，保留已固定给工作进程的旧路径。
-- 更新在当前组件库持锁期间清理超过 10 分钟的废弃临时目录，分别覆盖下载、安装、自检和候选入库。已发布但尚未启用的完整目录通过清单检查后可复用。
+## systemd 授权与回滚
 
-## 如何读 Steam 结果
+在可重启的隔离虚拟机中使用真实系统单元和两个普通用户。开发机上安装或卸载宿主服务须先确认。不要自动结束用户会话。
 
-5256 桌面「Steam商店」包含「steam社区」别名，游戏 ID 为 `59531699e3a8b26643f1c001`。Steam Deck 有独立条目。比较实验时记下游戏 ID、区服、引擎模式、样本版本和构建版本。
+1. 用 `getent group uu-linux-hybrid` 查组号。加组前后分别在登录终端运行 `id -G` 和 `systemd-run --user --quiet --wait --pipe --collect id -G`。前者对应原生直连，后者对应用户中继。两处已有目标组即可继续。
+2. 普通用户注销全部会话，等用户管理器退出再登录。用 `loginctl show-user "$USER" -p Linger` 检查驻留设置。启用 linger 时重新登录可能只刷新终端的组，若用户服务仍缺组，保存工作后重启再查。
+3. 检查系统套接字为 root 拥有、专属组可读写、权限 0660。非组员应无法连接。组员提交其他 UID 的工作进程应被拒绝。第二个同 UID 会话也不能抢占首个会话，原会话仍应能收发数据。
+4. 在无外网的测试机用本地 DNS 和 `--host-link-peer` 合成引擎验证。先记录 `ip -4 rule`、`ip -4 route show table all`、`nft list tables`、`ip -o link` 和 resolv.conf。激活后确认普通域名保持原解析，route.example 返回 198.51.100.17，UDP 42000 经 TUN 回显。分别测试正常停止、建链后启动失败、控制连接断开、引擎退出和 hostd 强制退出。每次核对网络快照并重新查询原 DNS。隔离自检 `--check-host-link` 不覆盖系统套接字授权或 systemd 的 ExecStopPost。
 
-按同一次启动逐段判断：恢复账号 → 读取游戏配置 → 网易接受启动授权与 ACL → 节点接受登录 → Wine 引擎启动 → 浏览器经 TUN 取得证书有效的 HTTPS 应答 → 停止并恢复 DNS、策略路由和网卡。普通出口也可能返回 200，因此需同时观察目标域名的分流及该次请求的回包。
+## 本地官方组件
 
-修正节点登录名的 `channel` 来源后，5263 完整授权联测通过。网页加速自检经宿主 TUN 访问 Steam 社区，取得证书有效的 HTTPS 200，停止后确认网络回滚。本轮使用 curl，自启动前已打开的浏览器仍待用修正版复验。 [研究记录](../RESEARCH.md#路由授权差异优先级)
+用 `UU_ENGINE_DIR` 指定只读样本，另设独立的 `UU_WINE_RUNTIME_DIR`。要验证托管安装，使用临时 `UU_COMPONENTS_DIR` 和 `target/debug/uu-linux-hybrid-controld --install-components /绝对路径/5263`。导入要求完整 DLL 和可读的 `cache.data`。
 
-组件重构预览版使用 5263。用户确认 Steam 社区可访问。同一服务的独立网页域名检测未确认其请求进入当前加速路由，修正版的浏览器分流仍待专项复验。
+| 参数 | 核对内容 |
+| --- | --- |
+| `--check-engine-mode 8` | 模式分派、加载、导出和冷态调用。模式 4、5 也可查 |
+| `--check-engine-start 8` | 使用夹具检查引擎启动，按目标选择 5 或 8 |
+| `--check-route-bridge` | 本地 HTTP、UDP 经官方 DLL 和 Linux TUN 往返 |
+| `--check-https-engine` | x64 Wine 下的 HTTPS helper 配置、证书校验与停止 |
+
+真实首装需要联网。用空数据目录从网页启动一次下载，核对版本、安装、提取、验证和启用。重启后应能离线读取目录。
 
 ## 官方运行基准
 
-独立 WineHQ 11.0、32 位 prefix 和微软 WebView2 Fixed Version `159.0.4402.55` x86 已通过浏览器环境创建自检。测试者在 5256 原版界面完成手机登录，并用「Steam商店」路由节点取得节点结果 `0`。该次随后在 `tun2proxy.dll` 的本地适配器阶段返回 `30017`。测试者也已确认原生 Windows 上多个路由节点可以访问 Steam 社区。5263 的同端点对照与修正后结果见研究记录。 [研究记录](../RESEARCH.md#路由授权差异优先级)
+1. 写明待验证假设，先查[已有证据](research.md)。匹配官方与本地的构建号、游戏 ID、区服、模式和节点端点。不同查询的节点 ID 可能变化。
+2. 优先复用现有运行记录。缺少证据时，由测试者在原版窗口正常操作一次。Wine 无法走到待测阶段时，使用原生 Windows 或 Windows VM。缺少环境或操作时报告阻塞。
+3. 只记录时序、字段名称与类型、结果码和脱敏摘要。找到首个可复现的差异后，再用静态分析解释，先加入合成样本或回环测试。未经证实的猜测不写入协议逻辑。
+4. 仅在需要验证修正时做一次授权联测。检查同一次运行的账号恢复、配置、启动授权、ACL、节点登录、引擎启动、分流和回包。即使请求失败也要停止并验证回滚。
 
-Wine 下可在适配器启动前记录模式 8 的节点应答。复测前确认实际模式、区服与节点。若路由启动曾失败且随后报 `30015`，正常重开原版客户端并复用登录 prefix，再附加观测。离线夹具已确认 `stop_tun2proxy` 在该失败状态下可返回 `-1`，此时保留的引擎状态会让下一次启动继续返回 `30015`。
+## 在线验收
 
-1. 选定样本版本、游戏条目、区服和节点。尽量用节点名称与实际远端地址和端口确认同一候选，分配的节点 ID 来自各自的正常配置请求。记录无法匹配的条件。用现有 Wine 调试器或 Windows 上可用的调试器、Wireshark、Process Monitor 观测正常流程。
-2. 测试者在官方窗口复用已登录会话并启动一次加速。会话已失效时手动登录。记录相对时间、命令号、结果码和传输类型。节点字段对照只记录名称、类型和有无，以及确需比较的脱敏摘要。凭据、会话密钥和含这些值的原始报文均不落盘。
-3. 对照两条运行链，定位首个不同阶段。Ghidra 和已有分析用于解释这个差异。先在隔离环境用合成样本重现该行为并加入回归验证，再决定是否做一次新的授权联测。
+以下入口会访问真实服务，按问题选一个。复用已有登录，避免与运行中的加速实例并发。
 
-按单节点做对照时，候选能唯一匹配才发起一次启动。启动失败后保存结果，HTTPS 失败也要停止该次会话。只有同一次运行同时确认节点接受、宿主机 HTTPS 经 TUN 回包和辅助服务回滚，才记录为链路通过。
+- 控制连接可按需选 `--check-login-connection`、`--check-login-hello`、`--check-login-heartbeat` 或 `--check-login-guest`，分别验证连接、握手、心跳或访客初始化。均无需发码。
+- `--check-steam-route` 在独立网络中验证路由。追加 `chromium` 可用无头浏览器，需版本匹配的 Chromium 和 ChromeDriver。
+- `--check-steam-host-ingress` 在嵌套网络中验收系统 DNS、预先启动的 Chromium 和停止回滚。其他游戏可用 `--check-game-host-ingress <游戏ID> <域名或路径> [更多目标...]`。
+- 真实桌面还要从网页启动，核对实际浏览器和 Steam。检查目标分流、证书有效的 HTTPS 响应、本次 TUN 回包和无关域名解析。仅有 HTTP 200 不足以证明流量进入引擎。停止后对比解析配置、路由、临时网卡和防火墙规则。
 
-原版已成功时，后续对照聚焦控制流程。优先使用已有的同版本轨迹，核对账号恢复、控制连接是否复用、配置与启动授权的绑定、ACL 应答和节点登录的相对顺序。分别记录控制协议版本和引擎 DLL 版本。节点名称只用于标注联测条件，同一区服的候选集合可能随查询变化。
-
-每次记录待验证假设、运行条件、观测事实、结论和仍未验证的解释。验收以官方基准、首个差异、可重复回归和正常授权的端到端结果为准。保留现有 TUN、DLL 桥接与回滚自检。
-
-## 最小交接记录
-
-用几行写清：本轮问题与样本 → 修改的模块 → 实际执行的检查及环境（回环、隔离 TUN 或真实节点）→ 最后通过阶段和首个失败阶段 → 下一项可区分原因的验证。如动过宿主机网络，补记回滚结果；如只编译了新版本，注明网页进程是否已加载。
+交接时注明样本与实际运行构建、测试环境、最后通过的阶段、首个失败阶段、网络恢复结果及下一项可区分原因的检查。

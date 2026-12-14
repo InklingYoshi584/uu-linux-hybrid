@@ -1,4 +1,4 @@
 services:
-  uulinux:
+  uu-linux-hybrid:
     security_opt:
       - unmask=/proc/sys

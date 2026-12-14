@@ -190,6 +190,16 @@ test('组件和账号查询失败时，概览仍能发现并停止已运行的�
   await expect(page.getByRole('button', { name: '停止加速' })).toBeHidden()
 })
 
+test('宿主授权异常时概览显示异常并可打开调试页', async ({ page }) => {
+  await fixture(page)
+  await page.route('**/api/service', route => route.fulfill({
+    json: { account_enabled: true, management_auth: false, host_ingress: null, stopping: false },
+  }))
+  await page.goto('/')
+  await page.getByRole('link', { name: /流量接入.*接入权限异常/ }).click()
+  await expect(page).toHaveURL(/#debug$/)
+})
+
 test('普通查询超时后仍可重新读取状态', async ({ page }) => {
   await fixture(page)
   let recover: () => void = () => {}

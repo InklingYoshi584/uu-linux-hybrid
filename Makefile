@@ -1,0 +1,53 @@
+PREFIX ?= /usr/local
+DESTDIR ?=
+SYSTEM_UNIT_DIR ?= $(PREFIX)/lib/systemd/system
+USER_UNIT_DIR ?= $(PREFIX)/lib/systemd/user
+SYSUSERS_DIR ?= $(PREFIX)/lib/sysusers.d
+RELEASE_DIR ?= $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)/release
+
+control := uu-linux-hybrid-controld
+host := uu-linux-hybrid-hostd
+socket := uu-linux-hybrid-host.socket
+service := uu-linux-hybrid-host@.service
+user_service := uu-linux-hybrid.service
+group := uu-linux-hybrid.conf
+
+.PHONY: build build-host install install-host uninstall uninstall-host check-layout
+
+build:
+	cargo build --locked --workspace --release
+
+build-host:
+	cargo build --locked --release -p $(host)
+
+check-layout:
+	@test "$(PREFIX)" != /usr/local || test ! -e "$(DESTDIR)/etc/systemd/system/$(socket)" || \
+		{ echo "检测到独立安装的宿主服务，请用原安装器管理。" >&2; exit 1; }
+
+# Installation only copies existing artifacts. Never build or activate services as root.
+install:
+	test -x "$(RELEASE_DIR)/$(control)"
+	$(MAKE) install-host
+	install -Dm755 "$(RELEASE_DIR)/$(control)" "$(DESTDIR)$(PREFIX)/bin/$(control)"
+	$(call install_unit,$(user_service),$(USER_UNIT_DIR))
+
+install-host: check-layout
+	test -x "$(RELEASE_DIR)/$(host)"
+	install -Dm755 "$(RELEASE_DIR)/$(host)" "$(DESTDIR)$(PREFIX)/libexec/$(host)"
+	install -Dm644 "packaging/sysusers.d/$(group)" "$(DESTDIR)$(SYSUSERS_DIR)/$(group)"
+	install -Dm644 "packaging/$(socket)" "$(DESTDIR)$(SYSTEM_UNIT_DIR)/$(socket)"
+	$(call install_unit,$(service),$(SYSTEM_UNIT_DIR))
+
+# DESTDIR must never appear in the units' runtime paths.
+define install_unit
+	@set -eu; tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+	sed 's|@PREFIX@|$(PREFIX)|g' "packaging/$(1).in" > "$$tmp"; \
+	install -Dm644 "$$tmp" "$(DESTDIR)$(2)/$(1)"
+endef
+
+uninstall: uninstall-host
+	rm -f -- "$(DESTDIR)$(PREFIX)/bin/$(control)" "$(DESTDIR)$(USER_UNIT_DIR)/$(user_service)"
+
+uninstall-host: check-layout
+	rm -f -- "$(DESTDIR)$(PREFIX)/libexec/$(host)" "$(DESTDIR)$(SYSUSERS_DIR)/$(group)" \
+		"$(DESTDIR)$(SYSTEM_UNIT_DIR)/$(socket)" "$(DESTDIR)$(SYSTEM_UNIT_DIR)/$(service)"

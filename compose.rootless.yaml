@@ -1,8 +1,0 @@
-services:
-  uulinux:
-    userns_mode: keep-id
-    environment:
-      UU_HOST_INGRESS: "1"
-      UU_HOST_RELAY_SOCKET: /run/uulinux-host/control.sock
-    volumes:
-      - ${XDG_RUNTIME_DIR:?需要 systemd 用户运行目录}/uulinux-host-relay:/run/uulinux-host:ro

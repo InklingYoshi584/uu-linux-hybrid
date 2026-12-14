@@ -1,0 +1,755 @@
+use std::{
+    fs,
+    io::{self, BufRead, BufReader, Write},
+    net::{Ipv4Addr, UdpSocket},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStringExt,
+    },
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    thread,
+    time::Duration,
+};
+
+use uu_linux_hybrid_hostd::{
+    DnsRedirect, HOST, HostLink, LeaseRecord, PEER, PEER_LINK, PolicyRoutes, cleanup_lease, ip,
+    lease, nft, peer_uid,
+};
+const FIXTURE_ADDR: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 17);
+
+pub(crate) fn configure_peer() -> io::Result<()> {
+    ip(&["addr", "add", &format!("{PEER}/30"), "dev", PEER_LINK])?;
+    ip(&["link", "set", "dev", PEER_LINK, "up"])
+}
+
+pub(crate) fn forward_to_tun(tun_name: &str) -> io::Result<()> {
+    ip(&["route", "add", "default", "dev", tun_name, "table", "101"])?;
+    ip(&[
+        "rule", "add", "pref", "100", "iif", PEER_LINK, "lookup", "101",
+    ])?;
+    fs::write("/proc/sys/net/ipv4/ip_forward", "1")?;
+    let rule = format!(
+        r#"table ip uu_linux_hybrid_host_ingress {{
+ chain nat_out {{
+  type nat hook postrouting priority srcnat;
+  iifname "{PEER_LINK}" oifname "{}" snat to {}
+ }}
+ chain engine_dns {{
+  type nat hook output priority dstnat;
+  ip daddr {HOST} tcp dport 53 dnat to {HOST}:{}
+ }}
+}}"#,
+        tun_name,
+        crate::tun::BRIDGE_IP,
+        crate::host_dns::SYSTEM_DNS_PORT,
+    );
+    nft(&rule)
+}
+
+pub(crate) fn configure_engine_resolver() -> io::Result<()> {
+    let parent = std::env::var_os("UU_HOST_PARENT_MNTNS").ok_or(io::ErrorKind::PermissionDenied)?;
+    if fs::read_link("/proc/self/ns/mnt")?.as_os_str() == parent {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let path = std::env::temp_dir().join("uu-linux-hybrid-resolv-XXXXXX");
+    let mut source = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(io::Error::other)?
+        .into_bytes_with_nul();
+    let fd = unsafe { libc::mkostemp(source.as_mut_ptr().cast(), libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut config = unsafe { fs::File::from_raw_fd(fd) };
+    // The official capture filter watches UDP/53. Its own resolver uses TCP so these paths cannot loop.
+    let result = write!(
+        config,
+        "nameserver {HOST}\noptions use-vc timeout:2 attempts:1\n"
+    )
+    .and_then(|()| {
+        let status = unsafe {
+            libc::mount(
+                source.as_ptr().cast(),
+                c"/etc/resolv.conf".as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        };
+        if status < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    });
+    unsafe { libc::unlink(source.as_ptr().cast()) };
+    result
+}
+
+pub fn check() -> io::Result<()> {
+    let outside = fs::read_link("/proc/self/ns/net")?;
+    let status = Command::new("timeout")
+        .args([
+            "-k",
+            "2s",
+            "12s",
+            "unshare",
+            "--map-root-user",
+            "--net",
+            "--",
+        ])
+        .arg(std::env::current_exe()?)
+        .arg("--host-link-fixture")
+        .env("UU_TUN_PARENT_NETNS", outside)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "宿主机接入链路自检未通过（{status}）"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum FixtureExit {
+    Stop,
+    ControllerLost,
+    StartupAborted,
+    HelperKilled,
+    WorkerKilled,
+}
+
+pub fn fixture() -> Result<(), Box<dyn std::error::Error>> {
+    crate::tun::require_isolation()?;
+    ip(&["link", "set", "dev", "lo", "up"])?;
+    spawn_fixture_dns(UdpSocket::bind((FIXTURE_DNS, 53))?, false);
+    for exit in [
+        FixtureExit::Stop,
+        FixtureExit::ControllerLost,
+        FixtureExit::StartupAborted,
+        FixtureExit::HelperKilled,
+        FixtureExit::WorkerKilled,
+    ] {
+        fixture_run(exit)?;
+    }
+    println!(
+        "已验证默认 DNS 分流、正常停止、控制退出、启动中断、引擎退出及辅助进程强制退出后的回滚。"
+    );
+    Ok(())
+}
+
+fn fixture_run(exit: FixtureExit) -> Result<(), Box<dyn std::error::Error>> {
+    let outside = fs::read_link("/proc/self/ns/net")?;
+    let mut child = Command::new("unshare")
+        .args(["--net", "--mount", "--"])
+        .arg(std::env::current_exe()?)
+        .arg("--host-link-peer")
+        .env("UU_TUN_PARENT_NETNS", outside)
+        .env("UU_HOST_PARENT_MNTNS", fs::read_link("/proc/self/ns/mnt")?)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let aborted = matches!(exit, FixtureExit::StartupAborted);
+    let result = fixture_exchange(&mut child, exit);
+    if result.is_err() || aborted {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    result?;
+    if !status.success() && !aborted && !matches!(exit, FixtureExit::WorkerKilled) {
+        return Err("接入链路测试端异常退出".into());
+    }
+    Ok(())
+}
+
+const FIXTURE_DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+
+fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut message = String::new();
+    stdout.read_line(&mut message)?;
+    if message.trim() != "peer_ready" {
+        return Err(io::Error::other("接入链路测试端未就绪"));
+    }
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg("--host-ingress-fixture-helper")
+        .arg(child.id().to_string());
+    let mut template = std::ffi::CString::new(
+        std::env::temp_dir()
+            .join("uu-linux-hybrid-host-fixture-XXXXXX")
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
+    .map_err(io::Error::other)?
+    .into_bytes_with_nul();
+    if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    template.pop();
+    let scratch = crate::components::Scratch(PathBuf::from(std::ffi::OsString::from_vec(template)));
+    let state = scratch.0.join("lease");
+    command.env("UU_HOST_FIXTURE_STATE", &state);
+    let mut helper = HostHelper::spawn(&mut command)?;
+    let record: LeaseRecord = serde_json::from_slice(&fs::read(&state)?)?;
+    if matches!(exit, FixtureExit::StartupAborted) {
+        drop(helper.input.take());
+        helper.expect("host_stopped", "启动中断后未收到回滚结果")?;
+        if !helper.child.as_mut().unwrap().wait()?.success() {
+            return Err(io::Error::other("启动中断后辅助进程退出失败"));
+        }
+        helper.stopped = true;
+        assert_dns("route.example", false, &FIXTURE_DNS.to_string())?;
+        return assert_fixture_cleanup(&record);
+    }
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "link_ready")?;
+    message.clear();
+    stdout.read_line(&mut message)?;
+    if message.trim() != "tun_ready" {
+        return Err(io::Error::other("接入链路测试端的 TUN 未就绪"));
+    }
+    let ordinary_addr = FIXTURE_DNS.to_string();
+    assert_dns("route.example", false, &ordinary_addr)?;
+    let browser_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    browser_dns.connect((FIXTURE_DNS, 53))?;
+    browser_dns.set_read_timeout(Some(Duration::from_secs(2)))?;
+    assert_udp_reuse(&browser_dns, 1, Ipv4Addr::new(127, 0, 0, 2))?;
+    helper.activate()?;
+    assert_udp_reuse(&browser_dns, 2, FIXTURE_ADDR)?;
+    assert_dns("ordinary.example", false, &ordinary_addr)?;
+    assert_dns("route.example", true, &FIXTURE_ADDR.to_string())?;
+    assert_dns("route.example", false, &FIXTURE_ADDR.to_string())?;
+    let client = UdpSocket::bind((HOST, 0))?;
+    client.connect((FIXTURE_ADDR, 42000))?;
+    client.set_read_timeout(Some(Duration::from_secs(3)))?;
+    client.send(b"uu-ingress")?;
+    let mut reply = [0; 32];
+    let size = client.recv(&mut reply)?;
+    if &reply[..size] != b"uu-ingress" {
+        return Err(io::Error::other("接入链路测试应答不匹配"));
+    }
+    if matches!(exit, FixtureExit::HelperKilled) {
+        let worker = helper.child.as_mut().unwrap();
+        worker.kill()?;
+        worker.wait()?;
+        helper.stopped = true;
+        cleanup_lease(&state)?;
+    } else if matches!(exit, FixtureExit::WorkerKilled) {
+        child.kill()?;
+        child.wait()?;
+        helper.expect("host_stopped", "引擎进程退出后未收到回滚结果")?;
+        if !helper.child.as_mut().unwrap().wait()?.success() {
+            return Err(io::Error::other("引擎退出后辅助进程未正常结束"));
+        }
+        helper.stopped = true;
+    } else if matches!(exit, FixtureExit::ControllerLost) {
+        drop(helper.input.take());
+        helper.expect("host_stopped", "控制管道意外关闭后未收到回滚结果")?;
+        if let Some(child) = helper.child.as_mut()
+            && !child.wait()?.success()
+        {
+            return Err(io::Error::other("控制管道意外关闭后辅助进程退出失败"));
+        }
+        helper.stopped = true;
+    } else {
+        helper.stop()?;
+    }
+    assert_udp_reuse(&browser_dns, 3, Ipv4Addr::new(127, 0, 0, 2))?;
+    assert_dns("route.example", false, &ordinary_addr)?;
+    assert_fixture_cleanup(&record)
+}
+
+fn assert_fixture_cleanup(record: &LeaseRecord) -> io::Result<()> {
+    let link = Command::new("/usr/sbin/ip")
+        .args(["link", "show", "dev", &HostLink::name(record.pid)])
+        .output()?;
+    let rules = Command::new("/usr/sbin/ip")
+        .args(["rule", "show"])
+        .output()?;
+    let firewall = Command::new("/usr/sbin/nft")
+        .args(["list", "tables"])
+        .output()?;
+    if link.status.success()
+        || String::from_utf8_lossy(&rules.stdout).contains(&PolicyRoutes::table(record.id))
+        || String::from_utf8_lossy(&firewall.stdout).contains(&DnsRedirect::table(record.id))
+    {
+        return Err(io::Error::other(
+            "接入测试退出后仍存在网卡、路由策略或 DNS 重定向",
+        ));
+    }
+    Ok(())
+}
+
+fn assert_udp_reuse(socket: &UdpSocket, id: u8, address: Ipv4Addr) -> io::Result<()> {
+    let mut request = vec![0, id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    request.extend_from_slice(b"\x05route\x07example\x00\x00\x01\x00\x01");
+    socket.send(&request)?;
+    let mut reply = [0; 512];
+    let count = socket.recv(&mut reply)?;
+    if count < 12 || reply[..2] != [0, id] || reply[count - 4..count] != address.octets() {
+        return Err(io::Error::other(format!(
+            "同一 DNS 套接字重用测试未返回预期地址 {address}"
+        )));
+    }
+    Ok(())
+}
+
+fn assert_dns(host: &str, tcp: bool, expected: &str) -> io::Result<()> {
+    let mut dig = Command::new("dig");
+    dig.args([
+        "-r",
+        "@127.0.0.2",
+        host,
+        "A",
+        "+short",
+        "+tries=1",
+        "+time=2",
+    ]);
+    if tcp {
+        dig.arg("+tcp");
+    }
+    let answer = dig.output()?;
+    if !answer.status.success() || String::from_utf8_lossy(&answer.stdout).trim() != expected {
+        return Err(io::Error::other(format!(
+            "接入测试 DNS 结果不符（{host}，预期 {expected}，实际 {}）",
+            String::from_utf8_lossy(&answer.stdout).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn spawn_fixture_dns(listener: UdpSocket, engine: bool) {
+    thread::spawn(move || {
+        let mut packet = [0; crate::host_dns::MAX_PACKET];
+        while let Ok((size, source)) = listener.recv_from(&mut packet) {
+            let query = &packet[..size];
+            let Some(question) = crate::host_dns::Question::parse(query) else {
+                continue;
+            };
+            if engine && !question.name_is(query, b"\x05route\x07example\x00") {
+                let _ = listener.send_to(&question.reply(query, &[]), source);
+                continue;
+            }
+            let destination = if engine {
+                FIXTURE_ADDR
+            } else {
+                Ipv4Addr::new(127, 0, 0, 2)
+            };
+            let _ = listener.send_to(&question.reply(query, &[destination]), source);
+        }
+    });
+}
+
+pub fn fixture_helper(pid: u32) -> Result<(), Box<dyn std::error::Error>> {
+    crate::tun::require_isolation()?;
+    let state = std::env::var_os("UU_HOST_FIXTURE_STATE").map(PathBuf::from);
+    Ok(lease(pid, 0, vec![FIXTURE_DNS], true, state.as_deref())?)
+}
+
+pub fn fixture_peer() -> Result<(), Box<dyn std::error::Error>> {
+    crate::tun::require_isolation()?;
+    println!("peer_ready");
+    if crate::steam_probe::read_command(&mut io::stdin().lock())? != "link_ready" {
+        return Err("测试入口缺少 veth".into());
+    }
+    configure_peer()?;
+    let mut tun = crate::tun::Tun::create()?;
+    ip(&["link", "set", "dev", &tun.name, "up"])?;
+    ip(&["addr", "add", crate::tun::BRIDGE_ADDRESS, "dev", &tun.name])?;
+    ip(&[
+        "route",
+        "add",
+        &format!("{FIXTURE_ADDR}/32"),
+        "dev",
+        &tun.name,
+    ])?;
+    forward_to_tun(&tun.name)?;
+    configure_engine_resolver()?;
+    let lookup = Command::new("getent")
+        .args(["ahostsv4", "ordinary.example"])
+        .output()?;
+    if !lookup.status.success()
+        || !String::from_utf8_lossy(&lookup.stdout)
+            .lines()
+            .any(|line| line.starts_with("127.0.0.2 "))
+    {
+        return Err("Wine 命名空间的系统 DNS 自检未返回原解析结果".into());
+    }
+    spawn_fixture_dns(
+        UdpSocket::bind((PEER, crate::host_dns::ENGINE_DNS_PORT))?,
+        true,
+    );
+    println!("tun_ready");
+    let mut bytes = [0; 2048];
+    loop {
+        let size = tun.receive(&mut bytes)?;
+        let frame = &mut bytes[..size];
+        if size != 38 || frame[0] != 0x45 || frame[9] != 17 || &frame[28..] != b"uu-ingress" {
+            continue;
+        }
+        if frame[12..16] != crate::tun::BRIDGE_IP.parse::<Ipv4Addr>()?.octets()
+            || frame[16..20] != FIXTURE_ADDR.octets()
+        {
+            return Err("进入 TUN 的数据包源或目的地址不符".into());
+        }
+        for index in 12..16 {
+            frame.swap(index, index + 4);
+        }
+        frame.swap(20, 22);
+        frame.swap(21, 23);
+        // A virtual interface can expose a partial outgoing UDP checksum.
+        frame[26..28].fill(0);
+        tun.inject(frame)?;
+        break;
+    }
+    let mut unused = [0; 1];
+    let _ = io::stdin().lock().read(&mut unused)?;
+    Ok(())
+}
+
+use std::{io::Read, net::IpAddr, os::unix::fs::MetadataExt};
+
+const CONTROL_SOCKET: &str = "/run/uu-linux-hybrid-host/control.sock";
+
+struct Endpoint<'a> {
+    path: &'a std::path::Path,
+    peer: u32,
+    relay: bool,
+}
+
+fn system_group() -> io::Result<u32> {
+    // A direct-access container uses the host GID, which may be absent from its NSS database.
+    if let Some(gid) = crate::config::get()?.host_gid {
+        return Ok(gid);
+    }
+    let mut buffer = vec![0u8; 4096];
+    loop {
+        let mut group = std::mem::MaybeUninit::<libc::group>::uninit();
+        let mut result = std::ptr::null_mut();
+        let status = unsafe {
+            libc::getgrnam_r(
+                c"uu-linux-hybrid".as_ptr(),
+                group.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < 1024 * 1024 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        if result.is_null() {
+            return Err(io::Error::other(
+                "找不到 uu-linux-hybrid 系统组，请检查宿主服务安装。",
+            ));
+        }
+        // getgrnam_r initialized group on success. Only the numeric GID escapes the buffer.
+        return Ok(unsafe { group.assume_init().gr_gid });
+    }
+}
+
+impl Endpoint<'_> {
+    fn validate(&self, metadata: &fs::Metadata) -> io::Result<()> {
+        use std::os::unix::fs::FileTypeExt;
+
+        let directory =
+            fs::symlink_metadata(self.path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let (mode, directory_mask) = if self.relay {
+            (0o600, 0o077)
+        } else {
+            (0o660, 0o022)
+        };
+        if !directory.is_dir()
+            || directory.uid() != self.peer
+            || directory.mode() & directory_mask != 0
+            || !metadata.file_type().is_socket()
+            || metadata.uid() != self.peer
+            || metadata.mode() & 0o7777 != mode
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "宿主机套接字或目录的属主、类型或权限异常。",
+            ));
+        }
+        if !self.relay && metadata.gid() != system_group()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "宿主机套接字所属组应为 uu-linux-hybrid。",
+            ));
+        }
+        // Check effective credentials without activating a systemd service on every status refresh.
+        let path = std::ffi::CString::new(self.path.as_os_str().as_encoded_bytes())?;
+        if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::W_OK, libc::AT_EACCESS) }
+            != 0
+        {
+            let error = io::Error::last_os_error();
+            if !self.relay && error.kind() == io::ErrorKind::PermissionDenied {
+                return Err(io::Error::new(
+                    error.kind(),
+                    "当前进程无宿主接入权限，请确认已加入 uu-linux-hybrid 组并重新登录。",
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn available(&self, required: bool) -> io::Result<bool> {
+        let metadata = match fs::symlink_metadata(self.path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if required || self.relay {
+                    let message = if self.relay {
+                        "请启动当前用户的宿主接入中继。"
+                    } else {
+                        "请启动宿主机辅助服务套接字。"
+                    };
+                    return Err(io::Error::new(error.kind(), message));
+                }
+                return Ok(false);
+            }
+            result => result?,
+        };
+        self.validate(&metadata)?;
+        Ok(true)
+    }
+}
+
+fn authorized_endpoint() -> io::Result<Option<Endpoint<'static>>> {
+    let mode = std::env::var("UU_HOST_INGRESS");
+    if mode.as_deref() == Ok("0") {
+        return Ok(None);
+    }
+    let endpoint = match crate::config::get()?.host_relay_socket.as_deref() {
+        Some(path) => Endpoint {
+            path,
+            peer: unsafe { libc::geteuid() },
+            relay: true,
+        },
+        None => Endpoint {
+            path: std::path::Path::new(CONTROL_SOCKET),
+            peer: 0,
+            relay: false,
+        },
+    };
+    Ok(endpoint
+        .available(mode.as_deref() == Ok("1"))?
+        .then_some(endpoint))
+}
+
+pub fn check_authorization() -> io::Result<bool> {
+    Ok(authorized_endpoint()?.is_some())
+}
+
+pub struct HostHelper {
+    child: Option<Child>,
+    input: Option<Box<dyn Write + Send>>,
+    output: BufReader<std::fs::File>,
+    stopped: bool,
+}
+
+impl HostHelper {
+    pub fn start(pid: u32) -> io::Result<Option<Self>> {
+        let Some(endpoint) = authorized_endpoint()? else {
+            return Ok(None);
+        };
+        let stream = std::os::unix::net::UnixStream::connect(endpoint.path)?;
+        Self::from_socket(stream, pid, None, endpoint.peer).map(Some)
+    }
+
+    fn from_socket(
+        mut stream: std::os::unix::net::UnixStream,
+        pid: u32,
+        child: Option<Child>,
+        expected_uid: u32,
+    ) -> io::Result<Self> {
+        use std::os::fd::OwnedFd;
+        if peer_uid(stream.as_raw_fd())? != expected_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "宿主机辅助服务身份无效",
+            ));
+        }
+        writeln!(stream, "{pid}")?;
+        let fd: OwnedFd = stream.try_clone()?.into();
+        let mut helper = Self {
+            child,
+            input: Some(Box::new(stream)),
+            output: BufReader::new(std::fs::File::from(fd)),
+            stopped: false,
+        };
+        helper.expect("link_ready", "无法创建宿主机接入链路")?;
+        Ok(helper)
+    }
+
+    fn spawn(command: &mut Command) -> io::Result<Self> {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+        let mut worker = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let fd = worker.stdout.take().unwrap().into_raw_fd();
+        let mut helper = Self {
+            input: Some(Box::new(worker.stdin.take().unwrap())),
+            output: BufReader::new(unsafe { std::fs::File::from_raw_fd(fd) }),
+            child: Some(worker),
+            stopped: false,
+        };
+        helper.expect("link_ready", "无法创建测试宿主机接入链路")?;
+        Ok(helper)
+    }
+
+    pub fn start_real_fixture(pid: u32, parent: &std::ffi::OsStr) -> io::Result<Self> {
+        use std::{os::fd::OwnedFd, os::unix::net::UnixStream};
+        if fs::read_link("/proc/self/ns/net")?.as_os_str() == parent {
+            return Err(io::Error::other("真实网页测试需要独立宿主机网络命名空间"));
+        }
+        let (client, server) = UnixStream::pair()?;
+        let input: OwnedFd = server.try_clone()?.into();
+        let output: OwnedFd = server.into();
+        let helper = Command::new(std::env::current_exe()?)
+            .arg("--host-ingress-test")
+            .env("UU_HOST_TEST_PARENT_NETNS", parent)
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::from(output))
+            .spawn()?;
+        Self::from_socket(client, pid, Some(helper), unsafe { libc::geteuid() })
+    }
+
+    pub fn activate(&mut self) -> io::Result<()> {
+        writeln!(self.input.as_mut().unwrap(), "activate")?;
+        self.expect("host_ready", "无法启用宿主机 DNS 分流")
+    }
+
+    fn expect(&mut self, ready: &str, error: &str) -> io::Result<()> {
+        let mut event = libc::pollfd {
+            fd: self.output.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut event, 1, 5000) };
+        if result <= 0 {
+            return Err(io::Error::other(error.to_owned()));
+        }
+        let mut line = String::new();
+        self.output.by_ref().take(64).read_line(&mut line)?;
+        if line.trim_end() != ready {
+            return Err(io::Error::other(error.to_owned()));
+        }
+        Ok(())
+    }
+
+    pub fn running(&mut self) -> io::Result<bool> {
+        if let Some(child) = self.child.as_mut() {
+            return Ok(child.try_wait()?.is_none());
+        }
+        let mut event = libc::pollfd {
+            fd: self.output.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut event, 1, 0) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(result == 0)
+    }
+
+    pub fn stop(&mut self) -> io::Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.stopped = true;
+        if let Some(mut input) = self.input.take() {
+            let _ = writeln!(input, "stop");
+        }
+        self.expect("host_stopped", "等待宿主机网络配置回滚失败")?;
+        if let Some(child) = self.child.as_mut()
+            && !child.wait()?.success()
+        {
+            return Err(io::Error::other("宿主机辅助进程退出异常"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HostHelper {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.try_wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    use std::os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    };
+
+    #[test]
+    fn relay_accepts_only_a_user_owned_private_socket_directory() {
+        let scratch = crate::components::test_scratch("relay-endpoint");
+        let path = scratch.0.join("control.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let endpoint = Endpoint {
+            path: &path,
+            peer: unsafe { libc::geteuid() },
+            relay: true,
+        };
+        assert!(endpoint.available(false).unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(
+            endpoint.available(false).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(
+            endpoint.available(false).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn automatic_mode_only_skips_a_missing_system_socket() {
+        let scratch = crate::components::test_scratch("system-endpoint");
+        let path = scratch.0.join("control.sock");
+        let endpoint = Endpoint {
+            path: &path,
+            peer: 0,
+            relay: false,
+        };
+        assert!(!endpoint.available(false).unwrap());
+        assert_eq!(
+            endpoint.available(true).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::write(&path, b"").unwrap();
+        assert_eq!(
+            endpoint.available(false).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn an_unexpected_socket_peer_receives_no_worker_pid() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let different_user = unsafe { libc::geteuid() }.wrapping_add(1);
+        let result = HostHelper::from_socket(client, 1, None, different_user);
+        assert_eq!(
+            result.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+    }
+}

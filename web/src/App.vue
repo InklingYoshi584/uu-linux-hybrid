@@ -172,7 +172,7 @@ async function logout() {
                 </div>
               </div>
               <div class="setting"><div><h2>网页管理认证</h2><p>与网易账号独立。通过服务配置设定管理密码。</p></div><span class="pill">{{ service?.management_auth ? '已启用' : '本机访问' }}</span></div>
-              <div class="setting"><div><h2>宿主机接入</h2><p>宿主辅助服务参与流量接入和网络回滚。</p></div><span class="pill">{{ service?.host_ingress ? '已启用' : '隔离模式' }}</span></div>
+              <div class="setting"><div><h2>宿主机接入</h2><p>宿主辅助服务参与流量接入和网络回滚。</p></div><span class="pill">{{ service?.host_ingress === null ? '接入权限异常' : service?.host_ingress ? '已启用' : '隔离模式' }}</span></div>
             </section>
           </template>
 
@@ -214,7 +214,7 @@ async function logout() {
             <section v-if="components" class="overview-status" aria-label="客户端状态">
               <a class="panel status-card" href="#components"><span class="feature-icon"><Layers3 :size="21" /></span><div><h3>客户端组件</h3><p>{{ componentBusy ? components.update_stage || '更新中' : `构建 ${components.build}` }}</p></div><ArrowRight :size="16" /></a>
               <button class="panel status-card" @click="openAccount"><span class="feature-icon"><span class="small-initial">U</span></span><span><strong>网易账号</strong><small>{{ phase }}</small></span><ArrowRight :size="16" /></button>
-              <a class="panel status-card" href="#debug"><span class="feature-icon"><Network :size="21" /></span><div><h3>流量接入</h3><p>{{ activity?.host_connected ? '宿主机已接入' : service?.host_ingress ? '宿主机接入待命' : '隔离模式' }}</p></div><ArrowRight :size="16" /></a>
+              <a class="panel status-card" href="#debug"><span class="feature-icon"><Network :size="21" /></span><div><h3>流量接入</h3><p>{{ activity?.host_connected ? '宿主机已接入' : service?.host_ingress === null ? '接入权限异常' : service?.host_ingress ? '宿主机接入待命' : '隔离模式' }}</p></div><ArrowRight :size="16" /></a>
             </section>
           </template>
         </main>

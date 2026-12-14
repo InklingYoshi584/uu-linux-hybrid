@@ -32,7 +32,7 @@ def check(binary, root, *, broken=False, updating=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith("UU_")}
     for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
         env[f"XDG_{kind}_HOME"] = str(root / kind.lower())
-    config = root / "config/uulinux"
+    config = root / "config/uu-linux-hybrid"
     config.mkdir(parents=True, exist_ok=True)
     (config / "config.toml").write_text('listen = "127.0.0.1:1"\ncomponents_dir = "unused"\n')
     # The development sample layout should never affect first-run detection.
@@ -140,8 +140,8 @@ def check(binary, root, *, broken=False, updating=False):
 
 
 if __name__ == "__main__":
-    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/uu-linux-hybrid").resolve()
-    with tempfile.TemporaryDirectory(prefix="uulinux-baseline-") as directory:
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/uu-linux-hybrid-controld").resolve()
+    with tempfile.TemporaryDirectory(prefix="uu-linux-hybrid-baseline-") as directory:
         root = Path(directory)
         check(binary, root, broken=False)
         check(binary, root, broken=True)

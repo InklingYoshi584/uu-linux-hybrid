@@ -1,0 +1,41 @@
+#!/bin/bash
+set -euo pipefail
+runtime=${CONTAINER_ENGINE:-docker}
+image=${1:?指定已构建的镜像}
+[[ $("$runtime" image inspect --format '{{.Os}}/{{.Architecture}}' "$image") == linux/amd64 ]]
+tmp=$(mktemp -d)
+cid=
+cleanup() {
+    if [[ -n $cid ]]; then "$runtime" rm -f "$cid" >/dev/null; fi
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+
+# Wine ships its own PE files. Reject client files in app paths and known
+# proprietary components anywhere on the image filesystem.
+"$runtime" run --rm --network none --user 0 --entrypoint sh "$image" -ec '
+    found=$(find / -xdev \( -iname local_proxy.dll -o -iname tun2proxy.dll \
+        -o -iname uu_fp.dll -o -iname uu_dp.dll -o -iname cache.data -o -iname uu.exe \) -print)
+    test -z "$found" || { echo "$found" >&2; exit 1; }
+    found=$(find /usr/local /opt /var/lib/uu-linux-hybrid \( -iname "*.exe" -o -iname "*.dll" \) -print)
+    test -z "$found" || { echo "$found" >&2; exit 1; }
+    /usr/local/share/uu-linux-hybrid/host/uu-linux-hybrid-hostd --version
+'
+"$runtime" run --rm --network none "$image" helper export >"$tmp/helper.sh"
+bash -n "$tmp/helper.sh"
+cmp packaging/helper <(sed -n "/^    cat .*END_HELPER'/,/^END_HELPER$/p" "$tmp/helper.sh" | sed '1d;$d')
+sed -n "/^    cat .*END_ARCHIVE'/,/^END_ARCHIVE$/p" "$tmp/helper.sh" | sed '1d;$d' | base64 -d >"$tmp/host.tar.gz"
+tar -tzf "$tmp/host.tar.gz" | grep -Fx uu-linux-hybrid-hostd
+
+cid=$("$runtime" run -d --network none "$image")
+for n in {1..15}; do
+    if "$runtime" exec "$cid" uu-linux-hybrid-health >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+"$runtime" exec "$cid" uu-linux-hybrid-health
+[[ $("$runtime" exec "$cid" readlink /proc/1/exe) == /usr/local/bin/uu-linux-hybrid-controld ]]
+for file in compose*.yaml; do
+    "$runtime" cp "$cid:/opt/uu-linux-hybrid/$file" "$tmp/$file"
+    cmp "$file" "$tmp/$file"
+done
+echo 'Image smoke tests passed'

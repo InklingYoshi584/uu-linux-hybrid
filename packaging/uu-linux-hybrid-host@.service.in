@@ -1,0 +1,14 @@
+[Unit]
+Description=uu-linux-hybrid host DNS and routing session
+
+[Service]
+Type=exec
+ExecStart="@PREFIX@/libexec/uu-linux-hybrid-hostd" serve
+ExecStopPost="@PREFIX@/libexec/uu-linux-hybrid-hostd" cleanup
+RuntimeDirectory=uu-linux-hybrid-host-%i
+RuntimeDirectoryMode=0700
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+TimeoutStopSec=10

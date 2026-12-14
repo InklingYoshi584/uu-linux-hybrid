@@ -1,71 +1,91 @@
 # 容器部署
 
-适用于 Linux amd64。容器内以普通用户运行控制端与 32 位 Wine。现有 systemd 宿主辅助服务负责 DNS 和路由。浏览器和 Steam 应由辅助服务授权的同一宿主用户运行。新安装可按 README 启用宿主辅助服务，已有安装直接复用。 [宿主机接入](../README.md#启用宿主机接入)
+按 [README](../README.md#安装) 安装后，在安装目录运行 `podman-compose up -d`。宿主需支持 pidfd、用户命名空间和 `/dev/net/tun`，并安装 iproute2、nftables。
 
-容器共享宿主网络和 PID 命名空间，辅助服务按宿主 PID 查找独立的 Wine worker。Compose 移除容器 capabilities，只读挂载授权套接字目录和用于登录设备标识的宿主 machine-id，并限制网页监听在宿主回环。Podman 覆盖文件允许 worker 在新建网络命名空间内写入 TUN 所需的 sysctl。Docker 覆盖文件还允许创建这些命名空间，Docker 部署目前为实验性支持。 [网络权限设计](phase-0.md#容器如何获得宿主网络授权) [Docker seccomp](https://docs.docker.com/engine/security/seccomp/)
+## 安装和卸载的范围
 
-## 首次启动
-
-在宿主辅助服务已授权的普通用户下，从仓库执行：
+用普通用户从可信镜像导出安装器。以下命令便于先审阅再安装。卸载时运行 `bash helper.sh uninstall`。
 
 ```sh
-scripts/podman-rootless
+image=ghcr.io/scarecrow928/uu-linux-hybrid:latest
+podman run --rm "$image" helper export > helper.sh &&
+less helper.sh
+bash helper.sh install
 ```
 
-脚本检查 Podman、宿主授权、目录权限与密钥，安装或复用 systemd 用户中继，再用 Compose 构建并启动容器。首次打开 [本地网页](http://127.0.0.1:8787/)，由用户下载官方组件及登录。
+直接安装可用 `podman run --rm "$image" helper export | bash -s -- install`，不用加 `-it`。Bash 读完整个脚本后校验脚本内的安装逻辑和压缩包。SHA-256 可发现传输损坏，镜像来源仍需自行确认。sudo 从终端读取密码。脚本通过 sudo 管理系统部分，用 `systemctl --user` 管理用户部分。日常执行 `podman-compose up -d` 不安装服务。
 
-控制端默认使用 `${XDG_DATA_HOME:-$HOME/.local/share}/uulinux-container`。可用 `UU_CONTAINER_DATA` 指定其他绝对路径。目录下的 `config` 可留空，`data` 保存组件和加密账号状态。独立的 `account.key` 默认位于同一备份根目录，也可通过 `UU_CONTAINER_KEY` 指定其他路径。照常保护密钥及其备份。缓存和 Wine 临时文件在容器内自动创建，删除容器后可重新生成。
+| 范围 | 文件与作用 |
+| --- | --- |
+| 系统程序 | `/usr/local/libexec/uu-linux-hybrid-hostd`，只提供网络会话与清理入口 |
+| 文件清单 | `/usr/local/lib/uu-linux-hybrid/host.sha256` 记录安装的四个系统文件。发现原生安装或清单不符时停止操作 |
+| 系统单元 | `/etc/systemd/system/` 下的 `uu-linux-hybrid-host.socket` 和 `uu-linux-hybrid-host@.service` |
+| 授权组 | `/usr/local/lib/sysusers.d/uu-linux-hybrid.conf` 声明系统组。系统套接字属主为 root，属组为 uu-linux-hybrid，权限为 0660 |
+| 用户中继 | `$XDG_CONFIG_HOME/systemd/user/` 下的 `uu-linux-hybrid-host-relay.socket` 和同名 service。未设置 XDG 时使用 `~/.config` |
+| 临时资源 | systemd 在 `/run` 和用户运行目录管理套接字和租约，辅助服务在会话结束时撤销网络设置 |
 
-镜像默认启用仅限本机访问的短信登录。可在 `config/config.toml` 中设置 `sms_login = false`，也可向容器传入 `UU_SMS_LOGIN=0`。
+安装时脚本把调用 sudo 的普通用户加入组。卸载时保留系统组和已有成员，再次安装后这些成员仍可访问。管理员可用 `sudo gpasswd -d 用户名 uu-linux-hybrid` 撤销成员资格，原有进程的组权限在会话结束后释放。
 
-日常管理使用 `scripts/podman-rootless stop`、`scripts/podman-rootless start` 和 `scripts/podman-rootless logs -f`。容器由用户手动启动，重启控制端可恢复登录，用户自行选择是否再次加速。多个实例请显式设置不同的 `UU_CONTAINER_PROJECT`、`UU_CONTAINER_DATA` 和 `UU_CONTAINER_PORT`，同一宿主一次只开一个透明加速会话。
+重装或卸载会先停止接入并等待现有会话退出。脚本只删除指定文件，不递归删除目录。自定义用户中继单元会中止操作。辅助程序的[入口](../crates/hostd/src/main.rs)、[网络租约](../crates/hostd/src/lib.rs)、[DNS 转发](../crates/hostd/src/dns.rs)和[安装脚本](../packaging/helper)均可单独查阅。
 
-手动使用 Compose 时，先设置普通用户的 `UU_CONTAINER_UID`、`UU_CONTAINER_GID`、数据目录 `UU_CONTAINER_DATA` 和密钥 `UU_CONTAINER_KEY`。创建数据目录下的 `config`、`data`，并准备 0600 的独立 32 字节密钥。Podman rootless 组合 `compose.yaml`、`compose.podman.yaml` 和 `compose.rootless.yaml`。systemd 用户中继按需把控制请求转给宿主辅助服务，游戏数据仍走 TUN。
+## 配置说明
 
-`keep-id` 让容器和中继能校验同一个普通用户 UID。中继目录和套接字分别使用 `0700` 和 `0600`，容器只读挂载该目录，并校验目录、套接字和对端的 UID。宿主辅助服务继续校验中继的宿主 UID，以及目标 worker 的 UID 与网络命名空间。 [systemd-socket-proxyd](https://www.freedesktop.org/software/systemd/man/latest/systemd-socket-proxyd.html)
+[推荐配置](../compose.yaml) 和 [完整配置](../compose.full.yaml) 各自可以独立启动。默认读取安装目录的 `compose.yaml`。使用完整版时执行 `podman-compose -f compose.full.yaml up -d`，后续操作沿用相同文件和目录。变量可保存在同目录的 `.env` 中。
 
-rootful Podman 仍可直接连接宿主辅助套接字。镜像内通过 Compose 的 `user` 以授权用户运行。
+| 设置 | 默认值和作用 |
+| --- | --- |
+| `UU_CONTAINER_IMAGE` | 默认使用项目的 GHCR 镜像。可改用本地标签或固定镜像摘要 |
+| `UU_CONTAINER_DATA` | 默认 `./data`。仅指定专用目录，镜像会将其权限设为 `0700` |
+| `UU_CONTAINER_CONFIG` | 完整版挂载 `./config` 为只读，可指定其他目录 |
+| `network_mode: host`、`pid: host` | 与宿主共用网络和进程视图，辅助服务才能识别工作进程。容器能看到宿主进程，网页只绑定本机 |
+| `x-podman.in_pod` | 关闭自动建 Pod，避免与用户命名空间冲突 |
+| `userns_mode` | keep-id 将调用用户映射到容器内的 1000:1000。宿主文件仍归调用用户所有 |
+| `cap_drop`、`security_opt`、`devices` | 禁止提权并移除全部 capabilities。开放 TUN 设备，解除对 `/proc/sys` 的遮蔽，供工作进程在独立网络命名空间设置参数 |
+| `UU_LISTEN` | Compose 按 `UU_CONTAINER_PORT` 生成，默认 `127.0.0.1:8787`。无需映射端口 |
+| `UU_HOST_RELAY_SOCKET` | 容器内的中继套接字。用户中继转发到系统套接字，辅助服务还会校验用户和目标进程 |
+| `UU_HOST_INGRESS` | 镜像默认开启。完整版可用 `UU_CONTAINER_HOST_INGRESS=0` 关闭宿主流量接入 |
+| `volumes` | 数据目录可写。宿主设备标识、中继目录、可选配置和独立密钥只读 |
+| `healthcheck` | 镜像内的 `uu-linux-hybrid-health` 只检查本地管理 API，未登录也能通过。推荐版使用运行时默认间隔，完整版每 15 秒检查，超时 3 秒，连续失败 3 次标记异常 |
+| `stop_grace_period` | 给下载取消、引擎退出和网络清理预留 30 秒 |
+
+完整版中可取消相应行的注释来覆盖短信登录、管理密码文件、Wine 和 wineserver。容器内的绝对路径须实际存在。环境变量优先于 [TOML 配置](configuration.md)。管理密码文件放在挂载的配置目录中，权限设为 `0600`。
+
+## 数据与迁移
+
+- 完整版的 `config/config.toml` 可留空。容器默认启用短信登录，可写入 `sms_login = false` 后重启。镜像中的其他路径见 [Dockerfile](../Dockerfile)。
+- `data/components` 保存官方组件，`data/state/account.file.cred` 保存登录密文。缓存和临时 Wine 环境无需迁移。
+- 默认密钥为 `data/account.key`，首次启动自动创建，长度 32 字节，权限 `0600`。持有整个数据目录就能解密登录信息，请保护备份。已有密文时丢失密钥会阻止启动。
+
+### 单独保存密钥
+
+先停止容器。在完整版中同时取消 `UU_CREDENTIAL_KEY_PATH` 和 `UU_CONTAINER_KEY` 挂载行的注释。在 `.env` 中设置 `UU_CONTAINER_KEY` 为密钥文件绝对路径。已有登录数据时，将原密钥移到该位置。仅全新安装可用 `(umask 077; set -C; openssl rand 32 > "$HOME/uu-account.key")` 创建新密钥。容器只读挂载该文件。重新启动后备份密钥和数据，分开保管。
+
+迁移前先停止旧容器，复制配置、数据和原密钥，将所有者改为新主机上获得授权的用户，再启动。提示密钥错误时保留密文，换回原密钥后重建容器并在账号页选择「恢复会话」。重启不会自动开始加速。
+
+## 常见问题
+
+- **远程打不开网页**　在自己的电脑运行 `ssh -N -L 8787:127.0.0.1:8787 用户名@服务器地址`，再访问 [控制页](http://127.0.0.1:8787/)。转发只提供管理访问，加速作用于服务器上的应用。
+- **提示未授权**　检查 `systemctl status uu-linux-hybrid-host.socket` 和 `systemctl --user status uu-linux-hybrid-host-relay.socket`。用 `getent group uu-linux-hybrid` 核对成员，用 `id -Gn` 和 `systemd-run --user --quiet --wait --pipe --collect id -Gn` 分别检查终端和用户服务的实际组。新加组后请注销所有会话再登录。启用 linger 时用户管理器可能持续运行，可重启系统。
+- **已加速但浏览器无变化**　从调试页运行 Steam 检测，核对宿主接入和回包。浏览器自带的加密 DNS、缓存及 IPv6 直连可能影响分流。
+- **网易返回 419**　请先在官方客户端核对实名状态。
+- **无法创建网络命名空间**　检查宿主审计日志。仅在确认 AppArmor 拒绝 `userns_create` 且接受降低隔离时，为手动 Compose 追加 `-f compose.apparmor.yaml` 后重建。
+
+## 其他运行方式
+
+使用独立密钥并预先创建目录。以下方式直连系统辅助服务，不使用用户中继。应用仍以授权用户运行。将宿主组的数字 GID 通过 `group_add` 和 `UU_HOST_GID` 传给容器，分别用于内核授权和套接字属组检查。
 
 ```sh
-sudo --preserve-env=UU_CONTAINER_UID,UU_CONTAINER_GID,UU_CONTAINER_DATA,UU_CONTAINER_KEY,UU_CONTAINER_PORT \
-  podman-compose -f compose.yaml -f compose.podman.yaml up -d --build
+export UU_CONTAINER_UID="$(id -u)" UU_CONTAINER_GID="$(id -g)"
+export UU_CONTAINER_DATA="$PWD" UU_CONTAINER_KEY="$HOME/uu-account.key"
+mkdir -p -m 700 config data
+export UU_HOST_GID="$(getent group uu-linux-hybrid | cut -d: -f3)"
+
+# Rootful Podman
+sudo --preserve-env=UU_CONTAINER_UID,UU_CONTAINER_GID,UU_CONTAINER_DATA,UU_CONTAINER_KEY,UU_CONTAINER_PORT,UU_HOST_GID \
+  podman-compose -f compose.host.yaml -f compose.podman.yaml up -d
+
+# Docker，实验性支持
+docker compose -f compose.host.yaml -f compose.docker.yaml up -d
 ```
 
-如果宿主审计日志显示容器 AppArmor 配置拒绝 `userns_create`，可为此服务追加 `-f compose.apparmor.yaml`，并用 `--force-recreate` 重新创建容器。该覆盖只关闭这个容器的 AppArmor 配置。Compose 仍以授权的普通用户运行服务，保留 capabilities 清除和 `no-new-privileges`。重建后，先在容器中执行 `unshare --map-root-user --net --mount true` 检查 worker 所需的命名空间。
-
-测试实验性的宿主 Docker 部署时，可用以下命令。容器用户必须映射到宿主辅助服务授权的 UID。
-
-```sh
-export UU_CONTAINER_USERNS=host
-docker compose -f compose.yaml -f compose.docker.yaml up -d --build
-```
-
-打开 [本地网页](http://127.0.0.1:8787/)，点击「下载 / 更新客户端」。等待组件启用后浏览游戏或点右上角登录。来自其他机器的浏览器可用 SSH 转发。端口冲突时设置 `UU_CONTAINER_PORT`，并在浏览器使用对应端口。健康检查只判断管理 API 能否响应，首装时也可使用网页。
-
-仅验证网页、首装或账号恢复时，可用 `UU_CONTAINER_USERNS=keep-id UU_CONTAINER_HOST_INGRESS=0 podman-compose -f compose.yaml -f compose.podman.yaml up -d --build` 进入隔离模式。隔离会话使用独立流量入口，宿主浏览器和游戏走原有网络。
-
-## 重建和迁移
-
-用相同的配置重新创建容器，组件和账号状态会从挂载目录读取。迁移到另一台主机时，先停止旧容器，再复制 `data` 和独立密钥。如果配置有改动，也复制 `config`。缓存和运行目录可重新创建。目录与密钥须由新宿主上的容器运行用户持有，密钥保持 `0600`，通过 `UU_CONTAINER_KEY` 指定位置。若恢复提示检查密钥，先核对绑定文件和权限，换回原密钥后，从网页右上角打开账号页，点击「恢复会话」，或重启容器。错误密钥导致的恢复失败会保留加密文件。
-
-使用启动时相同的 Compose 参数和运行用户执行 `stop`。Compose 给控制端 30 秒停止宽限。控制端停止接受新操作，取消进行中的下载或安装，并向辅助服务申请清理。可用网页调试日志或宿主 journal 核对回滚。停止容器会保留绑定目录。安装器和候选更新在各自的临时目录处理。
-
-## 当前验收
-
-Debian 13 amd64 镜像使用 Debian Wine 10。用 Podman 从空目录启动，在 Chromium 点击「下载 / 更新客户端」，下载并启用构建 5263。重新打开网页可见短信入口和 12,734 款游戏。换成单数据卷布局重建后，原构建和目录仍可读取。容器以 UID 1000 运行，实际 capabilities 为零。
-
-在同一镜像内，通过隔离网络运行 `--check-route-bridge` 与 `--check-host-link`。官方 5263 路由 DLL 完成本地 HTTP 和 UDP 转发，回注 6 个 IP 包。隔离的 DNS、策略路由和 veth 在正常停止及异常退出后均清理。另用合成密文从 Chromium 验证账号页的错误密钥提示、恢复会话按钮和密文保留，空闲容器收到 SIGTERM 后退出码为 0。
-
-rootful Podman 已用同一镜像启动。应用在宿主侧为 UID/GID 1000，有效 capabilities 为零，开启 `NoNewPrivs`，与宿主共享 user、PID 和网络命名空间。网页诊断确认授权套接字权限通过，Chromium 可打开 5263 的短信登录入口。此检查覆盖启动和授权前置条件。
-
-真实账号已在 rootless 容器网页登录，使用原数据卷重建后恢复。把业务数据与独立密钥迁到 rootful 实例时，先用目标原有的错误密钥验证恢复失败，比较确认密文逐字节一致，再换回原密钥通过网页恢复账号。
-
-首次在 rootful 实例点击「自动加速」时，宿主审计日志确认默认 AppArmor 配置拒绝 `userns_create`。应用 AppArmor 覆盖重建后，容器以原卷自动恢复登录。通过 Chromium 点击「自动加速」启动 Steam 商店路由会话，活动状态确认宿主接入成功。调试页的 Steam 社区探针返回 HTTPS 200，证书校验通过，本次回注 51 个 IP 包。
-
-向容器入口进程发送 SIGTERM 后，进程退出、容器 cgroup 移除，宿主辅助服务确认回滚。系统 DNS 查询在加速时返回分流地址，停止后恢复为启动前的解析结果。`/etc/resolv.conf` 校验值及 IPv4 策略规则与启动前一致，加速路由和虚拟网卡均已消失。
-
-rootless Podman 通过用户中继验收了真实宿主辅助套接字的连接和链路租约。辅助服务能为独立的 rootless worker 创建 veth，正常停止和客户端断开后均回收。容器内的隔离 DNS、路由、TUN 和异常退出检查也已通过。
-
-rootless 容器使用原数据卷和密钥从网页恢复登录。点击 Steam 商店自动加速后，活动状态确认宿主接入，Steam 社区探针返回 HTTPS 200，证书校验通过并回注 65 个 IP 包。宿主 Chromium 通过系统 DNS 打开 Steam 社区，主文档返回 200。
-
-使用 `podman stop` 停止正在加速的 rootless 容器，退出码为 0。宿主 DNS 查询恢复到启动前的结果，解析配置和 IPv4 策略规则与启动前一致，加速路由及虚拟网卡均被移除。重启容器后原账号仍能自动恢复。
+Docker 覆盖文件放宽了 seccomp 和系统路径限制。使用前请检查 [Docker 配置](../compose.docker.yaml)。同一宿主同时只支持一个透明加速会话。

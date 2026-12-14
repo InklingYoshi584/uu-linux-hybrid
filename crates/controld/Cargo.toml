@@ -1,0 +1,24 @@
+[package]
+name = "uu-linux-hybrid-controld"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "uu_linux_hybrid"
+
+[dependencies]
+axum = "0.8"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+prost = "0.14"
+openssl = { version = "0.10.82", features = ["vendored"] }
+rc4 = "0.1"
+flate2 = "1"
+libc = "0.2"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "registry"] }
+regex = { version = "1.13.2", default-features = false, features = ["std"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+uu-linux-hybrid-hostd = { path = "../hostd" }

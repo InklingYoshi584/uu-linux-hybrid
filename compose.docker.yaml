@@ -1,5 +1,5 @@
 services:
-  uulinux:
+  uu-linux-hybrid:
     security_opt:
       - seccomp=unconfined
       - systempaths=unconfined

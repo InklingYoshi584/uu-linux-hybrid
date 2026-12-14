@@ -1,0 +1,116 @@
+#!/bin/sh
+set -eu
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+system=/etc/systemd/system
+binary=/usr/local/libexec/uu-linux-hybrid-hostd
+socket=uu-linux-hybrid-host.socket
+service=uu-linux-hybrid-host@.service
+group=uu-linux-hybrid
+sysusers=/usr/local/lib/sysusers.d/$group.conf
+relay=uu-linux-hybrid-host-relay
+
+[ "$#" = 1 ] || fail "请指定 install 或 uninstall。"
+case "${1:-}" in
+    install|uninstall) action=$1 ;;
+    *) fail '用法: helper install | helper uninstall' ;;
+esac
+
+if [ "$(id -u)" != 0 ]; then
+    units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    for unit in "$relay.socket" "$relay.service"; do
+        if [ -L "$units/$unit" ] || { [ -e "$units/$unit" ] && ! cmp -s "$dir/$unit" "$units/$unit"; }; then
+            fail "用户单元已自定义，请先检查 $units/$unit"
+        fi
+    done
+    if [ "$action" = install ]; then
+        systemctl --user show-environment >/dev/null
+        source=$dir/uu-linux-hybrid-hostd
+        case "$("$source" --version)" in
+            "uu-linux-hybrid-hostd "*) ;;
+            *) fail '辅助程序无法运行，请检查宿主系统依赖。' ;;
+        esac
+        sudo /bin/sh "$dir/helper" install </dev/null
+        mkdir -p "$units"
+        install -m 0644 "$dir/$relay.socket" "$dir/$relay.service" "$units/"
+        systemctl --user daemon-reload
+        systemctl --user enable --now "$relay.socket"
+        if ! systemd-run --user --quiet --wait --collect --pipe /usr/bin/test -w /run/uu-linux-hybrid-host/control.sock; then
+            printf '%s\n' '用户服务尚未取得组权限，请注销所有会话后重新登录，或重启系统。' >&2
+        fi
+    else
+        sudo /bin/sh "$dir/helper" uninstall </dev/null
+        if [ -f "$units/$relay.socket" ]; then
+            systemctl --user disable --now "$relay.socket"
+            systemctl --user stop "$relay.service"
+        fi
+        rm -f "$units/$relay.socket" "$units/$relay.service"
+        systemctl --user daemon-reload
+    fi
+    exit 0
+fi
+
+account=${SUDO_USER:-}
+case "$account" in
+    ''|root|*[!a-zA-Z0-9_-]*) fail '请从普通用户会话调用 helper。' ;;
+esac
+[ "$(id -u "$account")" != 0 ] || fail '不能授权 root。'
+if [ "$action" = install ]; then
+    source=$dir/uu-linux-hybrid-hostd
+    [ -f "$source" ] && [ -x "$source" ] || fail '缺少可执行的 uu-linux-hybrid-hostd。'
+    [ -f "$dir/$service" ] && [ -f "$dir/$socket" ] || fail '缺少系统单元。'
+fi
+
+manifest=/usr/local/lib/uu-linux-hybrid/host.sha256
+for path in /usr/libexec/uu-linux-hybrid-hostd \
+    "/usr/lib/sysusers.d/$group.conf" "/etc/sysusers.d/$group.conf" \
+    /usr/lib/systemd/system/"$socket" /usr/lib/systemd/system/"$service" \
+    /usr/local/lib/systemd/system/"$socket" /usr/local/lib/systemd/system/"$service"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        fail "检测到其他安装的 $path，请通过原安装方式管理。"
+    fi
+done
+set -- "$binary" "$system/$socket" "$system/$service" "$sysusers"
+[ ! -L "$manifest" ] || fail "安装清单不能是符号链接。"
+for path do
+    [ ! -L "$path" ] || fail "拒绝修改符号链接 $path"
+    if [ ! -f "$manifest" ] && [ -e "$path" ]; then
+        fail "检测到非安装器管理的文件 $path"
+    fi
+done
+if [ -f "$manifest" ]; then
+    current=$(sha256sum "$@") || fail "安装文件缺失，请检查 $manifest"
+    [ "$current" = "$(cat "$manifest")" ] || fail "安装文件已修改，请检查 $manifest"
+    systemctl stop "$socket"
+    # Blocking stop waits for ExecStopPost before replacing the running helper.
+    systemctl stop 'uu-linux-hybrid-host@*.service'
+    for lease in /run/uu-linux-hybrid-host-*/lease; do
+        [ ! -e "$lease" ] || fail "网络会话尚未清理，请检查 $lease"
+    done
+elif [ "$action" = uninstall ]; then
+    exit 0
+fi
+if [ "$action" = install ]; then
+    install -D -o root -g root -m 0644 "$dir/sysusers.d/$group.conf" "$sysusers"
+    systemd-sysusers "$sysusers"
+    case " $(id -Gn "$account") " in
+        *" $group "*) ;;
+        *) usermod -aG "$group" "$account"
+           printf '%s\n' '已加入 uu-linux-hybrid 组，请注销所有会话后重新登录。' ;;
+    esac
+fi
+if [ "$action" = uninstall ]; then
+    systemctl disable "$socket"
+    rm -f -- "$@" "$manifest"
+    systemctl daemon-reload
+    exit 0
+fi
+
+install -d -o root -g root -m 0755 /usr/local/libexec
+install -o root -g root -m 0755 -- "$source" "$binary"
+install -o root -g root -m 0644 "$dir/$socket" "$dir/$service" "$system/"
+install -d -m 0755 "$(dirname "$manifest")"
+sha256sum "$@" > "$manifest"
+systemctl daemon-reload
+systemctl enable --now "$socket"

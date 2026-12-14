@@ -1,0 +1,76 @@
+#!/bin/bash
+# Use a disposable directory, an empty relay mount and no real user credentials.
+set -euo pipefail
+export UU_CONTAINER_IMAGE=${1:?请指定本地镜像}
+podman image exists "$UU_CONTAINER_IMAGE"
+export UU_CONTAINER_PORT=${2:-38765}
+unset UU_CONTAINER_DATA UU_CONTAINER_KEY UU_CONTAINER_CONFIG
+tmp=$(mktemp -d)
+cd "$tmp"
+project="uuhcheck$$"
+compose() { podman-compose -p "$project" -f "$file" "$@"; }
+cleanup() {
+    if [[ -n ${file:-} ]]; then compose down >/dev/null; fi
+    if [[ -n ${cid:-} ]]; then podman rm "$cid" >/dev/null; fi
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+cid=$(podman create --pull=never "$UU_CONTAINER_IMAGE")
+podman cp "$cid":/opt/uu-linux-hybrid/. .
+podman rm "$cid" >/dev/null
+cid=
+[[ ! -e uu-linux-hybrid ]]
+mkdir relay
+health() {
+    local container
+    container=$(compose ps -q | head -1)
+    for n in {1..10}; do
+        if podman healthcheck run "$container" >/dev/null 2>&1; then return 0; fi
+        sleep 1
+    done
+    podman logs "$container" >&2
+    return 1
+}
+for file in compose.yaml compose.full.yaml; do
+    sed -i 's|${XDG_RUNTIME_DIR:?}/uu-linux-hybrid-host-relay|./relay|' "$file"
+    compose up -d
+    health
+    [[ $(stat -c %u:%a data) == "$UID:700" ]]
+    [[ $(stat -c %u:%a:%s data/account.key) == "$UID:600:32" ]]
+    if [[ -e original ]]; then ! cmp -s original data/account.key || exit 1; fi
+    cp data/account.key original
+    compose stop
+    compose start
+    health
+    compose down
+    compose up -d
+    health
+    cmp original data/account.key
+    compose down
+    mv data "$file.data"
+    echo "$file PASS"
+done
+export UU_CONTAINER_KEY=$tmp/original
+sed -i -e 's/# UU_CREDENTIAL_KEY_PATH:/UU_CREDENTIAL_KEY_PATH:/' -e 's/# - ${UU_CONTAINER_KEY/- ${UU_CONTAINER_KEY/' "$file"
+compose up -d
+health
+[[ ! -e data/account.key ]]
+cmp original compose.full.yaml.data/account.key
+compose down
+file=
+reject() {
+    if timeout 8 podman run --rm --userns=keep-id:uid=1000,gid=1000 --network none -v "$tmp/data:/var/lib/uu-linux-hybrid" "$UU_CONTAINER_IMAGE" >log 2>&1; then exit 1; fi
+    grep -q "$1" log
+}
+mkdir -p data/state
+touch data/state/account.file.cred
+reject 原密钥
+[[ ! -e data/account.key ]]
+touch data/account.key
+reject 32
+[[ ! -s data/account.key ]]
+cp original data/account.key
+chmod 644 data/account.key
+reject 0600
+cmp original data/account.key
+echo 'PASS'

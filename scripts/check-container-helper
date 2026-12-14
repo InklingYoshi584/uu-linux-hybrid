@@ -1,0 +1,79 @@
+#!/bin/bash
+# All simulated system and user changes stay inside a disposable, offline container.
+set -euo pipefail
+image=${1:?请指定本地镜像}
+podman run --pull=never --rm --network=none "$image" helper export |
+podman run --pull=never --rm -i --network=none --user 0 --entrypoint bash "$image" -ec '
+cat >/tmp/installer
+cd /tmp
+test "$(head -1 installer)" = "#!/bin/bash"
+bash -n installer
+mkdir mocks
+export PATH=/tmp/mocks:$PATH HOME=/tmp/home
+cat >mocks/id <<EOF
+#!/bin/sh
+case "\$*" in
+  -u) echo "\${FAKE_UID:-1000}" ;;
+  "-u tester") echo 1000 ;;
+  "-Gn tester") xargs </tmp/groups ;;
+  *) exit 1 ;;
+esac
+EOF
+cat >mocks/sudo <<EOF
+#!/bin/sh
+test "\$(readlink /proc/self/fd/0)" = /dev/null || exit 3
+echo sudo >>/tmp/events
+test -z "\${CANCEL:-}" || exit 1
+export FAKE_UID=0 SUDO_USER=tester
+exec "\$@"
+EOF
+cat >mocks/systemctl <<EOF
+#!/bin/sh
+echo "\$*" >>/tmp/events
+EOF
+ln -s systemctl mocks/systemd-run
+ln -s systemctl mocks/systemd-sysusers
+echo "echo uu-linux-hybrid >>/tmp/groups" >mocks/usermod
+chmod +x mocks/*
+echo existing >/tmp/groups
+touch events
+reject() { if "$@" >/dev/null 2>&1; then echo "unexpected success $*" >&2; exit 1; fi; }
+head -c 10000 installer >short
+reject bash -s -- install <short
+sed "/^END_HELPER$/i # changed" installer >bad
+reject bash bad install
+sed "/^END_ARCHIVE$/i AAAA" installer >bad
+reject bash bad uninstall
+test ! -s events
+binary=/usr/local/libexec/uu-linux-hybrid-hostd
+reject env CANCEL=1 bash -s -- install <installer
+grep -qx sudo events
+test ! -e "$binary" && test ! -e "$HOME/.config" || exit 1
+package=/usr/lib/systemd/system/uu-linux-hybrid-host.socket
+mkdir -p /usr/lib/systemd/system /etc/systemd/system
+echo native >"$package"
+reject bash installer install
+reject bash installer uninstall
+grep -qx native "$package"
+rm "$package"
+bash -s -- install <installer
+cmp "$binary" /usr/local/share/uu-linux-hybrid/host/uu-linux-hybrid-hostd
+sha256sum -c /usr/local/lib/uu-linux-hybrid/host.sha256
+mkdir /run/uu-linux-hybrid-host-test
+touch /run/uu-linux-hybrid-host-test/lease
+reject bash installer install
+rm /run/uu-linux-hybrid-host-test/lease
+bash installer install
+test "$(grep -cx uu-linux-hybrid groups)" = 1
+grep -qx existing groups
+echo changed >>"$binary"
+reject bash installer uninstall
+cp /usr/local/share/uu-linux-hybrid/host/uu-linux-hybrid-hostd "$binary"
+bash -s -- uninstall <installer
+bash installer uninstall
+test ! -e "$binary"
+test ! -e "$HOME/.config/systemd/user/uu-linux-hybrid-host-relay.socket"
+grep -qx existing groups
+grep -qx uu-linux-hybrid groups
+echo PASS
+'

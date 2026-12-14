@@ -1,0 +1,5 @@
+services:
+  uulinux:
+    security_opt:
+      - seccomp=unconfined
+      - systempaths=unconfined

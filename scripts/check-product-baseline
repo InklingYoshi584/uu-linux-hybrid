@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Exercise the current HTTP contracts and idle SIGTERM in a throwaway profile."""
+
+import http.client
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def request(port, path, expected=200, *, method="GET", api_header=True):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    headers = {"x-uu-linux-hybrid": "1"} if api_header else {}
+    try:
+        connection.request(method, path, headers=headers)
+        response = connection.getresponse()
+        body = response.read()
+        if response.status != expected:
+            raise RuntimeError(f"{method} {path}: HTTP {response.status}, expected {expected}")
+        return json.loads(body) if response.getheader("Content-Type") == "application/json" else body
+    finally:
+        connection.close()
+
+
+def check(binary, root, *, broken):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("UU_")}
+    for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
+        env[f"XDG_{kind}_HOME"] = str(root / kind.lower())
+    config = root / "config/uulinux"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / "config.toml").write_text('listen = "127.0.0.1:1"\ncomponents_dir = "unused"\n')
+    components = root / "components"
+    components.mkdir(exist_ok=True)
+    if broken:
+        (components / "active").write_text("5263\n")
+
+    with socket.socket() as address:
+        address.bind(("127.0.0.1", 0))
+        port = address.getsockname()[1]
+    env.update(
+        UU_LISTEN=f"127.0.0.1:{port}",
+        UU_COMPONENTS_DIR=str(components),
+        UU_INSTALL_TEMP_DIR=str(root / "install"),
+        UU_CREDENTIAL_BACKEND="disabled",
+        UU_HOST_INGRESS="0",
+        UU_SMS_TEST="1",
+    )
+    with tempfile.TemporaryFile() as log:
+        process = subprocess.Popen([binary], cwd=config, env=env, stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 10
+            while True:
+                if process.poll() is not None:
+                    log.seek(0)
+                    raise RuntimeError(f"Backend exited during startup:\n{log.read().decode()}")
+                try:
+                    request(port, "/")
+                except ConnectionRefusedError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Backend did not open the test listener")
+                    time.sleep(0.05)
+                else:
+                    break
+            request(port, "/api/components", 403, api_header=False)
+            status = request(port, "/api/components")
+            assert status["build"] is None and status["managed"] and not status["updating"], status
+            assert bool(status["error"]) == broken, status
+            request(port, "/api/catalog", 503)
+            account = request(port, "/api/sms/status")
+            assert not account["authenticated"] and not account["restoring"], account
+            assert request(port, "/api/acceleration") is None
+            # Axum may answer before polling the graceful-shutdown future.
+            # Wait for SIGTERM to be registered before sending it.
+            deadline = time.monotonic() + 2
+            while True:
+                fields = dict(
+                    line.split(":", 1)
+                    for line in Path(f"/proc/{process.pid}/status").read_text().splitlines()
+                    if ":" in line
+                )
+                if int(fields["SigCgt"], 16) & (1 << (signal.SIGTERM - 1)):
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Backend did not register SIGTERM")
+                time.sleep(0.02)
+            process.terminate()
+            if process.wait(timeout=5) != 0:
+                raise RuntimeError(f"Idle SIGTERM returned {process.returncode}")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+if __name__ == "__main__":
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/uu-linux-hybrid").resolve()
+    with tempfile.TemporaryDirectory(prefix="uulinux-baseline-") as directory:
+        root = Path(directory)
+        check(binary, root, broken=False)
+        check(binary, root, broken=True)
+    print("通过：空目录、损坏活动版本、API 访问保护、配置覆盖和空闲 SIGTERM")

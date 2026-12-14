@@ -2,15 +2,15 @@
 
 uu-linux-hybrid 是非官方的网易 UU Linux 客户端原型，采用原生 Rust 控制端和独立的 Wine x86 引擎进程。Rust 提供网页、账号会话和启停管理，Wine 中的轻量加载器直接调用本机的官方网络 DLL。引擎异常退出时，网页和账号会话仍由 Rust 进程维持。首个加速验收目标是让测试浏览器通过官方引擎访问 Steam 社区。
 
-运行 `cargo run`，打开 [本地调试页](http://localhost:8787/#debug)。「运行离线自检」检查本机环境、隔离 TUN、本地凭据和两个官方引擎。每个引擎单独报告 DLL 装载、启停导出、冷态停止和合成 PCAP 帧读取。「检测路由桥接」可单独验证本地 HTTP 和 UDP 流量经 Linux TUN 和 Wine 路由引擎往返。Steam 社区直连需要手动触发。最近操作支持按类型和失败结果筛选，展开可查看发生时间、耗时和脱敏原因。网页保留本次运行的最近 80 条操作，服务运行在 systemd 下时可通过 `journalctl --user -u <服务名>` 查阅服务日志。
+从源码启动先运行 `npm --prefix web ci`，再运行 `cargo run`。打开 [本地网页](http://localhost:8787/)，首次启动可以安装官方组件。诊断页的「运行离线自检」检查本机环境、隔离 TUN、本地凭据和两个官方引擎。「检测路由桥接」可单独验证本地 HTTP 和 UDP 流量经 Linux TUN 和 Wine 路由引擎往返。Steam 社区直连需要手动触发。服务运行在 systemd 下时可通过 `journalctl --user -u <服务名>` 查阅日志。
 
 如果运行在远程主机，在浏览器所在电脑执行 `ssh -N -L 8787:127.0.0.1:8787 用户名@服务器地址`。保持 SSH 窗口打开，再访问本机 `http://localhost:8787/`。如果本机 8787 已占用，改用 `-L 18787:127.0.0.1:8787` 和 `http://localhost:18787/`。
 
-构建需要 Rust 和 `i686-w64-mingw32-gcc`。诊断需要支持 32 位 Windows 模块的 Wine、curl、timeout，以及可用的 Linux 用户和网络命名空间。目录读取需要带 legacy provider 的 OpenSSL 命令行工具。组件和运行目录默认使用 XDG 路径。从项目目录启动时，若尚无托管版本且存在 `../UU/5256`，仍可读取该开发样本。可用 `UU_ENGINE_DIR` 指定其他样本路径。5256 和 5263 的路由 DLL 均已通过离线转发验收。 [样本版本对照](RESEARCH.md#5263-样本对照)
+构建需要 Rust、Node.js 24 LTS 和 `i686-w64-mingw32-gcc`。Vue 页面由 Vite 构建后嵌入 Rust 二进制，运行时直接由 Rust 提供。诊断需要支持 32 位 Windows 模块的 Wine、curl、timeout，以及可用的 Linux 用户和网络命名空间。目录读取需要带 legacy provider 的 OpenSSL 命令行工具。组件和运行目录默认使用 XDG 路径。从项目目录启动时，若尚无托管版本且存在 `../UU/5256`，仍可读取该开发样本。可用 `UU_ENGINE_DIR` 指定其他样本路径。5256 和 5263 的路由 DLL 均已通过离线转发验收。 [样本版本对照](RESEARCH.md#5263-样本对照)
 
 5263 已验证网页短信登录、加密会话恢复，以及 Steam 社区经真实节点和宿主 TUN 取得证书有效的 HTTPS 200。停止后已确认 DNS、路由和临时网卡回滚。修正版的已有浏览器场景待复验。当前工作见[产品重构 TODO](docs/product-todo.md)。
 
-在概览或调试页选择「下载 / 更新客户端」。联网安装需要 curl、7z、32 位 Wine、timeout 和 Linux 用户及网络命名空间。程序检查官网下载入口，仅在有新构建时下载安装包。候选版通过离线检查后启用，现有会话继续使用启动时的版本。手工导入完整本地样本可运行 `cargo run --offline -- --install-components /绝对路径/5263`。现有路由适配依赖已验证的 DLL 布局，遇到布局未知的版本会保留当前构建。 [首装与更新验证](docs/verification.md#组件更新与版本固定)
+在首次启动页或「客户端组件」页选择「下载 / 更新客户端」。联网安装需要 curl、7z、32 位 Wine、timeout 和 Linux 用户及网络命名空间。程序检查官网下载入口，仅在有新构建时下载安装包。候选版通过离线检查后启用，现有会话继续使用启动时的版本。手工导入完整本地样本可运行 `cargo run --offline -- --install-components /绝对路径/5263`。现有路由适配依赖已验证的 DLL 布局，遇到布局未知的版本会保留当前构建。 [首装与更新验证](docs/verification.md#组件更新与版本固定)
 
 登录后打开游戏详情，页面自动查询智能匹配区服的节点。切换区服会刷新该区服，左侧「刷新节点」可重查当前区服。翻页和打开节点详情使用本次配置。点击节点可以查看字段并复制脱敏 JSON。运行 `cargo run --offline -- --check-engine-mode 4` 可离线核对已选模式 4 的引擎分支，模式 5 和 8 同样可查。自检会装载对应 DLL、解析启停导出、测试冷态停止并读取合成 PCAP。
 
@@ -34,8 +34,14 @@ uu-linux-hybrid 是非官方的网易 UU Linux 客户端原型，采用原生 Ru
 | `credential_path` | `UU_CREDENTIAL_PATH` | `$XDG_STATE_HOME/uulinux/account.cred`，文件后端默认用同目录的 `account.file.cred` |
 | `credential_backend` | `UU_CREDENTIAL_BACKEND` | `systemd`，也可用 `file` 或 `disabled` |
 | `credential_key_path` | `UU_CREDENTIAL_KEY_PATH` | `file` 后端需要独立密钥文件，由运行用户持有且仅该用户可访问。可用 `(umask 077 && openssl rand -out /path/to/key 32)` 生成 |
+| `web_password_file` | `UU_WEB_PASSWORD_FILE` | 回环监听可选，非回环监听必填。文件由运行用户持有且仅该用户可访问 |
+| `host_relay_socket` | `UU_HOST_RELAY_SOCKET` | 可选。rootless Podman 使用普通用户的 systemd 中继套接字 |
 
 托管目录包含 `active` 和各版本的 `manifest.json`。已安装组件受损时，可重新点击更新恢复同一个构建，正在使用的版本目录会保留。组件工作目录须由运行用户持有，并且禁止其他用户写入。清理缓存时保留托管目录与凭据目录。网页更新需要回环监听，远程管理可使用 SSH 转发。
+
+网页管理密码与网易登录独立。启用时，浏览器使用用户名 `admin`，密码取文件中的一行无空格 ASCII 字符。可用 `(umask 077 && openssl rand -hex 24 > /path/to/admin-password)` 创建。远程管理继续通过 SSH 转发，网页管理认证本身使用 HTTP Basic，凭据应通过加密连接传输。
+
+容器的安装、凭据迁移和停止方式见[容器部署](docs/container.md)。
 
 ### 启用宿主机接入
 

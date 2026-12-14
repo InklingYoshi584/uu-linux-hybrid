@@ -483,23 +483,59 @@ use std::{
 // Existing systemd installations use this socket path.
 const CONTROL_SOCKET: &str = "/run/uulinux-host/control.sock";
 
-fn socket_metadata() -> io::Result<fs::Metadata> {
-    use std::os::unix::fs::FileTypeExt;
+struct Endpoint<'a> {
+    path: &'a std::path::Path,
+    peer: u32,
+    relay: bool,
+}
 
-    let metadata = fs::symlink_metadata(CONTROL_SOCKET)?;
-    let directory = fs::symlink_metadata("/run/uulinux-host")?;
-    if !metadata.file_type().is_socket()
-        || metadata.mode() & 0o177 != 0
-        || !directory.is_dir()
-        || directory.uid() != 0
-        || directory.mode() & 0o022 != 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "宿主机授权套接字权限异常",
-        ));
+impl Endpoint<'static> {
+    fn configured() -> Self {
+        let relay = crate::config::get()
+            .ok()
+            .and_then(|settings| settings.host_relay_socket.as_deref());
+        match relay {
+            Some(path) => Self {
+                path,
+                peer: unsafe { libc::geteuid() },
+                relay: true,
+            },
+            None => Self {
+                path: std::path::Path::new(CONTROL_SOCKET),
+                peer: 0,
+                relay: false,
+            },
+        }
     }
-    Ok(metadata)
+}
+
+impl Endpoint<'_> {
+    fn validate(&self) -> io::Result<()> {
+        use std::os::unix::fs::FileTypeExt;
+
+        let metadata = fs::symlink_metadata(self.path)?;
+        let directory =
+            fs::symlink_metadata(self.path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let directory_mask = if self.relay { 0o077 } else { 0o022 };
+        if !metadata.file_type().is_socket()
+            || metadata.mode() & 0o177 != 0
+            || !directory.is_dir()
+            || directory.uid() != self.peer
+            || directory.mode() & directory_mask != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "宿主机授权套接字权限异常",
+            ));
+        }
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "宿主机辅助服务已授权给另一个 Linux 用户",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub fn check_authorization() -> io::Result<bool> {
@@ -507,13 +543,14 @@ pub fn check_authorization() -> io::Result<bool> {
     if mode.as_deref() == Ok("0") {
         return Ok(false);
     }
-    match socket_metadata() {
-        Ok(metadata) if metadata.uid() == unsafe { libc::geteuid() } => Ok(true),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "宿主机辅助服务已授权给另一个 Linux 用户",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound && mode.as_deref() != Ok("1") => {
+    let endpoint = Endpoint::configured();
+    match endpoint.validate() {
+        Ok(()) => Ok(true),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && mode.as_deref() != Ok("1")
+                && !endpoint.relay =>
+        {
             Ok(false)
         }
         Err(error) => Err(error),
@@ -521,13 +558,18 @@ pub fn check_authorization() -> io::Result<bool> {
 }
 
 pub fn enabled() -> bool {
-    use std::os::unix::fs::FileTypeExt;
     match std::env::var("UU_HOST_INGRESS").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => fs::symlink_metadata(CONTROL_SOCKET).is_ok_and(|metadata| {
-            metadata.file_type().is_socket() && metadata.uid() == unsafe { libc::geteuid() }
-        }),
+        _ => {
+            use std::os::unix::fs::FileTypeExt;
+
+            let endpoint = Endpoint::configured();
+            endpoint.relay
+                || fs::symlink_metadata(endpoint.path).is_ok_and(|metadata| {
+                    metadata.file_type().is_socket() && metadata.uid() == unsafe { libc::geteuid() }
+                })
+        }
     }
 }
 
@@ -542,10 +584,16 @@ impl HostHelper {
     pub fn start(pid: u32) -> io::Result<Self> {
         use std::os::unix::net::UnixStream;
 
-        socket_metadata().map_err(|error| {
+        let endpoint = Endpoint::configured();
+        endpoint.validate().map_err(|error| {
             io::Error::new(error.kind(), format!("需要启动宿主机辅助服务（{error}）"))
         })?;
-        Self::from_socket(UnixStream::connect(CONTROL_SOCKET)?, pid, None, 0)
+        Self::from_socket(
+            UnixStream::connect(endpoint.path)?,
+            pid,
+            None,
+            endpoint.peer,
+        )
     }
 
     fn from_socket(
@@ -1027,4 +1075,45 @@ fn report_stopped(state: Option<&Path>) -> io::Result<()> {
     // The controller may have already exited.
     let _ = writeln!(io::stdout().lock(), "host_stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    use std::os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    };
+
+    #[test]
+    fn relay_accepts_only_a_user_owned_private_socket_directory() {
+        let scratch = crate::components::test_scratch("relay-endpoint");
+        let path = scratch.0.join("control.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let endpoint = Endpoint {
+            path: &path,
+            peer: unsafe { libc::geteuid() },
+            relay: true,
+        };
+        assert!(endpoint.validate().is_ok());
+        fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(
+            endpoint.validate().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn an_unexpected_socket_peer_receives_no_worker_pid() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let different_user = unsafe { libc::geteuid() }.wrapping_add(1);
+        let result = HostHelper::from_socket(client, 1, None, different_user);
+        assert_eq!(
+            result.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+    }
 }

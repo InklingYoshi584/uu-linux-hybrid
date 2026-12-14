@@ -31,6 +31,8 @@ struct FileConfig {
     credential_path: Option<PathBuf>,
     credential_backend: Option<CredentialBackend>,
     credential_key_path: Option<PathBuf>,
+    web_password_file: Option<PathBuf>,
+    host_relay_socket: Option<PathBuf>,
 }
 
 pub struct Config {
@@ -48,6 +50,8 @@ pub struct Config {
     pub credential_path: PathBuf,
     pub credential_backend: CredentialBackend,
     pub credential_key_path: Option<PathBuf>,
+    pub web_password_file: Option<PathBuf>,
+    pub host_relay_socket: Option<PathBuf>,
 }
 
 pub fn get() -> io::Result<&'static Config> {
@@ -203,6 +207,8 @@ impl Config {
             )?,
             credential_backend,
             credential_key_path,
+            web_password_file: path("UU_WEB_PASSWORD_FILE", file.web_password_file),
+            host_relay_socket: path("UU_HOST_RELAY_SOCKET", file.host_relay_socket),
         })
     }
 }

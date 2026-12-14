@@ -12,6 +12,28 @@
 | Linux 接入能否释放资源 | `cargo run --offline -- --check-host-link` | 隔离网络内的 veth、路由及清理路径可用 |
 | Steam 社区能否透明访问 | `cargo run --offline -- --check-steam-host-ingress` | **在线**。复用已保存账号，在测试网络检查已有浏览器的 DNS、TLS、引擎回包及停止回滚 |
 
+产品化的容器、网页状态和停机检查见 [Phase 0 回归基线](phase-0.md#可重复回归)。
+
+## Phase 1B 网页验收
+
+在仓库根目录运行。Playwright 默认使用自己安装的 Chromium，也可以通过 `PLAYWRIGHT_CHROMIUM_PATH` 指定本机 Chromium。
+
+```sh
+npm --prefix web ci
+npm --prefix web run typecheck
+npm --prefix web exec -- playwright install chromium
+npm --prefix web test
+cargo test --locked --offline
+```
+
+浏览器夹具覆盖首装失败重试、匿名搜索、手机号登录、区服和节点、加速启停、更新期间停止、密钥恢复和已失效会话。桌面浅色与手机深色截图由测试写到 `web/test-results`。
+
+游戏详情的进度按启动请求、路由会话登记和引擎就绪三个节点切换。夹具分别卡住授权应答和引擎就绪，验证页面显示 `1/3`、`2/3` 和 `3/3`，并核对仅宿主接入成功时才显示「已加速」。
+
+实际验收使用构建 5263。Podman 运行镜像通过新版嵌入网页从空卷下载安装。随后用同一套页面和组件在原生 Rust 服务复用已加密的账号，从游戏库通过网页启动 Steam 商店加速。Steam 社区探针完成证书校验，返回 HTTPS 200，回注 49 个 IP 包。加速期间向主进程发送 SIGTERM，SSE 正常关闭，辅助服务确认清理 DNS 分流、策略路由和虚拟网卡。停止前后的宿主规则和解析配置一致。
+
+另用独立本地实例验证管理账号密码、嵌入式资源、跨源拒绝及打开 SSE 时的优雅停机。Podman 镜像在构建阶段运行 Node.js，运行阶段由 Rust 直接提供网页。
+
 ## 无桌面首装
 
 以普通用户从仓库根目录运行。实验需要 32 位 Wine、curl、7z、Python 3 和允许用户创建隔离网络命名空间的 Linux 环境。目标目录须尚未创建。建议在仓库忽略的 `.uulinux` 下保存组件。

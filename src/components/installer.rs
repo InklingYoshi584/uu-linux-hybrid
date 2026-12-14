@@ -44,13 +44,20 @@ impl Release {
         })
     }
 
-    pub fn extract(&self, destination: &Path, work: &WorkDirs) -> io::Result<()> {
+    pub fn extract(
+        &self,
+        destination: &Path,
+        work: &WorkDirs,
+        stage: impl Fn(&'static str),
+    ) -> io::Result<()> {
         let settings = config::get()?;
+        stage("下载官方安装包");
         let cache = Scratch::new(&work.cache, "download")?;
         let package = cache.0.join("setup.exe");
         fetch(&self.url, &package, "300000000")?;
         check_pe(&package)?;
 
+        stage("运行隔离 Wine 安装");
         let staging = Scratch::new(&work.temp, "install")?;
         let prefix = staging.0.join("prefix");
         let status = Command::new("timeout")

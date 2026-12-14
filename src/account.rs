@@ -169,6 +169,15 @@ impl LoginState {
             Ok(restored) => restored,
             Err(error) => {
                 session_check(op, started, Outcome::Failed, &error.reason);
+                if matches!(error.recovery, RestoreRecovery::SignIn) {
+                    let notice = format!("{}请使用短信登录。", error.reason);
+                    self.account = None;
+                    self.membership = None;
+                    self.persisted = false;
+                    self.can_retry_restore = false;
+                    self.notice = Some(notice.clone());
+                    return Err((StatusCode::UNAUTHORIZED, notice));
+                }
                 return Err((StatusCode::BAD_GATEWAY, error.reason));
             }
         };
@@ -345,6 +354,7 @@ struct RestoreFailure {
 
 enum RestoreRecovery {
     Retry,
+    LocalCredential,
     CloseOtherClient,
     SignIn,
 }
@@ -413,7 +423,7 @@ fn start_restore(
         let restored = store
             .load()
             .map_err(|error| RestoreFailure {
-                recovery: RestoreRecovery::Retry,
+                recovery: RestoreRecovery::LocalCredential,
                 reason: format!("读取或解密保存的会话失败（{}）。", error_detail(&error)),
             })
             .and_then(|mut account| {
@@ -444,6 +454,9 @@ fn start_restore(
                 state.can_retry_restore = !matches!(recovery, RestoreRecovery::SignIn);
                 state.notice = Some(match recovery {
                     RestoreRecovery::Retry => "暂时无法恢复登录，可稍后重试或使用短信登录。".into(),
+                    RestoreRecovery::LocalCredential => format!(
+                        "{reason}请检查本地凭据文件和加密密钥后重试。容器迁移时需挂载原密钥。"
+                    ),
                     RestoreRecovery::CloseOtherClient => reason.clone(),
                     RestoreRecovery::SignIn => format!("{reason}请使用短信登录。"),
                 });

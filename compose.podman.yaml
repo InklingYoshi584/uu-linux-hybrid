@@ -1,0 +1,4 @@
+services:
+  uulinux:
+    security_opt:
+      - unmask=/proc/sys

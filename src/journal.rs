@@ -11,7 +11,7 @@ const MAX_OPERATIONS: usize = 80;
 const MAX_STEPS: usize = 64;
 
 #[derive(Clone, Default)]
-pub struct Journal(Arc<Mutex<History>>);
+pub struct Journal(Arc<Mutex<History>>, tokio::sync::watch::Sender<u64>);
 
 #[derive(Default)]
 struct History {
@@ -117,6 +117,15 @@ pub struct Snapshot {
 }
 
 impl Journal {
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.1.subscribe()
+    }
+
+    fn notify(&self) {
+        self.1
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let history = self.0.lock().unwrap();
         Snapshot {
@@ -169,6 +178,7 @@ impl Journal {
             steps: Vec::new(),
         });
         drop(history);
+        self.notify();
         event!(target: "uu_linux_hybrid::operations", Level::INFO, operation_id = id, source, category, operation = name, "开始");
         Operation {
             journal: self.clone(),
@@ -193,6 +203,7 @@ impl Operation {
             .is_none_or(|record| record.push_step(step.clone(), elapsed));
         drop(history);
         if first {
+            self.journal.notify();
             self.emit(&step);
         }
     }
@@ -223,6 +234,7 @@ impl Operation {
             stages.collect()
         };
         drop(history);
+        self.journal.notify();
         for step in &events {
             self.emit(step);
         }
@@ -290,6 +302,7 @@ impl Operation {
             record.summary = summary.clone();
         }
         drop(history);
+        self.journal.notify();
         let id = self.id;
         let operation = self.name;
         let source = self.source;

@@ -1,0 +1,30 @@
+services:
+  uulinux:
+    build: .
+    image: ${UU_CONTAINER_IMAGE:-localhost/uu-linux-hybrid:local}
+    network_mode: host
+    pid: host
+    userns_mode: ${UU_CONTAINER_USERNS:-host}
+    user: "${UU_CONTAINER_UID:?设置为宿主授权用户的 UID}:${UU_CONTAINER_GID:?设置为宿主用户的 GID}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      UU_LISTEN: "127.0.0.1:${UU_CONTAINER_PORT:-8787}"
+      UU_HOST_INGRESS: "${UU_CONTAINER_HOST_INGRESS:-1}"
+    volumes:
+      - ${UU_CONTAINER_DATA:-./.uulinux/container}/config:/etc/uulinux:ro
+      - ${UU_CONTAINER_DATA:-./.uulinux/container}/data:/var/lib/uulinux
+      - ${UU_CONTAINER_DATA:-./.uulinux/container}/cache:/var/cache/uulinux
+      - ${UU_CONTAINER_DATA:-./.uulinux/container}/runtime:/run/uulinux
+      - ${UU_CONTAINER_KEY:-./.uulinux/container/account.key}:/run/secrets/uulinux-key:ro
+      - /etc/machine-id:/etc/machine-id:ro
+      - /run/uulinux-host:/run/uulinux-host:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl --noproxy '*' -fsS -o /dev/null -H 'x-uu-linux-hybrid: 1' http://$$UU_LISTEN/api/components"]
+      interval: 15s
+      timeout: 3s
+    stop_grace_period: 8m

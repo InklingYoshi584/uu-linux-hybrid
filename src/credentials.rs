@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn portable_credentials_survive_reopen_and_require_the_original_key() {
         let root = crate::components::test_scratch("credentials");
-        let path = root.0.join("account.cred");
+        let source = root.0.join("account.cred");
         let key = root.0.join("key");
         let credential = serde_json::from_value(
             serde_json::json!({"phone":"10000000000", "token":"fixture-token"}),
@@ -191,15 +191,21 @@ mod tests {
         file.write_all(&[0x14; 32]).unwrap();
         drop(file);
         Store {
-            path: path.clone(),
+            path: source.clone(),
             key: Some(key.clone()),
         }
         .save(&credential)
         .unwrap();
 
+        let migrated = crate::components::test_scratch("migrated-state");
+        let migrated_secret = crate::components::test_scratch("migrated-secret");
+        let path = migrated.0.join("account.cred");
+        let copied_key = migrated_secret.0.join("key");
+        fs::copy(&source, &path).unwrap();
+        fs::copy(&key, &copied_key).unwrap();
         let reopened = Store {
             path: path.clone(),
-            key: Some(key.clone()),
+            key: Some(copied_key.clone()),
         };
         let ciphertext = fs::read(&path).unwrap();
         assert!(
@@ -209,14 +215,19 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(reopened.load().unwrap()).unwrap(),
-            serde_json::to_value(credential).unwrap()
+            serde_json::to_value(&credential).unwrap()
         );
-        fs::write(&key, [0x41; 32]).unwrap();
+        fs::write(&copied_key, [0x41; 32]).unwrap();
         assert!(reopened.load().is_err());
         assert_eq!(fs::read(&path).unwrap(), ciphertext);
-        fs::remove_file(&key).unwrap();
+        fs::remove_file(&copied_key).unwrap();
         assert!(reopened.load().is_err());
         assert_eq!(fs::read(&path).unwrap(), ciphertext);
+        fs::copy(&key, &copied_key).unwrap();
+        assert_eq!(
+            serde_json::to_value(reopened.load().unwrap()).unwrap(),
+            serde_json::to_value(&credential).unwrap()
+        );
     }
 
     #[test]

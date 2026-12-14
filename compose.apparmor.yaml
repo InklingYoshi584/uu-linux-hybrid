@@ -1,0 +1,4 @@
+services:
+  uulinux:
+    security_opt:
+      - apparmor=unconfined

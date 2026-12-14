@@ -24,6 +24,7 @@ pub struct EngineRun {
 
 #[derive(Default)]
 struct Slot {
+    shutting_down: bool,
     last_id: u64,
     active: Option<Activity>,
     checks: Option<SyncSender<CheckRequest>>,
@@ -69,7 +70,8 @@ pub struct Guard {
 
 impl EngineRun {
     pub fn try_start(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        self.start.clone().try_lock_owned().ok()
+        let start = self.start.clone().try_lock_owned().ok()?;
+        (!self.slot.lock().unwrap().shutting_down).then_some(start)
     }
 
     pub fn begin(
@@ -82,7 +84,7 @@ impl EngineRun {
         component_build: i32,
     ) -> Option<Guard> {
         let mut slot = self.slot.lock().unwrap();
-        if slot.active.is_some() {
+        if slot.active.is_some() || slot.shutting_down {
             return None;
         }
         slot.last_id += 1;
@@ -138,6 +140,15 @@ impl EngineRun {
             .try_send(CheckRequest { host, reply })
             .map_err(|_| "路由会话正在处理检测。")?;
         Ok(result)
+    }
+
+    pub fn shutdown(&self) {
+        let mut slot = self.slot.lock().unwrap();
+        slot.shutting_down = true;
+        if let Some(active) = &mut slot.active {
+            active.cancel.store(true, Ordering::Release);
+            active.stopping = true;
+        }
     }
 
     pub fn stop_current(&self) {
@@ -308,6 +319,24 @@ mod tests {
         assert!(run.activity().is_none());
         drop(pending);
         assert!(run.try_start().is_some());
+    }
+
+    #[test]
+    fn shutdown_cancels_active_session_and_rejects_late_commit() {
+        let run = EngineRun::default();
+        let active = run
+            .begin("first".into(), "First".into(), "Node".into(), 0, 1, 5263)
+            .unwrap();
+        let pending = run.try_start().unwrap();
+        run.shutdown();
+        assert!(active.cancel_flag().load(Ordering::Acquire));
+        drop(active);
+        assert!(
+            run.begin("late".into(), "Late".into(), "Node".into(), 0, 2, 5263)
+                .is_none()
+        );
+        drop(pending);
+        assert!(run.try_start().is_none());
     }
 
     #[test]

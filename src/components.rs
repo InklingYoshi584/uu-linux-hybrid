@@ -18,7 +18,7 @@ use uu_linux_hybrid::acceleration::Engine;
 use crate::{
     catalog, config,
     diagnostics::catalog_check,
-    journal::{Journal, Outcome},
+    journal::{Journal, Operation, Outcome, Step},
     wine,
 };
 
@@ -74,6 +74,7 @@ type UpdateReply = Result<UpdateResult, String>;
 
 #[derive(Default)]
 struct Update {
+    stage: Option<&'static str>,
     running: Option<watch::Receiver<Option<UpdateReply>>>,
     recent: Option<(Instant, UpdateResult)>,
 }
@@ -314,14 +315,21 @@ impl Components {
         })
     }
 
-    fn official_update(&self) -> io::Result<UpdateResult> {
+    fn official_update(&self, op: &Operation) -> io::Result<UpdateResult> {
+        let stage = |name| {
+            lock(&self.update).stage = Some(name);
+            op.step(Step::new(name, Outcome::Running, ""));
+        };
         self.with_update_lock(|| {
             let work = self.work_dirs()?;
             let release = installer::Release::discover(&work.cache)?;
             self.install(
                 release.build,
-                |target| release.extract(target, &work),
-                |path| validate_engines(path, &work.temp, release.build),
+                |target| release.extract(target, &work, &stage),
+                |path| {
+                    stage("校验目录与网络引擎");
+                    validate_engines(path, &work.temp, release.build)
+                },
             )
         })
     }
@@ -359,6 +367,7 @@ impl Components {
             } else {
                 let (sender, receiver) = watch::channel(None);
                 state.running = Some(receiver.clone());
+                state.stage = Some("检查官方版本");
                 let update = self.update.clone();
                 tokio::spawn(async move {
                     let result = tokio::task::spawn_blocking(work)
@@ -368,6 +377,7 @@ impl Components {
                     state.recent = result.as_ref().ok().map(|result| (Instant::now(), *result));
                     sender.send_replace(Some(result));
                     state.running = None;
+                    state.stage = None;
                 });
                 receiver
             }
@@ -390,6 +400,8 @@ struct Status {
     error: Option<String>,
     managed: bool,
     updating: bool,
+    catalog_ready: bool,
+    update_stage: Option<&'static str>,
 }
 
 pub fn routes(components: Components, journal: Journal, writable: bool) -> Router {
@@ -401,15 +413,19 @@ pub fn routes(components: Components, journal: Journal, writable: bool) -> Route
 async fn status(
     State((components, _, writable)): State<(Components, Journal, bool)>,
 ) -> Json<Status> {
-    let (build, error) = match components.current() {
-        Ok(component) => (component.map(|component| component.build), None),
-        Err(error) => (None, Some(error.to_string())),
+    let (build, error, catalog_ready) = match components.current() {
+        Ok(Some(component)) => (Some(component.build), None, component.catalog.is_some()),
+        Ok(None) => (None, None, false),
+        Err(error) => (None, Some(error.to_string()), false),
     };
+    let update = lock(&components.update);
     Json(Status {
         build,
         error,
         managed: writable && components.override_dir.is_none(),
-        updating: lock(&components.update).running.is_some(),
+        updating: update.running.is_some(),
+        catalog_ready,
+        update_stage: update.stage,
     })
 }
 
@@ -426,7 +442,7 @@ async fn update(
     components
         .update_with(move || {
             let op = journal.begin("网页", "组件", "检查官方组件更新");
-            let result = worker.official_update().map_err(|err| err.to_string());
+            let result = worker.official_update(&op).map_err(|err| err.to_string());
             if result.as_ref().is_ok_and(|result| result.changed) {
                 let started = Instant::now();
                 op.check("catalog", started, catalog_check(&worker.current()), vec![]);

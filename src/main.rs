@@ -45,6 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let journal = Journal::default();
     let startup = journal.begin("服务", "启动与配置", "启动控制端");
     let settings = config::get()?;
+    let access = web::Access::new(settings.lan_test, settings.web_password_file.as_deref())?;
     let components = components::Components::configured()?;
     let address = settings.listen;
     let sms_test = settings.sms_test;
@@ -119,24 +120,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         Router::new()
     };
-    let app = web::routes()
-        .merge(diagnostics::routes(
-            components.clone(),
-            journal.clone(),
-            sms_test,
-        ))
-        .merge(components::routes(
-            components,
-            journal.clone(),
-            !settings.lan_test,
-        ))
-        .merge(catalog)
-        .merge(account)
-        .merge(qr::routes(journal))
-        .layer(middleware::from_fn_with_state(
-            settings.lan_test,
-            web::local_only,
-        ));
+    let (shutdown_flag, shutting_down) = tokio::sync::watch::channel(false);
+    let app = web::routes(web::Service {
+        account_enabled: sms_test,
+        management_auth: access.password_required(),
+        journal: journal.clone(),
+        shutting_down,
+    })
+    .merge(diagnostics::routes(
+        components.clone(),
+        journal.clone(),
+        sms_test,
+    ))
+    .merge(components::routes(
+        components,
+        journal.clone(),
+        !settings.lan_test,
+    ))
+    .merge(catalog)
+    .merge(account)
+    .merge(qr::routes(journal))
+    .layer(middleware::from_fn_with_state(access, web::local_only));
 
     if environment_ready && catalog_ready {
         startup.finish(Outcome::Passed, "控制端已就绪。");
@@ -148,10 +152,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
-            shutdown_run.stop_current();
+            shutdown_run.shutdown();
+            shutdown_flag.send_replace(true);
         })
         .await?;
-    run.stop_current();
+    run.shutdown();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
     while run.activity().is_some() && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(75)).await;

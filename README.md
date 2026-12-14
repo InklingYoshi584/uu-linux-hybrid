@@ -8,7 +8,7 @@ Rust 控制端按 Windows 客户端的流程与网易服务交互，Wine 直接�
 
 推荐使用 **Rootless Podman Compose**。镜像包含网页、Rust 控制端、Wine 和宿主辅助程序。无需在电脑上安装开发工具或 Wine。
 
-> GHCR 镜像尚未发布。下面是发布后的安装方式。现在试用请看[手动构建安装](docs/manual-install.md)。
+> 每次推送到 `main` 并通过测试后，工作流会更新 `latest`。首次公开发布前请看[手动构建安装](docs/manual-install.md)。
 
 ### 1. 获取镜像
 
@@ -84,7 +84,7 @@ services:
 | --- | --- | --- |
 | `UU_CONTAINER_PORT` | `8787` | 本机网页端口 |
 | `UU_CONTAINER_DATA` | `./data` | 专用数据目录，保存组件、登录密文和密钥。启动时权限设为 `0700` |
-| `UU_CONTAINER_IMAGE` | GHCR 的 `latest` | 可指定镜像版本 |
+| `UU_CONTAINER_IMAGE` | GHCR 的 `latest` | 可改用本地镜像或固定镜像摘要 |
 
 例如，想换用 8788 端口，可在安装目录的 `.env` 文件中写入 `UU_CONTAINER_PORT=8788`，再运行 `podman-compose up -d`。
 

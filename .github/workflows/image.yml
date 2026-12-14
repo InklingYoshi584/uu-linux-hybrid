@@ -3,7 +3,11 @@ name: Container image
 on:
   workflow_dispatch:
   push:
-    tags: ['v*']
+    branches: [main]
+
+concurrency:
+  group: image-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -16,35 +20,21 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE: ghcr.io/scarecrow928/uu-linux-hybrid
+      IMAGE: ghcr.io/scarecrow928/uu-linux-hybrid:latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-
-      - name: Select release tags
-        if: github.event_name == 'push'
-        shell: bash
-        run: |
-          version=$GITHUB_REF_NAME
-          number='(0|[1-9][0-9]*)'
-          stable="^v$number\.$number\.$number"
-          if [[ $version =~ ${stable}$ ]]; then
-            echo 'LATEST=true' >> "$GITHUB_ENV"
-          elif [[ ! $version =~ ${stable}-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$ ]]; then
-            echo 'Expected vX.Y.Z or vX.Y.Z-prerelease' >&2
-            exit 1
-          fi
 
       - name: Build linux/amd64
         run: |
           docker build --platform linux/amd64 \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            -t "$IMAGE:sha-$GITHUB_SHA" .
+            -t "$IMAGE" .
 
       - name: Smoke test without network access
-        run: scripts/check-image "$IMAGE:sha-$GITHUB_SHA"
+        run: scripts/check-image "$IMAGE"
 
       - name: Publish tested image
         if: github.event_name == 'push'
@@ -54,13 +44,5 @@ jobs:
         run: |
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           trap 'docker logout ghcr.io' EXIT
-          source="$IMAGE:sha-$GITHUB_SHA"
-          docker push "$source"
-          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$source")
-          echo "$digest" >> "$GITHUB_STEP_SUMMARY"
-          tags=("$GITHUB_REF_NAME")
-          if [[ ${LATEST:-} == true ]]; then tags+=(latest); fi
-          for tag in "${tags[@]}"; do
-            docker tag "$source" "$IMAGE:$tag"
-            docker push "$IMAGE:$tag"
-          done
+          docker push "$IMAGE"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"

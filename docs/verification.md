@@ -34,17 +34,14 @@ podman build --platform linux/amd64 -t localhost/uu-linux-hybrid:check .
 CONTAINER_ENGINE=podman scripts/check-image localhost/uu-linux-hybrid:check
 ```
 
-1. 工作流进入默认分支后，在 Actions 的 Container image 中手动运行，核对目标提交。手动运行只构建和测试。检查包含架构、默认入口、本地健康检查、安装器载荷、Compose 文件和已知网易组件文件名。Wine 自带的系统 DLL 属于运行依赖。
-2. 手动验证通过并获发布授权后，为同一提交推送版本标签。稳定版如 `v0.1.0` 发布版本、`sha-完整提交号` 和 `latest`。预发布版如 `v0.1.0-rc.1` 只发布版本和 SHA。工作流使用内置 GITHUB_TOKEN，权限为 contents 只读、packages 可写。
-3. 首次发布后在 GitHub Packages 核对包归属、关联仓库和可见性。若包仍为私有，取得授权后再公开。在未登录 GHCR 的干净环境执行下列命令，将三个摘要与 Actions 运行摘要核对。预发布版跳过 latest。确认匿名拉取成功后再更新 README 发布提示。
+推送到 `main` 后自动构建，冒烟测试通过后只发布 `ghcr.io/scarecrow928/uu-linux-hybrid:latest`。连续推送会取消较早的运行。Actions 中的手动运行只构建和测试。检查包含架构、默认入口、本地健康检查、安装器载荷、Compose 文件和已知网易组件文件名。Wine 自带的系统 DLL 属于运行依赖。
+
+工作流使用内置 GITHUB_TOKEN，权限为 contents 只读、packages 可写。首次发布后，在 GitHub Packages 核对包归属、关联仓库和可见性。若包仍为私有，取得授权后再公开。在未登录 GHCR 的干净环境执行下列命令，核对镜像摘要和对应 Actions 运行的提交号。确认匿名拉取成功后再更新 README 发布提示。
 
 ```sh
-image=ghcr.io/scarecrow928/uu-linux-hybrid
-version=v0.1.0
-for tag in "$version" "sha-$(git rev-parse "$version^{commit}")" latest; do
-  podman pull "$image:$tag" || break
-  podman image inspect --format '{{.Digest}}' "$image:$tag"
-done
+image=ghcr.io/scarecrow928/uu-linux-hybrid:latest
+podman pull "$image" &&
+podman image inspect --format '{{.Digest}} {{index .Labels "org.opencontainers.image.revision"}}' "$image"
 ```
 
 ## Compose

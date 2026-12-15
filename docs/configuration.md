@@ -7,7 +7,7 @@
 | TOML 项 | 环境变量 | 默认 |
 | --- | --- | --- |
 | `listen` | `UU_LISTEN`，`UU_LOCAL_PORT` 可覆盖端口 | `127.0.0.1:8787` |
-| `sms_login` | `UU_SMS_LOGIN`，取值 `0` 或 `1` | 原生默认关闭，容器默认启用。需要回环监听 |
+| `sms_login` | `UU_SMS_LOGIN`，取值 `0` 或 `1` | 直接运行二进制时默认关闭，随附的 systemd 用户服务和容器默认开启。仅限回环监听 |
 | `components_dir` | `UU_COMPONENTS_DIR` | `$XDG_DATA_HOME/uu-linux-hybrid/components` |
 | `wine_runtime_dir` | `UU_WINE_RUNTIME_DIR` | `$XDG_DATA_HOME/uu-linux-hybrid/wine`，各引擎的运行 prefix 位于其下 |
 | `cache_dir` | `UU_CACHE_DIR` | `$XDG_CACHE_HOME/uu-linux-hybrid` |
@@ -16,8 +16,9 @@
 | `engine_dir`、`engine_build` | `UU_ENGINE_DIR`、`UU_ENGINE_BUILD` | 托管组件。手动目录优先从清单取得构建号 |
 | `credential_path` | `UU_CREDENTIAL_PATH` | `$XDG_STATE_HOME/uu-linux-hybrid/account.cred`，文件后端默认用同目录的 `account.file.cred` |
 | `credential_backend` | `UU_CREDENTIAL_BACKEND` | `systemd`，也可用 `file` 或 `disabled` |
-| `credential_key_path` | `UU_CREDENTIAL_KEY_PATH` | `file` 后端需要独立密钥文件，由运行用户持有且仅该用户可访问。可用 `(umask 077 && openssl rand -out /path/to/key 32)` 生成 |
+| `credential_key_path` | `UU_CREDENTIAL_KEY_PATH` | `file` 后端需要独立密钥文件，由运行用户持有且仅该用户可访问。可用 `(umask 077; set -C; openssl rand 32 > /path/to/key)` 生成 |
 | `web_password_file` | `UU_WEB_PASSWORD_FILE` | 回环监听可选，非回环监听必填。文件由运行用户持有且仅该用户可访问 |
+| 仅环境变量 | `UU_HOST_INGRESS` | 原生自动检测，`1` 要求宿主接入，`0` 仅使用隔离网络。容器默认 `1` |
 | 仅环境变量 | `UU_HOST_GID` | 直连宿主服务的容器指定宿主授权组 GID。原生默认按 `uu-linux-hybrid` 组名查询 |
 | `host_relay_socket` | `UU_HOST_RELAY_SOCKET` | 可选。rootless Podman 使用普通用户的 systemd 中继套接字 |
 

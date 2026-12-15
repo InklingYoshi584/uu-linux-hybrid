@@ -1,58 +1,87 @@
-# uu-linux-hybrid
+# UU Linux Hybrid
 
-网易 UU 加速器目前没有 Linux 版。uu-linux-hybrid 是一个第三方 Linux 客户端，可以在浏览器里登录网易账号、选择游戏和管理加速。
 
-Rust 控制端按 Windows 客户端的流程与网易服务交互，Wine 直接运行官方网络协议库。首次安装和更新时，客户端从网易官网下载安装包，提取并校验所需组件。项目镜像不包含网易二进制文件。
+## 叠甲
+
+本项目是网易 UU 加速器的非官方 Linux 移植。 设计原则之一是兼容Windows 官方客户端行为，复用官方加速引擎，遵循原有账号、会员及加速授权机制。
+
+本项目与网易及网易 UU 加速器官方无关联，不随软件分发官方闭源组件。用户需在管理面板手动下载更新客户端，仅与UU官网交互。
+
+如果本项目涉及侵权或其他法律问题可直接 email 作者，包括必要时删除相关内容或停止项目维护。
+
+## 为什么叫 hybrid
+
+项目采用混合架构，而非通过 Wine 或 VM 运行完整的 Windows 客户端。
+
+-   **Rust**：原生 Linux 控制端，负责账号、游戏列表、节点选择及会话管理。
+
+-   **Vue**：轻量 Web UI，无需桌面环境。
+
+-   **Wine**：在独立进程中运行官方加速引擎dll。
+
+-   **Linux Network Helper**：负责宿主机网络接入、DNS 分流、路由管理及退出清理。
+
+
+![UU Linux Hybrid 架构图](docs/images/uu-linux-hybrid-arch.png)
 
 ## 安装
 
-推荐使用 **Rootless Podman Compose**。镜像包含网页、Rust 控制端、Wine 和宿主辅助程序。无需在电脑上安装开发工具或 Wine。
+###  容器（推荐）
 
-> 每次推送到 `main` 并通过测试后，工作流会更新 `latest`。首次公开发布前请看[手动构建安装](docs/manual-install.md)。
+比较省力的方式，无需担心distro自带包兼容性问题。以下以 Rootless Podman + podman-compose 为例。[Docker（实验性）](docs/container.md#其他运行方式)。
 
-### 1. 获取镜像
+#### Step 1
 
-在运行 Steam 的 Linux 账号下操作。需要 x86_64 Linux、glibc、systemd、Podman、podman-compose、iproute2 和 nftables。安装器还需要 Bash、sudo、GNU coreutils、tar 和 gzip。
-
-```sh
-image=ghcr.io/scarecrow928/uu-linux-hybrid:latest
-mkdir -m 700 ~/uu-linux-hybrid && cd ~/uu-linux-hybrid &&
-podman pull "$image" &&
-cid=$(podman create "$image") &&
-podman cp "$cid":/opt/uu-linux-hybrid/. . &&
-podman rm "$cid"
+拉取镜像
+```bash
+podman pull ghcr.io/scarecrow928/uu-linux-hybrid:latest
 ```
 
-这一步只下载镜像并取出安装文件，不启动服务。目录里已有[推荐配置](compose.yaml)和[完整配置](compose.full.yaml)，默认无需编辑。
+#### Step 2
 
-### 2. 安装宿主辅助服务
+安装hostd主机辅助服务。辅助服务用于创建虚拟网卡和路由，由`systemd`管理。
+```bash
+# install
+podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash -s -- install
 
-Steam 和浏览器运行在宿主机上。普通容器只能管理自己的网络，无法替这些应用设置 DNS 和路由。因此需要一个由 systemd 按需启动的辅助服务。
-
-安装脚本通过 sudo 安装独立的网络辅助程序和 systemd 单元，创建 `uu-linux-hybrid` 系统组，并将当前用户加入该组。组成员可以请求为自己的应用接入加速。Rootless Podman 通过当前用户的 systemd 中继发送请求。[安装脚本](packaging/helper) · [辅助程序](crates/hostd/src/main.rs)
-
-```sh
-podman run --rm "$image" helper export | bash -s -- install
 ```
 
-只使用可信镜像。也可以[先保存并审阅安装器](docs/container.md#安装和卸载的范围)。首次加入组后，请注销该用户的所有会话并重新登录，再启动容器。若用户服务仍未取得权限，可重启系统。
+<details>
+<summary>卸载 hostd</summary>
 
-加速时，辅助服务创建临时网卡，为授权用户设置 DNS 分流和路由。停止加速后清理这些规则。网页、账号登录和 Wine 都以普通用户运行。重装会中断正在进行的加速。
+先停止加速，执行 `podman-compose down` 后再卸载。
 
-### 3. 启动容器
-
-```sh
-cd ~/uu-linux-hybrid
-podman-compose up -d
+```bash
+# uninstall
+podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash -s -- uninstall
 ```
 
-首次启动自动创建私有目录 `data/` 和登录密钥。更新或重建容器时保留这个目录。
+</details>
 
-打开 [本机控制页](http://127.0.0.1:8787/)，点「下载 / 更新客户端」。完成后用手机验证码登录，搜索「Steam商店」，点「自动加速」。在概览或游戏详情页可以停止加速。
+安装时会用到 sudo，并将当前用户加入 `uu-linux-hybrid` 组。首次安装后记得注销再登录。
 
-## 配置
+<details>
+<summary>具体装了哪些文件？</summary>
 
-以下是镜像自带的 [compose.yaml](compose.yaml)，可以直接使用。
+```text
+/usr/local/libexec/uu-linux-hybrid-hostd
+/usr/local/lib/uu-linux-hybrid/host.sha256
+/usr/local/lib/sysusers.d/uu-linux-hybrid.conf
+/etc/systemd/system/uu-linux-hybrid-host.socket
+/etc/systemd/system/uu-linux-hybrid-host@.service
+~/.config/systemd/user/uu-linux-hybrid-host-relay.socket
+~/.config/systemd/user/uu-linux-hybrid-host-relay.service
+```
+
+最后两个是 Rootless Podman 用的用户中继。如果设置了 `XDG_CONFIG_HOME`，就用它代替 `~/.config`。
+
+[安装脚本](packaging/helper) · [权限和卸载说明](docs/container.md#安装和卸载的范围)
+
+</details>
+
+#### Step 3
+
+推荐以 compose 方式启动容器。 [compose.yaml](compose.yaml)。
 
 ```yaml
 x-podman:
@@ -80,32 +109,126 @@ services:
     stop_grace_period: 30s
 ```
 
-| 选项 | 默认值 | 用途 |
-| --- | --- | --- |
-| `UU_CONTAINER_PORT` | `8787` | 本机网页端口 |
-| `UU_CONTAINER_DATA` | `./data` | 专用数据目录，保存组件、登录密文和密钥。启动时权限设为 `0700` |
-| `UU_CONTAINER_IMAGE` | GHCR 的 `latest` | 仅保留最新构建，也可指定本地镜像 |
+在同一目录启动容器
 
-例如，想换用 8788 端口，可在安装目录的 `.env` 文件中写入 `UU_CONTAINER_PORT=8788`，再运行 `podman-compose up -d`。
-
-需要独立存放密钥、挂载配置文件或调整健康检查时，用 `podman-compose -f compose.full.yaml up -d` 启动。[完整 YAML](compose.full.yaml) · [逐项说明、备份与排错](docs/container.md)
-
-日常管理可在安装目录执行 `podman-compose stop`、`podman-compose start` 或 `podman-compose logs -f`。使用完整版时沿用 `-f compose.full.yaml`。
-
-## 卸载
-
-在安装目录中用原来的普通用户执行。第一行停止并移除容器，第二行停用辅助服务并删除它安装的程序、组声明和 systemd 单元。系统组及已有成员关系会保留。
-
-```sh
-podman-compose down
-podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash -s -- uninstall
+```bash
+podman-compose up -d
 ```
 
-安装目录、镜像、配置、官方组件和登录数据会保留。删除安装目录会同时删除默认的登录密钥和数据，请先备份。
+| 配置项 | 默认值 | 用途 |
+| --- | --- | --- |
+| `image` | GHCR 的 `latest` | 用 `UU_CONTAINER_IMAGE` 指定其他镜像 |
+| `x-podman.in_pod` | `false` | 关闭自动建 Pod，避免与 keep-id 冲突 |
+| `network_mode` / `pid` | `host` | 共享宿主网络和进程视图，方便 hostd 识别加速进程 |
+| `userns_mode` | `keep-id:uid=1000,gid=1000` | 将当前用户映射到容器内的 1000，宿主 UID 不用改 |
+| `cap_drop` | `ALL` | 移除容器的额外权限 |
+| `security_opt` | 禁止提权，开放 `/proc/sys` | 供加速进程配置独立网络环境 |
+| `devices` | `/dev/net/tun` | 创建 TUN 虚拟网卡 |
+| `UU_LISTEN` | `127.0.0.1:8787` | 管理面板地址，用 `UU_CONTAINER_PORT` 改端口 |
+| `UU_HOST_RELAY_SOCKET` | `/run/uu-linux-hybrid-host/control.sock` | 通过用户中继联系 hostd |
+| `volumes` | `./data` 可写，机器 ID 和中继目录只读 | `UU_CONTAINER_DATA` 指定数据目录，内含组件、登录凭据和密钥 |
+| `healthcheck` | `uu-linux-hybrid-health` | 检查管理面板能否访问 |
+| `stop_grace_period` | `30s` | 给退出和恢复网络留点时间 |
 
-## Roadmap
+<details>
+<summary>完整版 compose.full.yaml</summary>
 
-- [ ] 在真实 Linux 桌面上验证 Steam、浏览器和网络回滚。
-- [ ] 在 Arch 实机验证原生安装和 systemd 用户服务，发布 AUR 包 `uu-linux-hybrid-bin`。
-- [ ] 验证 Steam / Proton 游戏的进程模式。
-- [ ] 自动构建并发布容器镜像和发行版安装包。
+需要挂载配置文件、单独存放密钥或调整健康检查时，用 [完整版](compose.full.yaml)。保存后执行 `podman-compose -f compose.full.yaml up -d`。
+
+```yaml
+x-podman:
+  in_pod: false
+
+services:
+  uu-linux-hybrid:
+    image: ${UU_CONTAINER_IMAGE:-ghcr.io/scarecrow928/uu-linux-hybrid:latest}
+    network_mode: host
+    pid: host
+    userns_mode: keep-id:uid=1000,gid=1000
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - unmask=/proc/sys
+    devices: [/dev/net/tun:/dev/net/tun]
+    environment:
+      UU_LISTEN: "127.0.0.1:${UU_CONTAINER_PORT:-8787}"
+      UU_HOST_RELAY_SOCKET: /run/uu-linux-hybrid-host/control.sock
+      # 原生配置文件可关闭短信登录，显式设置下行时环境变量优先。
+      # 独立密钥需同时启用下方同名挂载。
+      # UU_CREDENTIAL_KEY_PATH: /run/secrets/uu-linux-hybrid-key
+      # UU_SMS_LOGIN: "0"
+      # UU_WEB_PASSWORD_FILE: /etc/uu-linux-hybrid/admin-password
+      # UU_WINE: /usr/bin/wine
+      # UU_WINESERVER: /usr/bin/wineserver
+      UU_HOST_INGRESS: "${UU_CONTAINER_HOST_INGRESS:-1}"
+    volumes:
+      - ${UU_CONTAINER_CONFIG:-./config}:/etc/uu-linux-hybrid:ro
+      # - ${UU_CONTAINER_KEY:?}:/run/secrets/uu-linux-hybrid-key:ro
+      - ${UU_CONTAINER_DATA:-./data}:/var/lib/uu-linux-hybrid
+      - /etc/machine-id:/etc/machine-id:ro
+      - ${XDG_RUNTIME_DIR:?}/uu-linux-hybrid-host-relay:/run/uu-linux-hybrid-host:ro
+    healthcheck:
+      test: [CMD, uu-linux-hybrid-health]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    stop_grace_period: 30s
+```
+
+[配置说明、更新和数据迁移](docs/container.md)
+
+</details>
+
+### 原生软件包
+
+暂无
+
+
+### 开始使用
+
+安装并启动服务后，在浏览器中打开：
+
+[http://127.0.0.1:8787](http://127.0.0.1:8787)
+
+首次使用时，在网页中安装官方客户端组件，登录 UU 账号，选择游戏即可开始加速。
+
+## Build from Source
+
+### Dependencies
+
+- 编译用 GNU Make、Rust、Node.js 24、npm、C 编译器、Perl 和 MinGW-w64（`i686-w64-mingw32-gcc`）。
+- 运行需要支持 32 位程序的 Wine、32 位 libpcap、systemd、TUN、iproute2 和 nftables 等。[完整依赖](docs/manual-install.md#原生安装)
+
+### Build
+
+默认安装到 `/usr/local`。如果已经用容器装过 hostd，先按上面的步骤卸载，避免两套服务冲突。
+
+```bash
+git clone https://github.com/Scarecrow928/uu-linux-hybrid.git
+cd uu-linux-hybrid
+npm --prefix web ci
+make build
+sudo make install
+```
+
+### Run
+
+首次安装先给当前用户授权，启用 hostd。
+
+```bash
+sudo systemd-sysusers /usr/local/lib/sysusers.d/uu-linux-hybrid.conf
+sudo usermod -aG uu-linux-hybrid "$(id -un)"
+sudo systemctl daemon-reload
+sudo systemctl enable --now uu-linux-hybrid-host.socket
+```
+
+注销再登录，用普通用户启动控制端。
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now uu-linux-hybrid.service
+```
+
+打开 [管理面板](http://127.0.0.1:8787) 即可。
+
+[手动构建安装](docs/manual-install.md) · [原生配置](docs/configuration.md) · [项目架构](docs/project.md)

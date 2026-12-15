@@ -1,6 +1,24 @@
 # 容器部署
 
-按 [README](../README.md#安装) 安装后，在安装目录运行 `podman-compose up -d`。宿主需支持 pidfd、用户命名空间和 `/dev/net/tun`，并安装 iproute2、nftables。
+第一次安装请看 [README](../README.md#安装)。这里介绍安装器改动的文件、容器配置和日常维护。
+
+## 安装前
+
+- 使用 x86_64 Linux、glibc 和 systemd。用平时运行 Steam 的普通账号登录，确认 `systemctl --user` 可用。
+- 安装 Podman、podman-compose、iproute2 和 nftables。内核需支持用户命名空间、pidfd 和 `/dev/net/tun`，当前用户要能读写 TUN 设备。
+- 安装器需要 Bash、sudo、GNU coreutils、tar、gzip、cmp、usermod 和 systemd-sysusers。Wine 在镜像里。
+- 已在 Debian 13 虚拟机上用 Podman 5.4.2 和 podman-compose 1.3.0 验证两份配置的启动与文件权限。
+
+## 获取配置文件
+
+在专用目录里保存 [推荐版](../compose.yaml) 或 [完整版](../compose.full.yaml)。也可以用下面的命令从镜像里取出匹配的配置，适合在本地构建或无法访问 GitHub 原始文件时使用。请在空目录中操作，以免覆盖已有配置。
+
+```sh
+image=ghcr.io/scarecrow928/uu-linux-hybrid:latest
+cid=$(podman create "$image") &&
+podman cp "$cid":/opt/uu-linux-hybrid/. . &&
+podman rm "$cid"
+```
 
 ## 安装和卸载的范围
 
@@ -27,6 +45,30 @@ bash helper.sh install
 安装时脚本把调用 sudo 的普通用户加入组。卸载时保留系统组和已有成员，再次安装后这些成员仍可访问。管理员可用 `sudo gpasswd -d 用户名 uu-linux-hybrid` 撤销成员资格，原有进程的组权限在会话结束后释放。
 
 重装或卸载会先停止接入并等待现有会话退出。脚本只删除指定文件，不递归删除目录。自定义用户中继单元会中止操作。辅助程序的[入口](../crates/hostd/src/main.rs)、[网络租约](../crates/hostd/src/lib.rs)、[DNS 转发](../crates/hostd/src/dns.rs)和[安装脚本](../packaging/helper)均可单独查阅。
+
+## 更新和卸载
+
+**只更新网易组件**，在网页点「下载 / 更新客户端」。如果怀疑文件损坏，可选「重新下载并修复」。这两项都不会更新容器镜像。
+
+**更新 uu-linux-hybrid**，先在网页停止加速。在 `compose.yaml` 所在目录用原账号执行以下命令。完整版请在每条 `podman-compose` 后加 `-f compose.full.yaml`。
+
+```sh
+podman-compose pull
+podman-compose up -d --force-recreate
+```
+
+镜像更新不会自动修改宿主机。需要同步更新网络助手时，停止加速后重新运行 [README 中的安装命令](../README.md#step-2)。若新版还调整了 Compose 配置，请对照仓库里的 YAML 更新本地文件，保留自己的设置。
+
+**查看日志**用 `podman-compose logs -f`。**暂时停用**用 `podman-compose stop`，之后可运行 `podman-compose start`。
+
+**卸载**时，先移除容器，再卸载网络助手。
+
+```sh
+podman-compose down
+podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash -s -- uninstall
+```
+
+这会保留镜像、专属用户组及成员、配置和 `data/`。删除安装目录前，先备份需要保留的组件和登录密钥。
 
 ## 配置说明
 
@@ -65,8 +107,8 @@ bash helper.sh install
 ## 常见问题
 
 - **远程打不开网页**　在自己的电脑运行 `ssh -N -L 8787:127.0.0.1:8787 用户名@服务器地址`，再访问 [控制页](http://127.0.0.1:8787/)。转发只提供管理访问，加速作用于服务器上的应用。
-- **提示未授权**　检查 `systemctl status uu-linux-hybrid-host.socket` 和 `systemctl --user status uu-linux-hybrid-host-relay.socket`。用 `getent group uu-linux-hybrid` 核对成员，用 `id -Gn` 和 `systemd-run --user --quiet --wait --pipe --collect id -Gn` 分别检查终端和用户服务的实际组。新加组后请注销所有会话再登录。启用 linger 时用户管理器可能持续运行，可重启系统。
-- **已加速但浏览器无变化**　从调试页运行 Steam 检测，核对宿主接入和回包。浏览器自带的加密 DNS、缓存及 IPv6 直连可能影响分流。
+- **接入权限异常**　检查 `systemctl status uu-linux-hybrid-host.socket` 和 `systemctl --user status uu-linux-hybrid-host-relay.socket`。用 `getent group uu-linux-hybrid` 核对成员，用 `id -Gn` 和 `systemd-run --user --quiet --wait --pipe --collect id -Gn` 分别检查终端和用户服务的实际组。新加组后请注销所有会话再登录。启用 linger 时用户管理器可能持续运行，可重启系统。
+- **已加速但浏览器无变化**　先看概览的「流量接入」是否显示「宿主机已接入」。测试 Steam 时，在调试页的「Steam 社区加速链路」点「检测当前会话」。「检测直连」只用于对照。若会话检测通过，再检查浏览器的加密 DNS、缓存和 IPv6 直连。
 - **网易返回 419**　请先在官方客户端核对实名状态。
 - **无法创建网络命名空间**　检查宿主审计日志。仅在确认 AppArmor 拒绝 `userns_create` 且接受降低隔离时，为手动 Compose 追加 `-f compose.apparmor.yaml` 后重建。
 

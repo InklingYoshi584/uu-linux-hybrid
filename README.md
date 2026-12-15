@@ -45,7 +45,6 @@ podman pull ghcr.io/scarecrow928/uu-linux-hybrid:latest
 
 安装hostd主机辅助服务。辅助服务用于创建虚拟网卡和路由，由`systemd`管理。
 ```bash
-# install
 podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash -s -- install
 
 ```
@@ -56,7 +55,6 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 先停止加速，执行 `podman-compose down` 后再卸载。
 
 ```bash
-# uninstall
 podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash -s -- uninstall
 ```
 
@@ -114,7 +112,7 @@ services:
     stop_grace_period: 30s
 ```
 
-在同一目录启动容器
+启动容器：
 
 ```bash
 podman-compose up -d

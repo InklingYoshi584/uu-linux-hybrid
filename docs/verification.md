@@ -71,10 +71,14 @@ podman image inspect --format '{{.Digest}} {{index .Labels "org.opencontainers.i
 
 | 参数 | 核对内容 |
 | --- | --- |
-| `--check-engine-mode 8` | 模式分派、加载、导出和冷态调用。模式 4、5 也可查 |
+| `--check-engine-mode 8` | 检查 PE、样本摘要、加载及冷态调用。模式 4、5 也可查 |
 | `--check-engine-start 8` | 使用夹具检查引擎启动，按目标选择 5 或 8 |
 | `--check-route-bridge` | 本地 HTTP、UDP 经官方 DLL 和 Linux TUN 往返 |
 | `--check-https-engine` | x64 Wine 下的 HTTPS helper 配置、证书校验与停止 |
+
+网页「诊断」中分别运行「检测路由引擎」和「检测进程引擎」，展开检测步骤核对构建号、必需导入导出数量和启动 ABI 验证范围。冷态通过不代表启动通过。已验证组合及预期结果见[兼容层基准](research.md#wine-兼容层基准)。
+
+验证拒绝路径时只使用样本副本和空运行目录。分别移走引擎、截断副本、改变必需符号名称、在文件末尾追加一个字节。执行对应的 `--check-engine-mode`，应分别报告读取失败、PE 格式错误、缺少对应接口、摘要未知，且不启动 Wine。
 
 真实首装需要联网。用空数据目录从网页启动一次下载，核对版本、安装、提取、验证和启用。重启后应能离线读取目录。
 

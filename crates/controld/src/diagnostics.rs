@@ -315,54 +315,91 @@ fn engine_check(op: &Operation, started: Instant, engine: Engine, report: Probe)
         Engine::Tun2Proxy => "tun2proxy",
         Engine::LocalProxy => "localproxy",
     };
-    let steps = [
-        ("DLL 加载", report.dll_loaded, true, "Windows 加载器"),
-        (
-            "启动导出",
-            report.start_export,
-            report.dll_loaded,
-            match engine {
-                Engine::LocalProxy => "start_local_proxy",
-                Engine::Tun2Proxy => "start_tun2proxy",
-            },
-        ),
-        (
-            "停止导出",
-            report.stop_export,
-            report.dll_loaded,
-            match engine {
-                Engine::LocalProxy => "stop_local_proxy",
-                Engine::Tun2Proxy => "stop_tun2proxy",
-            },
-        ),
-        (
-            "冷态停止",
-            report.cold_stop,
-            report.stop_export,
-            "预期返回 -1",
-        ),
-        (
-            "合成 PCAP 帧读取",
-            report.pcap_read,
-            report.dll_loaded,
-            "比对样本帧并验证文件结束",
-        ),
-        (
-            "加载器退出",
-            report.clean_exit,
-            report.dll_loaded,
-            "预期退出码 0",
-        ),
-    ]
-    .into_iter()
-    .map(|(name, passed, applicable, detail)| {
-        if applicable {
-            Step::new(name, outcome(passed), detail)
+    let mut steps = Vec::new();
+    if let Some(abi) = report.compatibility {
+        steps.push(Step::new(
+            "引擎文件",
+            Outcome::Passed,
+            format!("构建 {} · SHA-256 匹配已验证样本", abi.build),
+        ));
+        steps.push(Step::new(
+            "PE 接口",
+            Outcome::Passed,
+            format!(
+                "x86 DLL · {} 个必需导出，{} 个必需导入",
+                abi.required_exports, abi.required_imports
+            ),
+        ));
+        steps.push(if abi.start_verified {
+            Step::new(
+                "启动 ABI",
+                Outcome::Passed,
+                "该构建已通过离线启动夹具，本次仅做冷态检查",
+            )
         } else {
-            Step::new(name, Outcome::Skipped, "前置检查未通过")
-        }
-    })
-    .collect();
+            Step::new(
+                "启动 ABI",
+                Outcome::Skipped,
+                "该构建仅验证了冷态调用，禁止启动",
+            )
+        });
+    } else {
+        steps.push(Step::new("引擎预检", Outcome::Failed, &report.detail));
+    }
+    steps.extend(
+        [
+            (
+                "DLL 加载",
+                report.dll_loaded,
+                report.compatibility.is_some(),
+                "Windows 加载器",
+            ),
+            (
+                "启动导出",
+                report.start_export,
+                report.dll_loaded,
+                match engine {
+                    Engine::LocalProxy => "start_local_proxy",
+                    Engine::Tun2Proxy => "start_tun2proxy",
+                },
+            ),
+            (
+                "停止导出",
+                report.stop_export,
+                report.dll_loaded,
+                match engine {
+                    Engine::LocalProxy => "stop_local_proxy",
+                    Engine::Tun2Proxy => "stop_tun2proxy",
+                },
+            ),
+            (
+                "冷态停止",
+                report.cold_stop,
+                report.stop_export,
+                "预期返回 -1",
+            ),
+            (
+                "合成 PCAP 帧读取",
+                report.pcap_read,
+                report.dll_loaded,
+                "比对样本帧并验证文件结束",
+            ),
+            (
+                "加载器退出",
+                report.clean_exit,
+                report.dll_loaded,
+                "预期退出码 0",
+            ),
+        ]
+        .into_iter()
+        .map(|(name, passed, applicable, detail)| {
+            if applicable {
+                Step::new(name, outcome(passed), detail)
+            } else {
+                Step::new(name, Outcome::Skipped, "前置检查未通过")
+            }
+        }),
+    );
     op.check(
         key,
         started,

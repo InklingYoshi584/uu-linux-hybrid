@@ -1,3 +1,6 @@
+mod abi;
+pub(crate) use abi::{engine_build, inspect};
+
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
@@ -16,7 +19,7 @@ use uu_linux_hybrid::{
 };
 
 const MODULES: &[&str] = &["uu_fp.dll", "uu_dp.dll", "msvcp140.dll", "vcruntime140.dll"];
-const LOADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe.exe"));
+const COMPAT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/compat.exe"));
 const TUN_ADAPTER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uu-linux-hybrid-wintun.dll"));
 const HTTPS_LOADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/https.exe"));
 pub(crate) const HTTPS_MODULES: &[&str] = &[
@@ -83,6 +86,7 @@ impl Drop for HttpsProcess {
 
 #[derive(Default, Clone, Serialize)]
 pub struct Probe {
+    pub compatibility: Option<abi::Compatibility>,
     pub dll_loaded: bool,
     pub start_export: bool,
     pub stop_export: bool,
@@ -126,14 +130,14 @@ pub struct Client {
     _component_lease: Option<std::sync::Arc<File>>,
 }
 
-pub struct RouteProbe {
+pub struct RouteProcess {
     pub child: Child,
     pub log: File,
     prefix: PathBuf,
     _lock: File,
 }
 
-impl Drop for RouteProbe {
+impl Drop for RouteProcess {
     fn drop(&mut self) {
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
             let _ = self.child.kill();
@@ -143,7 +147,8 @@ impl Drop for RouteProbe {
     }
 }
 
-const LIVE_ROUTE_DIR: &str = "steam-route";
+const LIVE_ROUTE_DIR: &str = "route-live";
+const COMPAT_LOCK: &str = "compat.lock";
 
 pub fn reap_abandoned_route() {
     let Ok(settings) = crate::config::get() else {
@@ -152,7 +157,7 @@ pub fn reap_abandoned_route() {
     let directory = settings.wine_runtime_dir.join(LIVE_ROUTE_DIR);
     let Ok(lock) = OpenOptions::new()
         .write(true)
-        .open(directory.join("probe.lock"))
+        .open(directory.join(COMPAT_LOCK))
     else {
         return;
     };
@@ -241,7 +246,7 @@ impl Client {
     }
 
     pub fn probe_start(&self, engine: Engine) -> Result<StartProbe, String> {
-        let output = self.run_probe(engine, true, None)?;
+        let (output, _) = self.run_probe(engine, true, None)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let result = |prefix| {
             stdout
@@ -336,8 +341,9 @@ impl Client {
         engine: Engine,
         start_fixture: bool,
         cancelled: Option<&AtomicBool>,
-    ) -> Result<Output, String> {
-        let (_lock, loader) = self.prepare_probe(&self.root, engine, start_fixture)?;
+    ) -> Result<(Output, abi::Compatibility), String> {
+        let (_lock, loader, compatibility) =
+            self.prepare_compat(&self.root, engine, start_fixture)?;
         let mut command = Command::new("timeout");
         command.args([
             "-k",
@@ -353,7 +359,7 @@ impl Client {
         command
             .arg(&settings.wine)
             .env("WINESERVER", &settings.wineserver);
-        configure_probe(&mut command, &self.root, &loader, engine);
+        configure_compat(&mut command, &self.root, &loader, engine);
         if start_fixture {
             command.arg("start_fixture");
         }
@@ -361,7 +367,9 @@ impl Client {
             Some(cancelled) => self.run_update_probe(&mut command, cancelled),
             None => command.output(),
         };
-        output.map_err(|error| format!("运行隔离加载器失败（{error}）"))
+        output
+            .map(|result| (result, compatibility))
+            .map_err(|error| format!("运行隔离加载器失败（{error}）"))
     }
 
     fn run_update_probe(
@@ -389,12 +397,12 @@ impl Client {
         })
     }
 
-    pub fn route_probe(
+    pub fn start_route(
         &self,
         port: u16,
         ifindex: u32,
         grant: Option<&RouteGrant>,
-    ) -> Result<RouteProbe, String> {
+    ) -> Result<RouteProcess, String> {
         let directory = self.root.join(if grant.is_some() {
             LIVE_ROUTE_DIR
         } else {
@@ -406,7 +414,7 @@ impl Client {
             .create(&directory)
             .map_err(|error| error.to_string())?;
         let engine = Engine::Tun2Proxy;
-        let (lock, loader) = self.prepare_probe(&directory, engine, true)?;
+        let (lock, loader, _) = self.prepare_compat(&directory, engine, true)?;
         fs::write(directory.join("uu-linux-hybrid-wintun.dll"), TUN_ADAPTER)
             .map_err(|error| error.to_string())?;
         // Wine can reconnect to an existing server across network namespaces.
@@ -415,13 +423,13 @@ impl Client {
         let settings = crate::config::get().map_err(|error| error.to_string())?;
         let mut command = Command::new(&settings.wine);
         command.env("WINESERVER", &settings.wineserver);
-        configure_probe(&mut command, &directory, &loader, engine);
+        configure_compat(&mut command, &directory, &loader, engine);
         let log = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
-            .open(directory.join("probe.out"))
+            .open(directory.join("compat.out"))
             .map_err(|error| error.to_string())?;
         let mut child = command
             .arg(if grant.is_some() {
@@ -452,7 +460,7 @@ impl Client {
             let _ = child.wait();
             return Err(format!("无法向路由引擎传递节点授权：{error}"));
         }
-        Ok(RouteProbe {
+        Ok(RouteProcess {
             child,
             log,
             prefix,
@@ -460,36 +468,48 @@ impl Client {
         })
     }
 
-    fn prepare_probe(
+    fn prepare_compat(
         &self,
         directory: &Path,
         engine: Engine,
-        start_fixture: bool,
-    ) -> Result<(File, PathBuf), String> {
+        start: bool,
+    ) -> Result<(File, PathBuf, abi::Compatibility), String> {
         let lock = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(directory.join("probe.lock"))
-            .map_err(|error| format!("无法打开引擎自检锁（{error}）"))?;
+            .open(directory.join(COMPAT_LOCK))
+            .map_err(|error| format!("无法打开引擎运行锁（{error}）"))?;
         lock.try_lock()
-            .map_err(|error| format!("无法锁定引擎自检目录（{error}）"))?;
-        for module in MODULES.iter().copied().chain([engine.dll()]) {
-            let image = fs::read(self.source.join(module))
-                .map_err(|error| format!("读取 {module} 失败（{error}）"))?;
-            if start_fixture && module == engine.dll() {
-                check_start_abi(engine, &image)?;
-            }
-            fs::write(directory.join(module), image)
-                .map_err(|error| format!("写入 {module} 失败（{error}）"))?;
+            .map_err(|error| format!("无法锁定引擎运行目录（{error}）"))?;
+        let read = |module: &str| {
+            fs::read(self.source.join(module))
+                .map_err(|error| format!("读取 {module} 失败（{error}）"))
+        };
+        let image = read(engine.dll())?;
+        let compatibility = inspect(engine, &image)?;
+        if start && !compatibility.start_verified {
+            return Err(format!(
+                "{} 构建 {} 仅验证了冷态调用，启动 ABI 尚未验证。",
+                engine.dll(),
+                compatibility.build
+            ));
         }
-        let loader = directory.join("probe.exe");
-        fs::write(&loader, LOADER).map_err(|error| error.to_string())?;
-        Ok((lock, loader))
+        let write = |module: &str, data: &[u8]| {
+            fs::write(directory.join(module), data)
+                .map_err(|error| format!("写入 {module} 失败（{error}）"))
+        };
+        for &module in MODULES {
+            write(module, &read(module)?)?;
+        }
+        write(engine.dll(), &image)?;
+        let loader = directory.join("compat.exe");
+        fs::write(&loader, COMPAT).map_err(|error| error.to_string())?;
+        Ok((lock, loader, compatibility))
     }
 
     fn load(&self, engine: Engine, cancelled: Option<&AtomicBool>) -> Result<Probe, String> {
-        let output = self.run_probe(engine, false, cancelled)?;
+        let (output, compatibility) = self.run_probe(engine, false, cancelled)?;
         let result = String::from_utf8_lossy(&output.stdout);
         let has = |key: &str| result.lines().any(|line| line.trim_end() == key);
         let dll_loaded = has("loaded=1");
@@ -525,6 +545,7 @@ impl Client {
         };
 
         Ok(Probe {
+            compatibility: Some(compatibility),
             dll_loaded,
             start_export,
             stop_export,
@@ -534,39 +555,6 @@ impl Client {
             detail,
         })
     }
-}
-
-pub(crate) fn engine_build(engine: Engine, hash: &str) -> Option<i32> {
-    match (engine, hash) {
-        (
-            Engine::LocalProxy,
-            "9564b78e97af68005f72e5e866c6db4fadf4bbb027aae54d96e1edba874e5a7e",
-        )
-        | (Engine::Tun2Proxy, "9605c334181c198a9afb19c6a7ed140559a97404fdfbc5309d48d8e9d5690415") => {
-            Some(5256)
-        }
-        (
-            Engine::LocalProxy,
-            "95d7db7a8f607c1d49fbb7347378628fd36670f8fb2777fe5f31c09e65f4bec6",
-        )
-        | (Engine::Tun2Proxy, "e2135afc7017441b4481265d6f5c5fbcc935368bd488c8179349194ed31f6427") => {
-            Some(5263)
-        }
-        _ => None,
-    }
-}
-
-fn check_start_abi(engine: Engine, image: &[u8]) -> Result<(), String> {
-    let hash: String = openssl::sha::sha256(image)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let build = engine_build(engine, &hash);
-    // Only the 5256 process-mode startup fixture has been verified.
-    if build.is_none() || (engine == Engine::LocalProxy && build != Some(5256)) {
-        return Err(format!("{} 的启动 ABI 尚未验证。", engine.dll()));
-    }
-    Ok(())
 }
 
 fn write_route_grant(output: &mut impl Write, grant: &RouteGrant) -> io::Result<()> {
@@ -627,10 +615,10 @@ fn write_route_grant(output: &mut impl Write, grant: &RouteGrant) -> io::Result<
     Ok(())
 }
 
-fn configure_probe(command: &mut Command, directory: &Path, loader: &Path, engine: Engine) {
+fn configure_compat(command: &mut Command, directory: &Path, loader: &Path, engine: Engine) {
     command
         .arg(loader)
-        .arg(engine.probe_name())
+        .arg(engine.module_name())
         .current_dir(directory)
         .env("WINEPREFIX", directory.join("prefix"))
         .env("WINEDLLOVERRIDES", "mscoree,mshtml=")

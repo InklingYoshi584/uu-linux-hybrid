@@ -324,25 +324,26 @@ fn run_bridge(
         crate::host_dns::start_engine_gateway(&grant.sni_hosts, &grant.resolve_hosts)?;
     }
     let bridge = UdpSocket::bind("127.0.0.1:0")?;
-    let mut probe = Client::new()?.route_probe(bridge.local_addr()?.port(), tun.index()?, grant)?;
+    let mut process =
+        Client::new()?.start_route(bridge.local_addr()?.port(), tun.index()?, grant)?;
     let persistent = commands.is_some();
     let result = exchange(
         &mut tun,
         &bridge,
-        &mut probe.child,
+        &mut process.child,
         grant.map(|grant| grant.node),
         client,
         commands,
         node_control.as_mut(),
     );
     if result.is_err() {
-        let _ = probe.child.kill();
+        let _ = process.child.kill();
     }
-    let status = probe.child.wait()?;
+    let status = process.child.wait()?;
     drop(node_control);
-    probe.log.rewind()?;
+    process.log.rewind()?;
     let mut report = String::new();
-    probe.log.read_to_string(&mut report)?;
+    process.log.read_to_string(&mut report)?;
     if grant.is_none() {
         print!("{report}");
     } else {

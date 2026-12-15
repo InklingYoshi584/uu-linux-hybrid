@@ -3,7 +3,7 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     let directory = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     build_web(&directory);
-    for name in ["probe", "https"] {
+    for name in ["compat", "https"] {
         compile(&directory, name);
     }
     println!("cargo:rerun-if-changed=../../engine/wintun.c");

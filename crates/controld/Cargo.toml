@@ -22,3 +22,4 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 regex = { version = "1.13.2", default-features = false, features = ["std"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 uu-linux-hybrid-hostd = { path = "../hostd" }
+object = { version = "0.37.3", default-features = false, features = ["read_core", "pe", "unaligned", "std"] }

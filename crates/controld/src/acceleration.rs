@@ -567,9 +567,9 @@ impl Profile {
             {
                 Some((name, mode)) => {
                     if let Some(engine) = Engine::from_node_mode(mode)
-                        && !candidate_engines.contains(&engine.probe_name())
+                        && !candidate_engines.contains(&engine.module_name())
                     {
-                        candidate_engines.push(engine.probe_name());
+                        candidate_engines.push(engine.module_name());
                     }
                     name.to_owned()
                 }
@@ -850,7 +850,7 @@ impl Engine {
         }
     }
 
-    pub const fn probe_name(self) -> &'static str {
+    pub const fn module_name(self) -> &'static str {
         match self {
             Self::LocalProxy => "local_proxy",
             Self::Tun2Proxy => "tun2proxy",

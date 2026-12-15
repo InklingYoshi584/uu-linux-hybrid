@@ -174,14 +174,13 @@ impl Components {
         }
         let component = match self.active_version()? {
             Some((build, path)) => {
-                if let Some(component) = selected.as_ref().filter(|item| item.directory == path) {
-                    if ["cache.data", "manifest.json"]
+                if let Some(component) = selected.as_ref().filter(|item| item.directory == path)
+                    && ["cache.data", "manifest.json"]
                         .into_iter()
                         .chain(X86_FILES.iter().copied())
                         .all(|name| path.join(name).is_file())
-                    {
-                        return Ok(Some(component.clone()));
-                    }
+                {
+                    return Ok(Some(component.clone()));
                 }
                 Some(load_managed(path, build)?)
             }
@@ -814,9 +813,14 @@ fn validate_engines(
 ) -> io::Result<()> {
     for engine in [Engine::Tun2Proxy, Engine::LocalProxy] {
         let name = engine.dll();
-        let hash = hash_file(&path.join(name))?;
-        if wine::engine_build(engine, &hash) != Some(build) {
-            return Err(invalid(&format!("{name} 的构建号或启动 ABI 尚未验证")));
+        let image = fs::read(path.join(name))?;
+        let actual = wine::inspect(engine, &image)
+            .map_err(|reason| invalid(&reason))?
+            .build;
+        if actual != build {
+            return Err(invalid(&format!(
+                "{name} 属于构建 {actual}，组件声明构建 {build}"
+            )));
         }
     }
     let scratch = Scratch::new(parent, "probe")?;

@@ -10,7 +10,7 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 
 根目录是 Cargo 虚拟工作区。`crates/controld` 构建 `uu-linux-hybrid-controld`，其构建脚本使用仓库根目录的 `web/` 和 `engine/`。`crates/hostd` 独立构建 `uu-linux-hybrid-hostd`。控制端依赖 hostd 的 Rust 库，复用对端身份检查、DNS 解析、网络常量和隔离测试夹具。生产环境通过 Unix 套接字请求宿主操作。
 
-独立 Wine 进程加载用户本机的官方网络 DLL，由官方实现承担核心加速协议。Linux 侧适配 DNS、TUN 和路由。网页和账号会话独立于引擎进程。需要宿主机网络权限的操作集中在辅助服务中。
+独立 Wine 进程通过 [compat.exe](../engine/compat.c) 加载用户本机的官方网络 DLL，由官方实现承担核心加速协议。Linux 侧适配 DNS、TUN 和路由。网页和账号会话独立于引擎进程。需要宿主机网络权限的操作集中在辅助服务中。
 
 下表的 `src/` 相对于 `crates/controld/`，其余路径相对于仓库根目录。
 
@@ -21,6 +21,7 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 | `src/config.rs`、`src/components.rs`、`src/components/` | 配置、官方组件下载、自检与版本启用 |
 | `src/catalog.rs`、`src/acceleration.rs` | 游戏目录、区服、节点配置与排序 |
 | `src/engine_run.rs`、`src/wine.rs`、`engine/` | 引擎生命周期、跨进程参数和 Windows DLL 加载 |
+| [`src/wine/abi.rs`](../crates/controld/src/wine/abi.rs) | 只读检查引擎 PE 接口，按 SHA-256 识别构建，区分冷态检查和启动 ABI 验证范围 |
 | `src/tun.rs`、`src/host_dns.rs`、`src/host_link.rs` | 隔离工作进程的流量交接、DNS 网关和辅助服务连接 |
 | `crates/hostd/src/main.rs`、`crates/hostd/src/lib.rs`、`crates/hostd/src/dns.rs`、`packaging/` | 独立宿主程序、网络租约、DNS 分流、回滚和 systemd 单元 |
 | `src/diagnostics.rs`、`src/journal.rs`、`src/steam_probe.rs` | 自检、脱敏日志与 Steam 连通性验收 |

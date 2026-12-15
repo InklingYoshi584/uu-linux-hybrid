@@ -17,6 +17,80 @@ typedef void *(__cdecl *open_capture)(const char *, int, int, int, void *, char 
 typedef int (__cdecl *next_capture)(void *, const uint32_t **, const uint8_t **);
 typedef void (__cdecl *close_capture)(void *);
 
+/* Verified x86 layouts: route 5256/5263, process startup fixture 5256 only. */
+_Static_assert(sizeof(void *) == 4 && sizeof(wchar_t) == 2, "Windows x86 ABI required");
+enum {
+    ROUTE_SIZE = 0x4f0, PROCESS_SIZE = 0x420, ERROR_SIZE = 0x18,
+    ROUTE_TAG = 0x8630,
+    RVA_CONSTRUCT = 0xcaf20,
+    RVA_DESTROY = 0xcba20,
+    RVA_ASSIGN = 0x4f9d0,
+    RVA_APPEND = 0x1bd30,
+    IAT_INIT_ADDRESS = 0x2880b4,
+    IAT_DELETE_ADDRESS = 0x2880c4,
+    IAT_CREATE_ADDRESS = 0x2880d0,
+    IAT_LOG = 0x2880f0,
+    IAT_SEND_PACKET = 0x288800,
+};
+
+/* Validate each field's alignment and extent at compile time. */
+#define FIELD(name, offset, width, size) \
+    _Static_assert((offset) + (width) <= (size), #name " outside object"); \
+    enum { name = (offset) }
+#define WORD(name, offset, width, size) \
+    _Static_assert((offset) % 4 == 0, #name " unaligned"); \
+    FIELD(name, offset, width, size)
+
+/* Only the process fixture values read before empty proxy_info is rejected.
+   Designated initializers keep the offsets and defaults together. */
+static const uint32_t process_defaults[PROCESS_SIZE / 4] = {
+    [0x014 / 4] = 15, [0x1e4 / 4] = UINT32_MAX,
+    [0x1e8 / 4] = 0x200000, [0x1ec / 4] = 0x400000,
+    [0x1f0 / 4] = 1, [0x268 / 4] = 7,
+};
+WORD(ERROR_CAPACITY, 0x14, 4, ERROR_SIZE);
+
+WORD(ROUTE_NODE, 0x04, 24, ROUTE_SIZE);
+WORD(ROUTE_PORT, 0x34, 4, ROUTE_SIZE);
+WORD(ROUTE_SESSION_ID, 0x70, 4, ROUTE_SIZE);
+WORD(ROUTE_DOMAIN_HOOK, 0x74, 4, ROUTE_SIZE);
+WORD(ROUTE_SNI_HOSTS, 0x12c, 24, ROUTE_SIZE);
+WORD(ROUTE_SNI_PORTS, 0x15c, 12, ROUTE_SIZE);
+WORD(ROUTE_NETASK_PORT, 0x168, 4, ROUTE_SIZE);
+WORD(ROUTE_RESOLVE_HOSTS, 0x16c, 24, ROUTE_SIZE);
+WORD(ROUTE_DISABLE_HOSTS, 0x184, 24, ROUTE_SIZE);
+WORD(ROUTE_ACL, 0x1b4, 24, ROUTE_SIZE);
+WORD(ROUTE_TUN_PORT, 0x1e4, 4, ROUTE_SIZE);
+WORD(ROUTE_SESSION_KEY, 0x244, 24, ROUTE_SIZE);
+FIELD(ROUTE_UDP_OVER_TCP, 0x2cf, 1, ROUTE_SIZE);
+WORD(ROUTE_BRIDGE_PATH, 0x2d0, 24, ROUTE_SIZE);
+WORD(ROUTE_BRIDGE_LENGTH, 0x2e0, 4, ROUTE_SIZE);
+WORD(ROUTE_BRIDGE_ENABLED, 0x2e8, 4, ROUTE_SIZE);
+WORD(ROUTE_UDP_EXTENSION, 0x2ec, 4, ROUTE_SIZE);
+FIELD(ROUTE_DNS_FLAGS, 0x330, 4, ROUTE_SIZE);
+WORD(ROUTE_USERNAME, 0x338, 24, ROUTE_SIZE);
+WORD(ROUTE_PASSWORD, 0x350, 24, ROUTE_SIZE);
+WORD(ROUTE_GAME, 0x368, 24, ROUTE_SIZE);
+FIELD(ROUTE_SESSION_FLAGS, 0x418, 3, ROUTE_SIZE);
+WORD(ROUTE_STATISTICS, 0x45c, 4, ROUTE_SIZE);
+#undef WORD
+#undef FIELD
+
+static const struct {
+    DWORD rva;
+    const char *name;
+} capture_imports[] = {
+    { 0x2887d4, "pcap_compile" },
+    { 0x2887d8, "pcap_freealldevs" },
+    { 0x2887e4, "pcap_setnonblock" },
+    { 0x2887e8, "pcap_getevent" },
+    { 0x2887ec, "pcap_findalldevs_ex" },
+    { 0x2887f0, "pcap_close" },
+    { 0x2887f8, "pcap_open" },
+    { 0x28880c, "pcap_next_ex" },
+    { 0x288810, "pcap_setfilter" },
+};
+
 static void __cdecl discard_fixture_statistics(const void *session, const void *sent,
     const void *received) {
     (void)session;
@@ -39,34 +113,20 @@ static HMODULE prepare_bridge(HMODULE engine, const wchar_t *path, BOOL live) {
     HMODULE adapter = LoadLibraryExW(path, NULL,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (adapter == NULL) return NULL;
-    if (!replace_import(engine, adapter, 0x2880b4, "UUInitializeUnicastIpAddressEntry") ||
-        !replace_import(engine, adapter, 0x2880c4, "UUDeleteUnicastIpAddressEntry") ||
-        !replace_import(engine, adapter, 0x2880d0, "UUCreateUnicastIpAddressEntry") ||
-        (live && !replace_import(engine, adapter, 0x2880f0, "UURouteLog"))) return NULL;
+    if (!replace_import(engine, adapter, IAT_INIT_ADDRESS, "UUInitializeUnicastIpAddressEntry") ||
+        !replace_import(engine, adapter, IAT_DELETE_ADDRESS, "UUDeleteUnicastIpAddressEntry") ||
+        !replace_import(engine, adapter, IAT_CREATE_ADDRESS, "UUCreateUnicastIpAddressEntry") ||
+        (live && !replace_import(engine, adapter, IAT_LOG, "UURouteLog"))) return NULL;
     return adapter;
 }
 
 static BOOL prepare_dns_capture(HMODULE engine, HMODULE adapter) {
     HMODULE capture = LoadLibraryExW(L"wpcap.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (capture == NULL) return FALSE;
-    const struct {
-        DWORD rva;
-        const char *name;
-    } imports[] = {
-        { 0x2887d4, "pcap_compile" },
-        { 0x2887d8, "pcap_freealldevs" },
-        { 0x2887e4, "pcap_setnonblock" },
-        { 0x2887e8, "pcap_getevent" },
-        { 0x2887ec, "pcap_findalldevs_ex" },
-        { 0x2887f0, "pcap_close" },
-        { 0x2887f8, "pcap_open" },
-        { 0x28880c, "pcap_next_ex" },
-        { 0x288810, "pcap_setfilter" },
-    };
-    for (unsigned i = 0; i < ARRAYSIZE(imports); ++i) {
-        if (!replace_import(engine, capture, imports[i].rva, imports[i].name)) return FALSE;
+    for (unsigned i = 0; i < ARRAYSIZE(capture_imports); ++i) {
+        if (!replace_import(engine, capture, capture_imports[i].rva, capture_imports[i].name)) return FALSE;
     }
-    return replace_import(engine, adapter, 0x288800, "UUSendCapturePacket");
+    return replace_import(engine, adapter, IAT_SEND_PACKET, "UUSendCapturePacket");
 }
 
 static BOOL read_start_grant(uint32_t *config, assign_string assign) {
@@ -74,14 +134,14 @@ static BOOL read_start_grant(uint32_t *config, assign_string assign) {
     _setmode(_fileno(stdin), _O_BINARY);
     if (fread(ports, sizeof(ports[0]), ARRAYSIZE(ports), stdin) != ARRAYSIZE(ports) ||
         ports[0] == 0 || ports[1] == 0) return FALSE;
-    config[0x34 / 4] = ports[0];
-    config[0x168 / 4] = ports[1];
-    if (fread(&config[0x15c / 4], sizeof(uint32_t), 3, stdin) != 3) return FALSE;
+    config[ROUTE_PORT / 4] = ports[0];
+    config[ROUTE_NETASK_PORT / 4] = ports[1];
+    if (fread(&config[ROUTE_SNI_PORTS / 4], sizeof(uint32_t), 3, stdin) != 3) return FALSE;
     int dns_mask = fgetc(stdin);
     if (dns_mask != UINT8_MAX) {
         if (dns_mask < 0 || dns_mask > 0x0f) return FALSE;
         for (unsigned bit = 0; bit < 4; ++bit)
-            ((BYTE *)config)[0x330 + bit] = (dns_mask >> bit) & 1;
+            ((BYTE *)config)[ROUTE_DNS_FLAGS + bit] = (dns_mask >> bit) & 1;
     }
     uint32_t session_id;
     BYTE session_options[6];
@@ -91,12 +151,12 @@ static BOOL read_start_grant(uint32_t *config, assign_string assign) {
         if ((i != 1 && session_options[i] > 1) ||
             (session_id == 0 && session_options[i] != 0)) return FALSE;
     }
-    config[0x70 / 4] = session_id;
-    config[0x74 / 4] = session_options[0];
-    config[0x2ec / 4] = session_options[1];
-    ((BYTE *)config)[0x2cf] = session_options[2];
-    memcpy((BYTE *)config + 0x418, session_options + 3, 3); /* 5256 at 0x8916e7–0x891775. */
-    const unsigned offsets[] = { 0x04, 0x338, 0x350, 0x368 };
+    config[ROUTE_SESSION_ID / 4] = session_id;
+    config[ROUTE_DOMAIN_HOOK / 4] = session_options[0];
+    config[ROUTE_UDP_EXTENSION / 4] = session_options[1];
+    ((BYTE *)config)[ROUTE_UDP_OVER_TCP] = session_options[2];
+    memcpy((BYTE *)config + ROUTE_SESSION_FLAGS, session_options + 3, 3); /* 5256 at 0x8916e7–0x891775. */
+    const unsigned offsets[] = { ROUTE_NODE, ROUTE_USERNAME, ROUTE_PASSWORD, ROUTE_GAME };
     char text[2049];
     for (unsigned i = 0; i < ARRAYSIZE(offsets); ++i) {
         uint16_t size;
@@ -109,7 +169,7 @@ static BOOL read_start_grant(uint32_t *config, assign_string assign) {
         assign(&config[offsets[i] / 4], text);
     }
     SecureZeroMemory(text, sizeof(text));
-    const unsigned rule_offsets[] = { 0x12c, 0x16c, 0x184, 0x1b4 };
+    const unsigned rule_offsets[] = { ROUTE_SNI_HOSTS, ROUTE_RESOLVE_HOSTS, ROUTE_DISABLE_HOSTS, ROUTE_ACL };
     for (unsigned i = 0; i < ARRAYSIZE(rule_offsets); ++i) {
         uint16_t size;
         if (fread(&size, sizeof(size), 1, stdin) != 1 || size > 32768) return FALSE;
@@ -126,7 +186,7 @@ static BOOL read_start_grant(uint32_t *config, assign_string assign) {
     BOOL key_ok = fread(text, 1, key_size, stdin) == key_size && memchr(text, 0, key_size) == NULL;
     if (key_ok && key_size != 0) {
         text[key_size] = 0;
-        assign(&config[0x244 / 4], text);
+        assign(&config[ROUTE_SESSION_KEY / 4], text);
     }
     SecureZeroMemory(text, sizeof(text));
     if (!key_ok) return FALSE;
@@ -134,33 +194,26 @@ static BOOL read_start_grant(uint32_t *config, assign_string assign) {
 }
 
 /* Rust checks the DLL hash and isolates the transport before calling with a grant. */
-static BOOL verify_start(HMODULE engine, BOOL local, FARPROC address, stop_engine stop,
+static BOOL run_engine(HMODULE engine, BOOL local, FARPROC address, stop_engine stop,
     const wchar_t *bridge_path, HMODULE adapter, BOOL live) {
     int result;
     int stopped;
     if (local) {
         union { FARPROC proc; start_process typed; } start = { .proc = address };
-        uint32_t config[0x420 / 4] = {0};
-        uint32_t error[0x18 / 4] = {0};
-        /* Only the fields read before the empty proxy_info rejection path. */
-        config[0x014 / 4] = 15;
-        config[0x1e4 / 4] = UINT32_MAX;
-        config[0x1e8 / 4] = 0x200000;
-        config[0x1ec / 4] = 0x400000;
-        config[0x1f0 / 4] = 1;
-        config[0x268 / 4] = 7;
-        error[0x14 / 4] = 15;
+        uint32_t config[PROCESS_SIZE / 4];
+        memcpy(config, process_defaults, sizeof(config));
+        uint32_t error[ERROR_SIZE / 4] = { [ERROR_CAPACITY / 4] = 15 };
         result = start.typed(config, error);
         stopped = stop();
     } else {
         union { FARPROC proc; start_route typed; } start = { .proc = address };
         const uintptr_t base = (uintptr_t)engine;
-        const construct_config construct = (construct_config)(base + 0xcaf20);
-        const destroy_config destroy = (destroy_config)(base + 0xcba20);
-        const assign_string assign = (assign_string)(base + 0x4f9d0);
-        uint32_t config[0x4f0 / 4] = {0};
+        const construct_config construct = (construct_config)(base + RVA_CONSTRUCT);
+        const destroy_config destroy = (destroy_config)(base + RVA_DESTROY);
+        const assign_string assign = (assign_string)(base + RVA_ASSIGN);
+        uint32_t config[ROUTE_SIZE / 4] = {0};
         construct(config);
-        if ((config[0] & 0xffff) != 0x8630) {
+        if ((config[0] & 0xffff) != ROUTE_TAG) {
             destroy(config);
             return FALSE;
         }
@@ -170,24 +223,24 @@ static BOOL verify_start(HMODULE engine, BOOL local, FARPROC address, stop_engin
                 return FALSE;
             }
         } else {
-            assign(&config[0x04 / 4], "127.0.0.1");
-            config[0x34 / 4] = 42000;
+            assign(&config[ROUTE_NODE / 4], "127.0.0.1");
+            config[ROUTE_PORT / 4] = 42000;
         }
         if (bridge_path != NULL) {
-            const append_wide append = (append_wide)(base + 0x1bd30);
-            append(&config[0x2d0 / 4], bridge_path, wcslen(bridge_path));
-            if (config[0x2e0 / 4] != wcslen(bridge_path)) {
+            const append_wide append = (append_wide)(base + RVA_APPEND);
+            append(&config[ROUTE_BRIDGE_PATH / 4], bridge_path, wcslen(bridge_path));
+            if (config[ROUTE_BRIDGE_LENGTH / 4] != wcslen(bridge_path)) {
                 destroy(config);
                 return FALSE;
             }
-            config[0x2e8 / 4] = 1;
+            config[ROUTE_BRIDGE_ENABLED / 4] = 1;
             const char *port = getenv("UU_TUN_PORT");
             if (port == NULL) {
                 destroy(config);
                 return FALSE;
             }
-            config[0x1e4 / 4] = strtoul(port, NULL, 10);
-            config[0x45c / 4] = (uint32_t)(uintptr_t)discard_fixture_statistics;
+            config[ROUTE_TUN_PORT / 4] = strtoul(port, NULL, 10);
+            config[ROUTE_STATISTICS / 4] = (uint32_t)(uintptr_t)discard_fixture_statistics;
         }
         result = start.typed(config);
         if (bridge_path != NULL && result == 0) {
@@ -334,7 +387,7 @@ int wmain(int argc, wchar_t **argv) {
         bridge_path = path;
     }
     BOOL ready = (!test_start && !test_bridge && !live_bridge) ||
-        (has_start && has_stop && verify_start(engine, local, start, stop.typed, bridge_path, adapter, live_bridge));
+        (has_start && has_stop && run_engine(engine, local, start, stop.typed, bridge_path, adapter, live_bridge));
     FreeLibrary(engine);
     if (adapter != NULL) FreeLibrary(adapter);
     return has_start && has_stop && cold_stop && capture && ready ? 0 : 4;

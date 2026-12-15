@@ -1,5 +1,22 @@
 # UU Linux Hybrid
 
+<!-- toc -->
+
+- [叠甲](#%E5%8F%A0%E7%94%B2)
+- [为什么叫 hybrid](#%E4%B8%BA%E4%BB%80%E4%B9%88%E5%8F%AB-hybrid)
+- [安装](#%E5%AE%89%E8%A3%85)
+  - [容器（推荐）](#%E5%AE%B9%E5%99%A8%E6%8E%A8%E8%8D%90)
+    - [Step 1. 拉取镜像](#step-1-%E6%8B%89%E5%8F%96%E9%95%9C%E5%83%8F)
+    - [Step 2. 安装辅助服务 `uu-linux-hybrid-hostd`](#step-2-%E5%AE%89%E8%A3%85%E8%BE%85%E5%8A%A9%E6%9C%8D%E5%8A%A1-uu-linux-hybrid-hostd)
+    - [Step 3. 启动容器](#step-3-%E5%90%AF%E5%8A%A8%E5%AE%B9%E5%99%A8)
+  - [原生软件包](#%E5%8E%9F%E7%94%9F%E8%BD%AF%E4%BB%B6%E5%8C%85)
+  - [开始使用](#%E5%BC%80%E5%A7%8B%E4%BD%BF%E7%94%A8)
+- [Build from Source](#build-from-source)
+  - [Dependencies](#dependencies)
+  - [Build](#build)
+  - [Run](#run)
+
+<!-- tocstop -->
 
 ## 叠甲
 
@@ -207,6 +224,8 @@ npm --prefix web ci
 make build
 sudo make install
 ```
+
+提交前检查（可选）：`git config core.hooksPath .githooks`；手动更新运行 `npx markdown-toc -i README.md --bullets=-`。
 
 ### Run
 

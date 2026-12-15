@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+# 只在本次提交包含 README.md 时检查
+if git diff --cached --quiet -- README.md; then
+	exit 0
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+git show :README.md > "$tmp/staged.md"
+if ! grep -q '<!-- toc -->' "$tmp/staged.md"; then
+	echo "README.md 缺少 <!-- toc --> 标记。" >&2
+	exit 1
+fi
+
+cp "$tmp/staged.md" "$tmp/README.md"
+if ! npx --yes markdown-toc@1.2.0 -i "$tmp/README.md" --bullets=- >/dev/null 2>&1; then
+	echo "TOC 检查失败：无法运行 markdown-toc@1.2.0，请确认 Node.js/npm 可用。" >&2
+	exit 1
+fi
+
+if ! cmp -s "$tmp/README.md" "$tmp/staged.md"; then
+	echo "README.md 的目录不是最新的。" >&2
+	echo "请运行 npx markdown-toc -i README.md --bullets=- 并重新 git add README.md。" >&2
+	exit 1
+fi

@@ -95,7 +95,7 @@ onUnmounted(() => {
 async function logout() {
   error.value = ''
   try {
-    await api('sms/logout', {})
+    await api('account/logout', {})
     await refresh()
   } catch (e) { error.value = message(e) }
 }
@@ -190,7 +190,7 @@ async function logout() {
                 退出会删除本机保存的登录会话。
               </NPopconfirm>
               <template v-else>
-                <NButton v-if="account?.can_retry_restore" type="primary" @click="async () => { try { await api('sms/restore', {}); await refresh() } catch (e) { error = message(e) } }">恢复会话</NButton>
+                <NButton v-if="account?.can_retry_restore" type="primary" @click="async () => { try { await api('account/restore', {}); await refresh() } catch (e) { error = message(e) } }">恢复会话</NButton>
                 <NButton :disabled="account?.restoring" @click="login = true">登录</NButton>
               </template>
             </section>

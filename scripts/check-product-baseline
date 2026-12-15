@@ -96,7 +96,7 @@ def check(binary, root, *, broken=False, updating=False):
             assert status["build"] is None and status["managed"] and not status["updating"], status
             assert bool(status["error"]) == broken, status
             request(port, "/api/catalog", 503)
-            account = request(port, "/api/sms/status")
+            account = request(port, "/api/account/status")
             assert not account["authenticated"] and not account["restoring"], account
             assert request(port, "/api/acceleration") is None
             # Axum may answer before polling the graceful-shutdown future.

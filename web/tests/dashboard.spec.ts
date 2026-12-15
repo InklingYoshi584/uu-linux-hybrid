@@ -42,12 +42,12 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
           return route.fulfill({ json: { build: state.build, changed: true } })
         }
         return route.fulfill({ json: { build: state.build, catalog_ready: Boolean(state.build), error: null, managed: true, updating: inUpdate, update_stage: inUpdate ? stageLabels[updateStep - 1] : null, update_step: inUpdate ? updateStep : null } })
-      case 'sms/status': return route.fulfill({ json: state.account })
-      case 'sms/send': return route.fulfill({ json: { result: 200, attempt: 'fixture' } })
-      case 'sms/verify':
+      case 'account/status': return route.fulfill({ json: state.account })
+      case 'account/sms/send': return route.fulfill({ json: { result: 200, attempt: 'fixture' } })
+      case 'account/sms/verify':
         state.account = { ...signedOut, authenticated: true, persisted: true }
         return route.fulfill({ json: { result: 200, authenticated: true } })
-      case 'sms/restore':
+      case 'account/restore':
         state.account = { ...signedOut, authenticated: true, persisted: true }
         return route.fulfill({ status: 204 })
       case 'acceleration': return route.fulfill({ json: state.active })
@@ -100,8 +100,14 @@ test('空卷安装后可以浏览游戏并在详情完成登录', async ({ page 
   await page.getByRole('link', { name: /Steam 商店/ }).click()
   await page.getByRole('button', { name: '登录网易账号' }).click()
   await page.getByLabel('手机号').fill('10000000000')
+  await expect(page.getByRole('button', { name: '获取验证码' })).toBeDisabled()
+  await page.getByRole('checkbox', { name: /我已阅读并同意/ }).check()
   await page.getByRole('button', { name: '获取验证码' }).click()
   await page.getByLabel('验证码', { exact: true }).fill('000000')
+  const agreement = page.getByRole('checkbox', { name: /我已阅读并同意/ })
+  await agreement.uncheck()
+  await expect(page.getByRole('dialog').getByRole('button', { name: '登录', exact: true })).toBeDisabled()
+  await agreement.check()
   await page.getByRole('dialog').getByRole('button', { name: '登录', exact: true }).click()
   await expect(page.getByRole('button', { name: '自动加速' })).toBeEnabled()
   const selector = page.locator('#zone-select')
@@ -142,7 +148,7 @@ test('迁移提示可恢复，更新期间仍能从概览停止加速', async ({
   await page.getByRole('button', { name: '停止加速' }).click()
   await expect(page.getByRole('heading', { name: '暂无加速会话' })).toBeVisible()
   backend.completeUpdate()
-  expect(backend.actions).toEqual(['sms/restore', 'components', 'acceleration/stop'])
+  expect(backend.actions).toEqual(['account/restore', 'components', 'acceleration/stop'])
 })
 
 test('桌面浅色与手机深色页面可用', async ({ page }, info) => {
@@ -180,7 +186,7 @@ test('失败的首装可重试，过期会话返回登录入口', async ({ page 
 test('组件和账号查询失败时，概览仍能发现并停止已运行的会话', async ({ page }) => {
   const backend = await fixture(page, { active: { ...session } })
   await page.route('**/api/components', route => route.fulfill({ status: 503 }))
-  await page.route('**/api/sms/status', route => route.fulfill({ status: 503 }))
+  await page.route('**/api/account/status', route => route.fulfill({ status: 503 }))
   await page.goto('/')
   await expect(page.getByRole('alert')).toContainText('组件状态可能已过期')
   await expect(page.getByRole('alert')).toContainText('账号状态可能已过期')
@@ -205,7 +211,7 @@ test('普通查询超时后仍可重新读取状态', async ({ page }) => {
   let recover: () => void = () => {}
   const recovered = new Promise<void>(resolve => { recover = resolve })
   let reads = 0
-  await page.route('**/api/sms/status', async route => {
+  await page.route('**/api/account/status', async route => {
     ++reads
     await recovered
     await route.fulfill({ json: { ...signedOut, authenticated: true, account_label: '本地测试账号' } }).catch(() => {})
@@ -259,7 +265,7 @@ test('首装完成时等待旧查询结束，再用新的状态恢复登录', as
   backend.completeUpdate()
   await response
   releaseOldRead()
-  await expect.poll(() => backend.actions).toContain('sms/restore')
+  await expect.poll(() => backend.actions).toContain('account/restore')
   await expect(page.getByRole('button', { name: '网易账号', exact: true })).toBeVisible()
 })
 
@@ -289,4 +295,17 @@ test('离线自检使用独立超时，页面显示后台任务仍在运行', as
   expect(await page.evaluate(() => (window as unknown as { testTimeouts: number[] }).testTimeouts)).toContain(120_000)
   running = false
   await expect(probe).toBeEnabled()
+})
+
+test('登录窗口说明扫码限制，只提供手机验证码', async ({ page }) => {
+  const backend = await fixture(page)
+  await page.goto('/')
+  await page.getByRole('button', { name: '登录', exact: true }).click()
+  await page.getByRole('button', { name: '微信扫码' }).click()
+  await expect(page.getByText('暂不支持微信扫码登录。')).toBeVisible()
+  await expect(page.getByLabel('手机号')).toHaveCount(0)
+  await page.getByRole('button', { name: '手机验证码' }).click()
+  await expect(page.getByRole('button', { name: '获取登录码' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '获取验证码' })).toBeDisabled()
+  expect(backend.actions).toEqual([])
 })

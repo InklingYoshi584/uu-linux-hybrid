@@ -49,7 +49,7 @@ function refreshState<T>(label: string, state: Ref<T>, query: () => Promise<T>) 
 const refreshService = refreshState('控制服务', service, () => api<ServiceState>('service'))
 const refreshComponents = refreshState('组件', components, () => api<ComponentState>('components'))
 const refreshAccount = refreshState('账号', account, async () => {
-  try { return await api<AccountState>('sms/status') }
+  try { return await api<AccountState>('account/status') }
   catch (error) {
     if (error instanceof ApiError && error.status === 404) return null
     if (error instanceof ApiError && error.status === 409) return account.value
@@ -81,7 +81,7 @@ export async function updateComponents(mode: 'check' | 'repair' = 'check') {
       : result.changed ? `已启用构建 ${result.build}` : `构建 ${result.build} 已是当前版本`
     await refresh()
     if (firstInstall && account.value?.can_retry_restore && installed.value) {
-      await api('sms/restore', {}).catch(() => {})
+      await api('account/restore', {}).catch(() => {})
       await refresh()
     }
   } catch (error) {

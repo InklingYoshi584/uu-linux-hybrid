@@ -11,13 +11,12 @@ mod host_dns;
 mod host_link;
 mod https_fixture;
 mod journal;
-mod qr;
 mod steam_probe;
 mod tun;
 mod web;
 mod wine;
 
-use axum::{Router, middleware};
+use axum::middleware;
 use std::time::Instant;
 
 use journal::{Journal, Outcome, Step};
@@ -119,17 +118,15 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     );
     let catalog = catalog::routes(components.clone());
     let run = engine_run::EngineRun::default();
-    let account = if sms_login {
-        account::routes(components.clone(), run.clone(), journal.clone())
-    } else {
+    if !sms_login {
         startup.check(
             "account",
             Instant::now(),
             Step::new("登录会话", Outcome::Skipped, "本次启动未启用账号控制接口。"),
             vec![],
         );
-        Router::new()
-    };
+    }
+    let account = account::routes(components.clone(), run.clone(), journal.clone(), sms_login);
     let (shutdown_flag, shutting_down) = tokio::sync::watch::channel(false);
     let app = web::routes(web::Service {
         account_enabled: sms_login,
@@ -149,7 +146,6 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     ))
     .merge(catalog)
     .merge(account)
-    .merge(qr::routes(journal))
     .layer(middleware::from_fn_with_state(access, web::local_only));
 
     if environment_ready && catalog_ready {

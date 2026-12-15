@@ -61,6 +61,6 @@ END_ARCHIVE
     actual=\$(cat "\$dir/helper" "\$dir/archive" | sha256sum)
     [[ \$actual == '$digest' ]] || { echo '安装文件校验失败。' >&2; exit 1; }
     base64 -d "\$dir/archive" | tar -xzf - -C "\$dir"
-    sh "\$dir/helper" "\$1" </dev/null
+    bash "\$dir/helper" "\$1" </dev/null
 }
 FOOTER

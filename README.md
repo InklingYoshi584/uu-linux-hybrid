@@ -62,22 +62,23 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 
 </details>
 
-安装时会用到 sudo，并将当前用户加入 `uu-linux-hybrid` 组。首次安装后记得注销再登录。
+安装时会用到 sudo，并将当前用户加入 `uu-linux-hybrid` 组。如果提示权限未生效，注销再登录即可。更新或修复也用这条安装命令，同版且服务正常时不会中断加速。
 
 <details>
 <summary>具体装了哪些文件？</summary>
 
 ```text
 /usr/local/libexec/uu-linux-hybrid-hostd
-/usr/local/lib/uu-linux-hybrid/host.sha256
+/usr/local/lib/uu-linux-hybrid/host.state
 /usr/local/lib/sysusers.d/uu-linux-hybrid.conf
 /etc/systemd/system/uu-linux-hybrid-host.socket
 /etc/systemd/system/uu-linux-hybrid-host@.service
+~/.config/systemd/user/.uu-linux-hybrid-host-relay.state
 ~/.config/systemd/user/uu-linux-hybrid-host-relay.socket
 ~/.config/systemd/user/uu-linux-hybrid-host-relay.service
 ```
 
-最后两个是 Rootless Podman 用的用户中继。如果设置了 `XDG_CONFIG_HOME`，就用它代替 `~/.config`。
+最后三个是 Rootless Podman 用的用户中继和安装清单。如果设置了 `XDG_CONFIG_HOME`，就用它代替 `~/.config`。
 
 [安装脚本](packaging/helper) · [权限和卸载说明](docs/container.md#安装和卸载的范围)
 

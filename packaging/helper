@@ -1,116 +1,246 @@
-#!/bin/sh
-set -eu
-
+#!/bin/bash
+set -euo pipefail
+umask 022
+trap 'printf "操作失败（第 %s 行），请检查上方错误后重试。\n" "$LINENO" >&2' ERR
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-system=/etc/systemd/system
-binary=/usr/local/libexec/uu-linux-hybrid-hostd
-socket=uu-linux-hybrid-host.socket
-service=uu-linux-hybrid-host@.service
+dir=$(cd -- "$(dirname -- "$0")" && pwd)
 group=uu-linux-hybrid
-sysusers=/usr/local/lib/sysusers.d/$group.conf
-relay=uu-linux-hybrid-host-relay
+host=$group-host
+system=/etc/systemd/system
+action=${1:-}
+case $action in install|uninstall) ;; *) fail '请指定 install 或 uninstall。' ;; esac
+[[ $# == 1 || ( $# == 2 && ${2-} == check ) ]] || fail '只接受一个操作。'
+uid=$(id -u)
+ctl=(systemctl)
+if [[ $uid == 0 ]]; then
+    account=${SUDO_USER:-}
+    [[ $account =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ && $(id -u "$account") != 0 ]] || fail '请从普通用户会话调用 helper。'
+    owner=$(id -u "$account"):$account
+    units=$system
+    socket=$host.socket
+    service=$host@.service
+    runtime=/run/$host
+    manifest=/usr/local/lib/uu-linux-hybrid/host.state
+    dirs=(/usr/local/lib /usr/local/lib/uu-linux-hybrid /usr/local/lib/sysusers.d /usr/local/libexec)
+    files=("$units/$socket" "$units/$service" "/usr/local/lib/sysusers.d/$group.conf" "/usr/local/libexec/${host}d")
+    sources=("$dir/$socket" "$dir/$service" "$dir/sysusers.d/$group.conf" "$dir/${host}d")
+    for path in /usr/libexec/"${host}d" /{usr/lib,etc}/sysusers.d/"$group.conf" \
+        /usr/{,local/}lib/systemd/system/{"$socket","$service"}; do
+        [[ ! -e $path && ! -L $path ]] || fail "检测到其他安装，请通过原安装方式管理 $path"
+    done
+else
+    # The parent keeps the same inode locked across both sudo and user operations.
+    exec 9</usr/local
+    flock -n 9 || fail '已有安装或卸载任务，请稍后重试。'
+    echo 'UU Linux Hybrid · 宿主网络助手'
+    echo '[1/4] 检查系统环境和安装清单'
+    owner=$uid
+    ctl+=(--user)
+    config=${XDG_CONFIG_HOME:-$HOME/.config}
+    [[ $config == /* ]] || fail '请使用绝对路径设置 XDG_CONFIG_HOME。'
+    units=$config/systemd/user
+    socket=$host-relay.socket
+    service=$host-relay.service
+    runtime=${XDG_RUNTIME_DIR:?请在已登录的用户会话中运行}/$host-relay
+    manifest=$units/.$host-relay.state
+    dirs=("$config" "$config/systemd" "$units")
+    files=("$units/$socket" "$units/$service")
+    sources=("$dir/$socket" "$dir/$service")
+fi
+wants=$units/sockets.target.wants
+dirs+=("$wants" "$runtime")
+link=$wants/$socket
 
-[ "$#" = 1 ] || fail "请指定 install 或 uninstall。"
-case "${1:-}" in
-    install|uninstall) action=$1 ;;
-    *) fail '用法: helper install | helper uninstall' ;;
-esac
+# Only fixed paths above are actionable. Never source a manifest or use it as a path list.
+declare -A state=()
+exists() { [[ -e $1 || -L $1 ]]; }
+digest() { local sum; sum=$(sha256sum <"$1") || return 1; echo "${sum%% *}"; }
+save() {
+    local key tmp
+    mkdir -p -- "$(dirname "$manifest")"
+    tmp=$(mktemp "$manifest.XXXXXXXX")
+    for key in "${!state[@]}"; do printf '%s %s\n' "$key" "${state[$key]}"; done >"$tmp"
+    mv -fT -- "$tmp" "$manifest"
+}
+managed=false
+if exists "$manifest"; then
+    [[ -f $manifest && ! -L $manifest && $(stat -c %u "$manifest") == "$EUID" ]] || fail "清单不可信，请检查 $manifest"
+    while read -r key value; do
+        [[ $key =~ ^[a-z0-9]+$ && -n $value ]] || fail "清单损坏，请检查 $manifest"
+        state[$key]=$value
+    done <"$manifest"
+    [[ ${state[owner]-} == "$owner" ]] || fail "请使用原安装账号操作，检查 $manifest"
+    managed=true
+else
+    state[owner]=$owner
+    for i in "${!dirs[@]}"; do
+        if ! exists "${dirs[i]}"; then state[dir$i]=created; fi
+    done
+fi
+if exists "$link"; then
+    $managed && [[ -L $link && $(readlink -f "$link") == "${files[0]}" ]] || fail "请检查已有的启用链接 $link"
+fi
+changed=false
+for i in "${!files[@]}"; do
+    path=${files[i]}
+    if [[ ${state[tmp$i]-} ]]; then
+        [[ ${state[tmp$i]} =~ ^[a-zA-Z0-9]{8}$ ]] || fail "临时文件记录无效，请检查 $manifest"
+        stage[i]=$path.${state[tmp$i]}
+    fi
+    mode=644
+    if [[ $i == 3 ]]; then mode=755; fi
+    modes[i]=$mode
+    current=missing
+    if exists "$path"; then
+        $managed && [[ -f $path && ! -L $path ]] || fail "拒绝覆盖其他安装或自定义文件 $path"
+        current=$(digest "$path")
+        [[ $current == "${state[file$i]-}" || $current == "${state[next$i]-}" ]] ||
+            fail "文件已修改，请先备份并移开 $path 后重试。"
+        state[file$i]=$current
+    fi
+    if [[ $action == install ]]; then
+        state[next$i]=$(digest "${sources[i]}")
+        if [[ $current != "${state[next$i]}" || $(stat -c %a:%u:%g "$path") != "$mode:$EUID:$(id -g)" ]]; then
+            changed=true
+            replace[i]=yes
+        fi
+    fi
+done
 
-if [ "$(id -u)" != 0 ]; then
-    units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-    for unit in "$relay.socket" "$relay.service"; do
-        if [ -L "$units/$unit" ] || { [ -e "$units/$unit" ] && ! cmp -s "$dir/$unit" "$units/$unit"; }; then
-            fail "用户单元已自定义，请先检查 $units/$unit"
+group_info() {
+    local record
+    gid='' members=''
+    if record=$(getent group "$group"); then
+        IFS=: read -r _ _ gid members <<<"$record"
+        [[ $gid =~ ^[0-9]+$ ]] || fail "无法读取 $group 的组号。"
+        [[ ${state[gid]:-$gid} == "$gid" ]] || fail "系统组编号已变更，请检查 $group。"
+    elif [[ $? != 2 ]]; then fail "无法查询系统组 $group。"; fi
+}
+member() { [[ " $(id -Gn "$account") " == *" $group "* ]]; }
+grant() {
+    if [[ -z $gid ]]; then
+        state[group]=created
+        unset 'state[gid]'
+        save
+        systemd-sysusers "${files[2]}"
+        group_info
+        [[ $gid ]] || fail "创建 $group 失败。"
+    fi
+    if [[ ! ${state[gid]-} ]]; then state[gid]=$gid; save; fi
+    if ! member; then
+        state[member]=added
+        save
+        usermod -aG "$group" "$account"
+    fi
+}
+revoke() {
+    [[ $gid ]] || return 0
+    if [[ ${state[member]-} && ,$members, == *",$account,"* ]]; then
+        gpasswd -d "$account" "$group" >/dev/null
+        group_info
+    fi
+    if [[ ${state[group]-} == created && $gid ]]; then
+        local primary
+        primary=$(getent passwd | awk -F: -v g="$gid" '$4 == g {print $1}')
+        if [[ -n $members || -n $primary ]]; then
+            echo "保留仍有成员的系统组 $group。"
+        else
+            groupdel "$group"
+        fi
+    fi
+}
+stop_units() {
+    if "${ctl[@]}" is-active --quiet "$socket"; then "${ctl[@]}" stop "$socket"; fi
+    if [[ $uid == 0 ]]; then
+        # ExecStopPost releases routes and DNS before hostd can be replaced.
+        systemctl stop "$host@*.service"
+        for lease in /run/"$host"-*/lease; do
+            [[ ! -e $lease ]] || fail "网络会话尚未清理，请检查 $lease 后重试。"
+        done
+    elif "${ctl[@]}" is-active --quiet "$service"; then
+        "${ctl[@]}" stop "$service"
+    fi
+}
+install_units() {
+    local i path tmp
+    if $changed; then
+        state[reload]=yes
+        save
+        if $managed; then stop_units; fi
+        for i in "${!files[@]}"; do
+            path=${files[i]}
+            if [[ ${replace[i]-} ]]; then
+                mkdir -p -- "$(dirname "$path")"
+                if [[ ${stage[i]-} ]]; then rm -f -- "${stage[i]}"; fi
+                tmp=$(mktemp "$path.XXXXXXXX")
+                state[tmp$i]=${tmp##*.}
+                save
+                install -m "${modes[i]}" -- "${sources[i]}" "$tmp"
+                mv -fT -- "$tmp" "$path"
+                unset "state[tmp$i]"
+            fi
+            state[file$i]=${state[next$i]}
+            unset "state[next$i]"
+        done
+    fi
+    if [[ $uid == 0 ]]; then
+        if ! $changed; then echo '宿主文件与镜像一致，跳过替换。'; fi
+        echo '[3/4] 检查用户权限'
+        grant
+    fi
+    if [[ ${state[reload]-} ]]; then
+        "${ctl[@]}" daemon-reload
+        unset 'state[reload]'
+        save
+    fi
+    if ! "${ctl[@]}" is-enabled --quiet "$socket"; then
+        "${ctl[@]}" enable --quiet "$socket"
+    fi
+    if ! "${ctl[@]}" is-active --quiet "$socket"; then "${ctl[@]}" start "$socket"; fi
+    "${ctl[@]}" is-active --quiet "$socket" || fail "启动失败，请检查 $socket"
+}
+uninstall_units() {
+    local i
+    $managed || return 0
+    stop_units
+    # Remove only our enablement link, preserving unrelated aliases and parent directories.
+    rm -f -- "$link"
+    rm -f -- "${files[@]}" "${stage[@]}"
+    "${ctl[@]}" daemon-reload
+    if [[ $uid == 0 ]]; then revoke; fi
+    rm -f -- "$manifest"
+    for ((i=${#dirs[@]}-1; i>=0; --i)); do
+        if [[ ${state[dir$i]-} && -d ${dirs[i]} ]]; then
+            rmdir --ignore-fail-on-non-empty -- "${dirs[i]}"
         fi
     done
-    if [ "$action" = install ]; then
-        systemctl --user show-environment >/dev/null
-        source=$dir/uu-linux-hybrid-hostd
-        case "$("$source" --version)" in
-            "uu-linux-hybrid-hostd "*) ;;
-            *) fail '辅助程序无法运行，请检查宿主系统依赖。' ;;
-        esac
-        sudo /bin/sh "$dir/helper" install </dev/null
-        mkdir -p "$units"
-        install -m 0644 "$dir/$relay.socket" "$dir/$relay.service" "$units/"
-        systemctl --user daemon-reload
-        systemctl --user enable --now "$relay.socket"
-        if ! systemd-run --user --quiet --wait --collect --pipe /usr/bin/test -w /run/uu-linux-hybrid-host/control.sock; then
-            printf '%s\n' '用户服务尚未取得组权限，请注销所有会话后重新登录，或重启系统。' >&2
-        fi
+}
+
+if [[ $uid == 0 ]]; then
+    group_info
+    if [[ $action == uninstall ]] && ! $managed; then echo '未安装系统助手，无需清理。'; exit 0; fi
+    if [[ ${2-} == check ]]; then exit 0; fi
+    if [[ $action == install ]]; then install_units; else uninstall_units; fi
+elif [[ $action == install ]]; then
+    systemctl --user show-environment >/dev/null
+    [[ $("$dir/${host}d" --version) == "uu-linux-hybrid-hostd "* ]] || fail '请检查宿主系统依赖。'
+    echo '[2/4] 检查并安装宿主网络助手'
+    sudo /bin/bash "$dir/helper" install </dev/null
+    echo '[4/4] 检查用户中继服务'
+    install_units
+    echo '✓ 网络助手与当前镜像一致，服务已启动。'
+    if ! systemd-run --user --quiet --wait --collect --pipe /usr/bin/test -w /run/$host/control.sock; then
+        echo '用户服务尚未取得组权限，请注销所有会话后重新登录。' >&2
+    fi
+else
+    if $managed; then
+        sudo /bin/bash "$dir/helper" uninstall check </dev/null
+        echo '[2/4] 停止用户中继'
+        uninstall_units
     else
-        sudo /bin/sh "$dir/helper" uninstall </dev/null
-        if [ -f "$units/$relay.socket" ]; then
-            systemctl --user disable --now "$relay.socket"
-            systemctl --user stop "$relay.service"
-        fi
-        rm -f "$units/$relay.socket" "$units/$relay.service"
-        systemctl --user daemon-reload
+        echo '[2/4] 未安装用户中继，跳过。'
     fi
-    exit 0
+    echo '[3/4] 清理宿主服务和安装时添加的权限'
+    sudo /bin/bash "$dir/helper" uninstall </dev/null
+    echo '[4/4] ✓ 网络助手已卸载。'
 fi
-
-account=${SUDO_USER:-}
-case "$account" in
-    ''|root|*[!a-zA-Z0-9_-]*) fail '请从普通用户会话调用 helper。' ;;
-esac
-[ "$(id -u "$account")" != 0 ] || fail '不能授权 root。'
-if [ "$action" = install ]; then
-    source=$dir/uu-linux-hybrid-hostd
-    [ -f "$source" ] && [ -x "$source" ] || fail '缺少可执行的 uu-linux-hybrid-hostd。'
-    [ -f "$dir/$service" ] && [ -f "$dir/$socket" ] || fail '缺少系统单元。'
-fi
-
-manifest=/usr/local/lib/uu-linux-hybrid/host.sha256
-for path in /usr/libexec/uu-linux-hybrid-hostd \
-    "/usr/lib/sysusers.d/$group.conf" "/etc/sysusers.d/$group.conf" \
-    /usr/lib/systemd/system/"$socket" /usr/lib/systemd/system/"$service" \
-    /usr/local/lib/systemd/system/"$socket" /usr/local/lib/systemd/system/"$service"; do
-    if [ -e "$path" ] || [ -L "$path" ]; then
-        fail "检测到其他安装的 $path，请通过原安装方式管理。"
-    fi
-done
-set -- "$binary" "$system/$socket" "$system/$service" "$sysusers"
-[ ! -L "$manifest" ] || fail "安装清单不能是符号链接。"
-for path do
-    [ ! -L "$path" ] || fail "拒绝修改符号链接 $path"
-    if [ ! -f "$manifest" ] && [ -e "$path" ]; then
-        fail "检测到非安装器管理的文件 $path"
-    fi
-done
-if [ -f "$manifest" ]; then
-    current=$(sha256sum "$@") || fail "安装文件缺失，请检查 $manifest"
-    [ "$current" = "$(cat "$manifest")" ] || fail "安装文件已修改，请检查 $manifest"
-    systemctl stop "$socket"
-    # Blocking stop waits for ExecStopPost before replacing the running helper.
-    systemctl stop 'uu-linux-hybrid-host@*.service'
-    for lease in /run/uu-linux-hybrid-host-*/lease; do
-        [ ! -e "$lease" ] || fail "网络会话尚未清理，请检查 $lease"
-    done
-elif [ "$action" = uninstall ]; then
-    exit 0
-fi
-if [ "$action" = install ]; then
-    install -D -o root -g root -m 0644 "$dir/sysusers.d/$group.conf" "$sysusers"
-    systemd-sysusers "$sysusers"
-    case " $(id -Gn "$account") " in
-        *" $group "*) ;;
-        *) usermod -aG "$group" "$account"
-           printf '%s\n' '已加入 uu-linux-hybrid 组，请注销所有会话后重新登录。' ;;
-    esac
-fi
-if [ "$action" = uninstall ]; then
-    systemctl disable "$socket"
-    rm -f -- "$@" "$manifest"
-    systemctl daemon-reload
-    exit 0
-fi
-
-install -d -o root -g root -m 0755 /usr/local/libexec
-install -o root -g root -m 0755 -- "$source" "$binary"
-install -o root -g root -m 0644 "$dir/$socket" "$dir/$service" "$system/"
-install -d -m 0755 "$(dirname "$manifest")"
-sha256sum "$@" > "$manifest"
-systemctl daemon-reload
-systemctl enable --now "$socket"

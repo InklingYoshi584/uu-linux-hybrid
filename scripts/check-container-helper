@@ -1,43 +1,55 @@
 #!/bin/bash
-# All simulated system and user changes stay inside a disposable, offline container.
+# Run real group tools on a disposable filesystem. Never run the fixture on the host.
 set -euo pipefail
 image=${1:?请指定本地镜像}
 podman run --pull=never --rm --network=none "$image" helper export |
-podman run --pull=never --rm -i --network=none --user 0 --entrypoint bash "$image" -ec '
-cat >/tmp/installer
-cd /tmp
-test "$(head -1 installer)" = "#!/bin/bash"
+podman run --pull=never --rm -i --network=none --user 0 --entrypoint bash "$image" -ec "$(cat <<'FIXTURE'
+cd /tmp || exit 1
+cat >installer
 bash -n installer
-mkdir mocks
-export PATH=/tmp/mocks:$PATH HOME=/tmp/home
-cat >mocks/id <<EOF
-#!/bin/sh
-case "\$*" in
-  -u) echo "\${FAKE_UID:-1000}" ;;
-  "-u tester") echo 1000 ;;
-  "-Gn tester") xargs </tmp/groups ;;
-  *) exit 1 ;;
-esac
+mkdir mocks /tmp/runtime
+export HOME=/tmp/home XDG_CONFIG_HOME=/tmp/home/.config XDG_RUNTIME_DIR=/tmp/runtime
+mkdir "$HOME"
+useradd -M -u 1000 tester
+export PATH=/tmp/mocks:$PATH
+cat >mocks/id <<'EOF'
+#!/bin/bash
+if [[ $* == -u ]]; then echo "${FAKE_UID:-1000}"; else exec /usr/bin/id "$@"; fi
 EOF
-cat >mocks/sudo <<EOF
-#!/bin/sh
-test "\$(readlink /proc/self/fd/0)" = /dev/null || exit 3
+cat >mocks/sudo <<'EOF'
+#!/bin/bash
+test "$(readlink /proc/self/fd/0)" = /dev/null || exit 3
 echo sudo >>/tmp/events
-test -z "\${CANCEL:-}" || exit 1
+test -z "${CANCEL:-}" || exit 1
 export FAKE_UID=0 SUDO_USER=tester
-exec "\$@"
+exec "$@"
 EOF
-cat >mocks/systemctl <<EOF
-#!/bin/sh
-echo "\$*" >>/tmp/events
+cat >mocks/systemctl <<'EOF'
+#!/bin/bash
+set -eu
+base=/etc/systemd/system
+if [[ $1 == --user ]]; then base=$XDG_CONFIG_HOME/systemd/user; shift; fi
+unit=${!#}
+link=$base/sockets.target.wants/$unit
+case $1 in
+  is-enabled) test -L "$link";;
+  is-active) test -e "/tmp/$unit.active";;
+  enable) mkdir -p "$(dirname "$link")"; ln -s "$base/$unit" "$link";;
+  start) touch "/tmp/$unit.active";;
+  stop) rm -f "/tmp/$unit.active";;
+esac
+echo "$*" >>/tmp/events
 EOF
-ln -s systemctl mocks/systemd-run
-ln -s systemctl mocks/systemd-sysusers
-echo "echo uu-linux-hybrid >>/tmp/groups" >mocks/usermod
+echo "exec groupadd -r uu-linux-hybrid" >mocks/systemd-sysusers
+ln -s /bin/true mocks/systemd-run
+cat >mocks/mv <<'EOF'
+#!/bin/bash
+/bin/mv "$@" || exit 1
+if [[ ${BREAK_AT:-} == "${!#}" ]]; then kill -KILL "$PPID"; fi
+EOF
 chmod +x mocks/*
-echo existing >/tmp/groups
 touch events
-reject() { if "$@" >/dev/null 2>&1; then echo "unexpected success $*" >&2; exit 1; fi; }
+reject() { if "$@" >failure 2>&1; then echo "unexpected success $*" >&2; exit 1; fi; }
 head -c 10000 installer >short
 reject bash -s -- install <short
 sed "/^END_HELPER$/i # changed" installer >bad
@@ -45,35 +57,123 @@ reject bash bad install
 sed "/^END_ARCHIVE$/i AAAA" installer >bad
 reject bash bad uninstall
 test ! -s events
-binary=/usr/local/libexec/uu-linux-hybrid-hostd
+group=uu-linux-hybrid
+host=$group-host
+binary=/usr/local/libexec/${host}d
+payload=/usr/local/share/$group/host
+manifest=/usr/local/lib/$group/host.state
+socket=/etc/systemd/system/$host.socket
+relay=$XDG_CONFIG_HOME/systemd/user/$host-relay.socket
 reject env CANCEL=1 bash -s -- install <installer
 grep -qx sudo events
 test ! -e "$binary" && test ! -e "$HOME/.config" || exit 1
-package=/usr/lib/systemd/system/uu-linux-hybrid-host.socket
+package=/usr/lib/systemd/system/$host.socket
 mkdir -p /usr/lib/systemd/system /etc/systemd/system
 echo native >"$package"
 reject bash installer install
 reject bash installer uninstall
 grep -qx native "$package"
 rm "$package"
+clean() {
+    test ! -e "$binary"
+    test ! -e "$manifest"
+    test ! -e "$socket"
+    test ! -e /etc/systemd/system/$host@.service
+    test ! -e "$HOME/.config"
+    test ! -e /usr/local/lib/$group
+    test ! -e /etc/systemd/system/sockets.target.wants
+    test ! -e /usr/local/lib/sysusers.d/$group.conf
+    reject getent group "$group"
+}
 bash -s -- install <installer
-cmp "$binary" /usr/local/share/uu-linux-hybrid/host/uu-linux-hybrid-hostd
-sha256sum -c /usr/local/lib/uu-linux-hybrid/host.sha256
-mkdir /run/uu-linux-hybrid-host-test
-touch /run/uu-linux-hybrid-host-test/lease
-reject bash installer install
-rm /run/uu-linux-hybrid-host-test/lease
+cmp "$binary" "$payload/${host}d"
+grep -q tester < <(getent group "$group")
+echo keep >"$binary.new"
+echo keep >"$manifest.tmp"
+touch /run/keep
+mkdir /run/$host-test
+touch /run/$host-test/lease
+: >events
 bash installer install
-test "$(grep -cx uu-linux-hybrid groups)" = 1
-grep -qx existing groups
-echo changed >>"$binary"
+bash installer install
+reject grep -E "^(stop|start|enable|daemon-reload)" events
+rm "$host.socket.active" "$host-relay.socket.active" /etc/systemd/system/sockets.target.wants/$host.socket
+bash installer install
+test -e "$host.socket.active"
+test -e "$host-relay.socket.active"
+test -L /etc/systemd/system/sockets.target.wants/$host.socket
 reject bash installer uninstall
-cp /usr/local/share/uu-linux-hybrid/host/uu-linux-hybrid-hostd "$binary"
+test -f "$manifest"
+rm /run/$host-test/lease
+bash installer install
+echo changed >>"$binary"
+reject bash installer install
+reject bash installer uninstall
+test -f "$relay"
+cp "$payload/${host}d" "$binary"
+echo changed >>"$relay"
+reject bash installer install
+reject bash installer uninstall
+cp "$payload/$host-relay.socket" "$relay"
+rm "$socket" "$relay"
+chmod 600 "$binary"
+bash installer install
+test "$(stat -c %a "$binary")" = 755
+test -f "$socket"
+test -f "$relay"
+rm "$socket" "$relay"
 bash -s -- uninstall <installer
 bash installer uninstall
-test ! -e "$binary"
-test ! -e "$HOME/.config/systemd/user/uu-linux-hybrid-host-relay.socket"
-grep -qx existing groups
-grep -qx uu-linux-hybrid groups
+bash installer uninstall
+grep -qx keep "$binary.new"
+grep -qx keep "$manifest.tmp"
+rm "$binary.new" "$manifest.tmp"
+rmdir /usr/local/lib/$group
+clean
+for path in "$socket" "$relay"; do
+    reject env BREAK_AT="$path" bash installer install
+    test -e "$path"
+    bash installer install
+    bash installer uninstall
+    clean
+    reject env BREAK_AT="$path" bash installer install
+    bash installer uninstall
+    clean
+done
+for action in install uninstall; do
+    flock /usr/local bash -c "if bash installer $action; then exit 1; fi"
+done
+clean
+echo "# new" >>"$payload/$host-relay.socket"
+echo "# new" >>"$payload/$host.socket"
+/usr/local/bin/uu-linux-hybrid-entrypoint helper export >updated
+bash installer install
+reject env BREAK_AT="$socket" bash updated install
+bash updated install
+cmp "$relay" "$payload/$host-relay.socket"
+cmp "$socket" "$payload/$host.socket"
+bash updated uninstall
+clean
+mkdir -p /etc/systemd/system/sockets.target.wants "$XDG_CONFIG_HOME/systemd/user"
+echo keep >"$XDG_CONFIG_HOME/systemd/user/custom.service"
+groupadd "$group"
+bash installer install
+bash installer uninstall
+getent group "$group"
+reject grep -q tester < <(getent group "$group")
+usermod -aG "$group" tester
+bash installer install
+bash installer uninstall
+grep -q tester < <(getent group "$group")
+groupdel "$group"
+bash installer install
+useradd -M -G "$group" other
+bash installer uninstall
+grep -q other < <(getent group "$group")
+reject grep -q tester < <(getent group "$group")
+test -d /etc/systemd/system/sockets.target.wants
+grep -qx keep "$XDG_CONFIG_HOME/systemd/user/custom.service"
+test -e /run/keep
 echo PASS
-'
+FIXTURE
+)"

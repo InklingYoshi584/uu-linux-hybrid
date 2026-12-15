@@ -36,15 +36,17 @@ bash helper.sh install
 | 范围 | 文件与作用 |
 | --- | --- |
 | 系统程序 | `/usr/local/libexec/uu-linux-hybrid-hostd`，只提供网络会话与清理入口 |
-| 文件清单 | `/usr/local/lib/uu-linux-hybrid/host.sha256` 记录安装的四个系统文件。发现原生安装或清单不符时停止操作 |
+| 安装清单 | 系统端使用 `/usr/local/lib/uu-linux-hybrid/host.state`，用户端使用中继单元旁的 `.uu-linux-hybrid-host-relay.state`。分别记录文件摘要、安装账号和资源归属 |
 | 系统单元 | `/etc/systemd/system/` 下的 `uu-linux-hybrid-host.socket` 和 `uu-linux-hybrid-host@.service` |
 | 授权组 | `/usr/local/lib/sysusers.d/uu-linux-hybrid.conf` 声明系统组。系统套接字属主为 root，属组为 uu-linux-hybrid，权限为 0660 |
 | 用户中继 | `$XDG_CONFIG_HOME/systemd/user/` 下的 `uu-linux-hybrid-host-relay.socket` 和同名 service。未设置 XDG 时使用 `~/.config` |
 | 临时资源 | systemd 在 `/run` 和用户运行目录管理套接字和租约，辅助服务在会话结束时撤销网络设置 |
 
-安装时脚本把调用 sudo 的普通用户加入组。卸载时保留系统组和已有成员，再次安装后这些成员仍可访问。管理员可用 `sudo gpasswd -d 用户名 uu-linux-hybrid` 撤销成员资格，原有进程的组权限在会话结束后释放。
+请始终用同一普通用户和配置目录运行。安装器用 `flock` 防止并发操作。重复运行 `install` 会补齐缺失文件、修正权限、启用并启动已停用的套接字。文件和服务正常时不会重启。需要替换宿主程序或单元时，安装器会先停止接入，等待网络租约清理。
 
-重装或卸载会先停止接入并等待现有会话退出。脚本只删除指定文件，不递归删除目录。自定义用户中继单元会中止操作。辅助程序的[入口](../crates/hostd/src/main.rs)、[网络租约](../crates/hostd/src/lib.rs)、[DNS 转发](../crates/hostd/src/dns.rs)和[安装脚本](../packaging/helper)均可单独查阅。
+中途退出后可以重跑原命令。若提示文件被修改，请先检查提示的路径，备份并移开自定义文件后再重试。不要手动删除清单。原生安装由原包管理器或 Makefile 管理。
+
+辅助程序的[入口](../crates/hostd/src/main.rs)、[网络租约](../crates/hostd/src/lib.rs)、[DNS 转发](../crates/hostd/src/dns.rs)和[安装脚本](../packaging/helper)均可单独查阅。
 
 ## 更新和卸载
 
@@ -68,7 +70,7 @@ podman-compose down
 podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash -s -- uninstall
 ```
 
-这会保留镜像、专属用户组及成员、配置和 `data/`。删除安装目录前，先备份需要保留的组件和登录密钥。
+卸载会移除安装器管理的文件、启用链接及其创建的空目录，并撤销安装时新增的组成员资格。只有由安装器创建且已无成员的系统组才会删除。原有组和成员、镜像、配置和 `data/` 都会保留。已运行的进程要等退出后才会释放原有组权限。删除安装目录前，先备份需要保留的组件和登录密钥。
 
 ## 配置说明
 

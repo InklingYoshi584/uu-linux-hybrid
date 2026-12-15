@@ -58,7 +58,7 @@ sudo make install
 sudo systemd-sysusers /usr/local/lib/sysusers.d/uu-linux-hybrid.conf
 sudo usermod -aG uu-linux-hybrid "$(id -un)"
 sudo systemctl daemon-reload
-sudo systemctl enable --now uu-linux-hybrid-host.socket
+sudo systemctl enable --now uu-linux-hybrid-hostd.socket
 ```
 
 重新登录后，以普通用户启动控制端。只安装 hostd 时跳过这一步。
@@ -76,8 +76,8 @@ systemctl --user enable --now uu-linux-hybrid.service
 
 ```sh
 systemctl --user disable --now uu-linux-hybrid.service
-sudo systemctl disable --now uu-linux-hybrid-host.socket
-sudo systemctl stop 'uu-linux-hybrid-host@*.service'
+sudo systemctl disable --now uu-linux-hybrid-hostd.socket
+sudo systemctl stop 'uu-linux-hybrid-hostd@*.service'
 ```
 
 确认上述命令成功后，从源码根目录执行卸载。配置、组件、账号数据、系统组与成员关系都会保留。
@@ -101,7 +101,7 @@ make DESTDIR="${pkgdir:?请指定包暂存目录}" PREFIX=/usr install
 | `bin/` | `uu-linux-hybrid-controld` |
 | `lib/systemd/user/` | `uu-linux-hybrid.service` |
 | `libexec/` | `uu-linux-hybrid-hostd` |
-| `lib/systemd/system/` | `uu-linux-hybrid-host.socket` 和 `uu-linux-hybrid-host@.service` |
+| `lib/systemd/system/` | `uu-linux-hybrid-hostd.socket` 和 `uu-linux-hybrid-hostd@.service` |
 | `lib/sysusers.d/` | `uu-linux-hybrid.conf` |
 
 `install-host` 安装表中后三项。可用 `SYSTEM_UNIT_DIR`、`USER_UNIT_DIR`、`SYSUSERS_DIR` 指定目标系统的绝对搜索路径。单元中的运行路径只使用 `PREFIX`。设置非默认 Cargo 输出路径时可指定 `RELEASE_DIR`。卸载时沿用安装时的前缀和目录选项。

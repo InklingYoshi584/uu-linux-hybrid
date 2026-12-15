@@ -54,24 +54,44 @@ head -c 10000 installer >short
 reject bash -s -- install <short
 sed "/^END_HELPER$/i # changed" installer >bad
 reject bash bad install
+grep -Fq "安装文件校验失败" failure
 sed "/^END_ARCHIVE$/i AAAA" installer >bad
 reject bash bad uninstall
+grep -Fq "安装文件校验失败" failure
 test ! -s events
 group=uu-linux-hybrid
-host=$group-host
-binary=/usr/local/libexec/${host}d
+host=$group-hostd
+binary=/usr/local/libexec/$host
 payload=/usr/local/share/$group/host
-manifest=/usr/local/lib/$group/host.state
+manifest=/usr/local/lib/$group/hostd.state
 socket=/etc/systemd/system/$host.socket
 relay=$XDG_CONFIG_HOME/systemd/user/$host-relay.socket
-reject env CANCEL=1 bash -s -- install <installer
+# script(1) provides the controlling terminal, while stdin still carries the installer.
+run() {
+    printf "%s\n" "${3-y}" | script -qec "bash -s -- $1 <${2:-installer}" /dev/null
+}
+for action in install uninstall; do
+    reject bash -s -- "$action" <installer
+    grep -q '未检测到交互终端' failure
+    for answer in "" n maybe; do
+        reject run "$action" installer "$answer"
+        grep -Fq "[y/N]" failure
+        grep -Fq "$binary" failure
+        grep -Fq "$relay" failure
+        grep -Fq "systemctl --user" failure
+        grep -Fq "sudo" failure
+        grep -Fq "已取消" failure
+    done
+done
+test ! -s events
+CANCEL=1 reject run install
 grep -qx sudo events
 test ! -e "$binary" && test ! -e "$HOME/.config" || exit 1
 package=/usr/lib/systemd/system/$host.socket
 mkdir -p /usr/lib/systemd/system /etc/systemd/system
 echo native >"$package"
-reject bash installer install
-reject bash installer uninstall
+reject run install
+reject run uninstall
 grep -qx native "$package"
 rm "$package"
 clean() {
@@ -85,90 +105,93 @@ clean() {
     test ! -e /usr/local/lib/sysusers.d/$group.conf
     reject getent group "$group"
 }
-bash -s -- install <installer
-cmp "$binary" "$payload/${host}d"
+run install installer YES
+cmp "$binary" "$payload/$host"
 grep -q tester < <(getent group "$group")
 echo keep >"$binary.new"
 echo keep >"$manifest.tmp"
+reject run uninstall installer ""
+test -f "$binary"
+test -f "$relay"
 touch /run/keep
-mkdir /run/$host-test
-touch /run/$host-test/lease
+mkdir /run/$group-host-test
+touch /run/$group-host-test/lease
 : >events
-bash installer install
-bash installer install
+run install
+run install
 reject grep -E "^(stop|start|enable|daemon-reload)" events
 rm "$host.socket.active" "$host-relay.socket.active" /etc/systemd/system/sockets.target.wants/$host.socket
-bash installer install
+run install
 test -e "$host.socket.active"
 test -e "$host-relay.socket.active"
 test -L /etc/systemd/system/sockets.target.wants/$host.socket
-reject bash installer uninstall
+reject run uninstall
 test -f "$manifest"
-rm /run/$host-test/lease
-bash installer install
+rm /run/$group-host-test/lease
+run install
 echo changed >>"$binary"
-reject bash installer install
-reject bash installer uninstall
+reject run install
+reject run uninstall
 test -f "$relay"
-cp "$payload/${host}d" "$binary"
+cp "$payload/$host" "$binary"
 echo changed >>"$relay"
-reject bash installer install
-reject bash installer uninstall
+reject run install
+reject run uninstall
 cp "$payload/$host-relay.socket" "$relay"
 rm "$socket" "$relay"
 chmod 600 "$binary"
-bash installer install
+run install
 test "$(stat -c %a "$binary")" = 755
 test -f "$socket"
 test -f "$relay"
 rm "$socket" "$relay"
-bash -s -- uninstall <installer
-bash installer uninstall
-bash installer uninstall
+run uninstall
+run uninstall
+run uninstall
 grep -qx keep "$binary.new"
 grep -qx keep "$manifest.tmp"
 rm "$binary.new" "$manifest.tmp"
 rmdir /usr/local/lib/$group
 clean
 for path in "$socket" "$relay"; do
-    reject env BREAK_AT="$path" bash installer install
+    BREAK_AT="$path" reject run install
     test -e "$path"
-    bash installer install
-    bash installer uninstall
+    run install
+    run uninstall
     clean
-    reject env BREAK_AT="$path" bash installer install
-    bash installer uninstall
+    BREAK_AT="$path" reject run install
+    run uninstall
     clean
 done
 for action in install uninstall; do
-    flock /usr/local bash -c "if bash installer $action; then exit 1; fi"
+    (flock 9; reject run "$action"; grep -q '已有安装或卸载任务' failure) 9</usr/local
 done
 clean
 echo "# new" >>"$payload/$host-relay.socket"
 echo "# new" >>"$payload/$host.socket"
 /usr/local/bin/uu-linux-hybrid-entrypoint helper export >updated
-bash installer install
-reject env BREAK_AT="$socket" bash updated install
-bash updated install
+run install
+BREAK_AT="$socket" reject run install updated
+run install updated
 cmp "$relay" "$payload/$host-relay.socket"
 cmp "$socket" "$payload/$host.socket"
-bash updated uninstall
+run uninstall updated
 clean
 mkdir -p /etc/systemd/system/sockets.target.wants "$XDG_CONFIG_HOME/systemd/user"
 echo keep >"$XDG_CONFIG_HOME/systemd/user/custom.service"
 groupadd "$group"
-bash installer install
-bash installer uninstall
+run install
+run uninstall
 getent group "$group"
 reject grep -q tester < <(getent group "$group")
 usermod -aG "$group" tester
-bash installer install
-bash installer uninstall
+run install
+run uninstall
 grep -q tester < <(getent group "$group")
 groupdel "$group"
-bash installer install
+run install
 useradd -M -G "$group" other
-bash installer uninstall
+run uninstall
 grep -q other < <(getent group "$group")
 reject grep -q tester < <(getent group "$group")
 test -d /etc/systemd/system/sockets.target.wants

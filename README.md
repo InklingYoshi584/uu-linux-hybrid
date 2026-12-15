@@ -34,23 +34,22 @@
 
 比较省力的方式，无需担心distro自带包兼容性问题。以下以 Rootless Podman + podman-compose 为例。[Docker（实验性）](docs/container.md#其他运行方式)。
 
-#### Step 1
+#### Step 1. 拉取镜像
 
-拉取镜像
 ```bash
 podman pull ghcr.io/scarecrow928/uu-linux-hybrid:latest
 ```
 
-#### Step 2
+#### Step 2. 安装辅助服务 `uu-linux-hybrid-hostd`
 
-安装hostd主机辅助服务。辅助服务用于创建虚拟网卡和路由，由`systemd`管理。
+辅助服务用于创建虚拟网卡和路由，由`systemd`管理。
 ```bash
 podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash -s -- install
 
 ```
 
 <details>
-<summary>卸载 hostd</summary>
+<summary>卸载 uu-linux-hybrid-hostd</summary>
 
 先停止加速，执行 `podman-compose down` 后再卸载。
 
@@ -60,20 +59,20 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 
 </details>
 
-安装时会用到 sudo，并将当前用户加入 `uu-linux-hybrid` 组。如果提示权限未生效，注销再登录即可。更新或修复也用这条安装命令，同版且服务正常时不会中断加速。
+安装和卸载都会先列出改动，输入 `y` 才会继续，直接回车就取消。安装时会用到 sudo，并将当前用户加入 `uu-linux-hybrid` 组。如果提示权限未生效，注销再登录即可。更新或修复也用这条安装命令，同版且服务正常时不会中断加速。
 
 <details>
 <summary>具体装了哪些文件？</summary>
 
 ```text
 /usr/local/libexec/uu-linux-hybrid-hostd
-/usr/local/lib/uu-linux-hybrid/host.state
+/usr/local/lib/uu-linux-hybrid/hostd.state
 /usr/local/lib/sysusers.d/uu-linux-hybrid.conf
-/etc/systemd/system/uu-linux-hybrid-host.socket
-/etc/systemd/system/uu-linux-hybrid-host@.service
-~/.config/systemd/user/.uu-linux-hybrid-host-relay.state
-~/.config/systemd/user/uu-linux-hybrid-host-relay.socket
-~/.config/systemd/user/uu-linux-hybrid-host-relay.service
+/etc/systemd/system/uu-linux-hybrid-hostd.socket
+/etc/systemd/system/uu-linux-hybrid-hostd@.service
+~/.config/systemd/user/.uu-linux-hybrid-hostd-relay.state
+~/.config/systemd/user/uu-linux-hybrid-hostd-relay.socket
+~/.config/systemd/user/uu-linux-hybrid-hostd-relay.service
 ```
 
 最后三个是 Rootless Podman 用的用户中继和安装清单。如果设置了 `XDG_CONFIG_HOME`，就用它代替 `~/.config`。
@@ -82,9 +81,9 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 
 </details>
 
-#### Step 3
+#### Step 3. 启动容器
 
-推荐以 compose 方式启动容器。 [compose.yaml](compose.yaml)。
+推荐以 compose 方式启动容器。
 
 ```yaml
 x-podman:
@@ -112,11 +111,6 @@ services:
     stop_grace_period: 30s
 ```
 
-启动容器：
-
-```bash
-podman-compose up -d
-```
 
 | 配置项 | 默认值 | 用途 |
 | --- | --- | --- |
@@ -222,7 +216,7 @@ sudo make install
 sudo systemd-sysusers /usr/local/lib/sysusers.d/uu-linux-hybrid.conf
 sudo usermod -aG uu-linux-hybrid "$(id -un)"
 sudo systemctl daemon-reload
-sudo systemctl enable --now uu-linux-hybrid-host.socket
+sudo systemctl enable --now uu-linux-hybrid-hostd.socket
 ```
 
 注销再登录，用普通用户启动控制端。

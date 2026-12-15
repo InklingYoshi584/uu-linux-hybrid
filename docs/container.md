@@ -31,15 +31,15 @@ less helper.sh
 bash helper.sh install
 ```
 
-直接安装可用 `podman run --rm "$image" helper export | bash -s -- install`，不用加 `-it`。Bash 读完整个脚本后校验脚本内的安装逻辑和压缩包。SHA-256 可发现传输损坏，镜像来源仍需自行确认。sudo 从终端读取密码。脚本通过 sudo 管理系统部分，用 `systemctl --user` 管理用户部分。日常执行 `podman-compose up -d` 不安装服务。
+直接安装可用 `podman run --rm "$image" helper export | bash -s -- install`，不用加 `-it`。Bash 读完整个脚本后校验脚本内的安装逻辑和压缩包。SHA-256 可发现传输损坏，镜像来源仍需自行确认。安装和卸载都会先列出涉及的文件、服务和权限。从终端输入 `y` 或 `yes` 确认后，sudo 才可能要求输入密码。直接回车或没有交互终端时不会修改系统。脚本通过 sudo 管理系统部分，用 `systemctl --user` 管理用户部分。日常执行 `podman-compose up -d` 不安装服务。
 
 | 范围 | 文件与作用 |
 | --- | --- |
 | 系统程序 | `/usr/local/libexec/uu-linux-hybrid-hostd`，只提供网络会话与清理入口 |
-| 安装清单 | 系统端使用 `/usr/local/lib/uu-linux-hybrid/host.state`，用户端使用中继单元旁的 `.uu-linux-hybrid-host-relay.state`。分别记录文件摘要、安装账号和资源归属 |
-| 系统单元 | `/etc/systemd/system/` 下的 `uu-linux-hybrid-host.socket` 和 `uu-linux-hybrid-host@.service` |
+| 安装清单 | 系统端使用 `/usr/local/lib/uu-linux-hybrid/hostd.state`，用户端使用中继单元旁的 `.uu-linux-hybrid-hostd-relay.state`。分别记录文件摘要、安装账号和资源归属 |
+| 系统单元 | `/etc/systemd/system/` 下的 `uu-linux-hybrid-hostd.socket` 和 `uu-linux-hybrid-hostd@.service` |
 | 授权组 | `/usr/local/lib/sysusers.d/uu-linux-hybrid.conf` 声明系统组。系统套接字属主为 root，属组为 uu-linux-hybrid，权限为 0660 |
-| 用户中继 | `$XDG_CONFIG_HOME/systemd/user/` 下的 `uu-linux-hybrid-host-relay.socket` 和同名 service。未设置 XDG 时使用 `~/.config` |
+| 用户中继 | `$XDG_CONFIG_HOME/systemd/user/` 下的 `uu-linux-hybrid-hostd-relay.socket` 和同名 service。未设置 XDG 时使用 `~/.config` |
 | 临时资源 | systemd 在 `/run` 和用户运行目录管理套接字和租约，辅助服务在会话结束时撤销网络设置 |
 
 请始终用同一普通用户和配置目录运行。安装器用 `flock` 防止并发操作。重复运行 `install` 会补齐缺失文件、修正权限、启用并启动已停用的套接字。文件和服务正常时不会重启。需要替换宿主程序或单元时，安装器会先停止接入，等待网络租约清理。
@@ -59,11 +59,11 @@ podman-compose pull
 podman-compose up -d --force-recreate
 ```
 
-镜像更新不会自动修改宿主机。需要同步更新网络助手时，停止加速后重新运行 [README 中的安装命令](../README.md#step-2)。若新版还调整了 Compose 配置，请对照仓库里的 YAML 更新本地文件，保留自己的设置。
+镜像更新不会自动修改宿主机。需要同步更新 `uu-linux-hybrid-hostd` 时，停止加速后重新运行 [README 中的安装命令](../README.md#step-2-安装辅助服务-uu-linux-hybrid-hostd)。若新版还调整了 Compose 配置，请对照仓库里的 YAML 更新本地文件，保留自己的设置。
 
 **查看日志**用 `podman-compose logs -f`。**暂时停用**用 `podman-compose stop`，之后可运行 `podman-compose start`。
 
-**卸载**时，先移除容器，再卸载网络助手。
+**卸载**时，先移除容器，再卸载 `uu-linux-hybrid-hostd`。
 
 ```sh
 podman-compose down
@@ -109,7 +109,7 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 ## 常见问题
 
 - **远程打不开网页**　在自己的电脑运行 `ssh -N -L 8787:127.0.0.1:8787 用户名@服务器地址`，再访问 [控制页](http://127.0.0.1:8787/)。转发只提供管理访问，加速作用于服务器上的应用。
-- **接入权限异常**　检查 `systemctl status uu-linux-hybrid-host.socket` 和 `systemctl --user status uu-linux-hybrid-host-relay.socket`。用 `getent group uu-linux-hybrid` 核对成员，用 `id -Gn` 和 `systemd-run --user --quiet --wait --pipe --collect id -Gn` 分别检查终端和用户服务的实际组。新加组后请注销所有会话再登录。启用 linger 时用户管理器可能持续运行，可重启系统。
+- **接入权限异常**　检查 `systemctl status uu-linux-hybrid-hostd.socket` 和 `systemctl --user status uu-linux-hybrid-hostd-relay.socket`。用 `getent group uu-linux-hybrid` 核对成员，用 `id -Gn` 和 `systemd-run --user --quiet --wait --pipe --collect id -Gn` 分别检查终端和用户服务的实际组。新加组后请注销所有会话再登录。启用 linger 时用户管理器可能持续运行，可重启系统。
 - **已加速但浏览器无变化**　先看概览的「流量接入」是否显示「宿主机已接入」。测试 Steam 时，在调试页的「Steam 社区加速链路」点「检测当前会话」。「检测直连」只用于对照。若会话检测通过，再检查浏览器的加密 DNS、缓存和 IPv6 直连。
 - **网易返回 419**　请先在官方客户端核对实名状态。
 - **无法创建网络命名空间**　检查宿主审计日志。仅在确认 AppArmor 拒绝 `userns_create` 且接受降低隔离时，为手动 Compose 追加 `-f compose.apparmor.yaml` 后重建。

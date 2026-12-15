@@ -18,7 +18,7 @@ web/playwright-report/
 !packaging/sysusers.d/
 !packaging/sysusers.d/uu-linux-hybrid.conf
 !packaging/uu-linux-hybrid.service.in
-!packaging/uu-linux-hybrid-host*
+!packaging/uu-linux-hybrid-hostd*
 !compose.yaml
 !compose.full.yaml
 !compose.host.yaml

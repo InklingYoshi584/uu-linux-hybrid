@@ -7,8 +7,8 @@ RELEASE_DIR ?= $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)/release
 
 control := uu-linux-hybrid-controld
 host := uu-linux-hybrid-hostd
-socket := uu-linux-hybrid-host.socket
-service := uu-linux-hybrid-host@.service
+socket := $(host).socket
+service := $(host)@.service
 user_service := uu-linux-hybrid.service
 group := uu-linux-hybrid.conf
 

@@ -34,7 +34,7 @@ fi
 
 cd /usr/local/share/uu-linux-hybrid/host
 # Keep the privileged script readable. Only the executable and units need encoding.
-payload=$(tar -czf - uu-linux-hybrid-host* sysusers.d/uu-linux-hybrid.conf | base64)
+payload=$(tar -czf - uu-linux-hybrid-hostd* sysusers.d/uu-linux-hybrid.conf | base64)
 digest=$( { cat helper; printf '%s\n' "$payload"; } | sha256sum)
 cat <<'HEADER'
 #!/bin/bash

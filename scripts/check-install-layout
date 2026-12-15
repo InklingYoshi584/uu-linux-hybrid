@@ -23,8 +23,8 @@ def check(root, prefix, overrides=None):
     groups = overrides.get("SYSUSERS_DIR", f"{prefix}/lib/sysusers.d")
     host = f"{prefix}/libexec/uu-linux-hybrid-hostd"
     control = f"{prefix}/bin/uu-linux-hybrid-controld"
-    socket = f"{system}/uu-linux-hybrid-host.socket"
-    service = f"{system}/uu-linux-hybrid-host@.service"
+    socket = f"{system}/uu-linux-hybrid-hostd.socket"
+    service = f"{system}/uu-linux-hybrid-hostd@.service"
     unit = f"{user}/uu-linux-hybrid.service"
     host_files = {host, socket, service, f"{groups}/uu-linux-hybrid.conf"}
     control_files = {control, unit}
@@ -44,7 +44,7 @@ def check(root, prefix, overrides=None):
     keep = ["/home/test/.config/uu-linux-hybrid/config.toml",
             "/home/test/.local/share/uu-linux-hybrid/components/active",
             "/home/test/.local/state/uu-linux-hybrid/account.cred",
-            f"{system}/uu-linux-hybrid-host.socket.d/local.conf"]
+            f"{system}/uu-linux-hybrid-hostd.socket.d/local.conf"]
     for path in keep:
         staged(path).parent.mkdir(parents=True, exist_ok=True)
         staged(path).write_text("preserve")

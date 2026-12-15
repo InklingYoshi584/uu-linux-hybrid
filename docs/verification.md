@@ -34,7 +34,7 @@ podman build --platform linux/amd64 -t localhost/uu-linux-hybrid:check .
 CONTAINER_ENGINE=podman scripts/check-image localhost/uu-linux-hybrid:check
 ```
 
-推送到 `main` 后自动构建，冒烟测试通过后只发布 `ghcr.io/scarecrow928/uu-linux-hybrid:latest`。发布任务串行执行，避免中断正在进行的清理。Actions 中的手动运行只构建和测试。检查包含架构、默认入口、本地健康检查、安装器载荷、Compose 文件和已知网易组件文件名。Wine 自带的系统 DLL 属于运行依赖。
+推送到 `main` 时，若改动仅涉及 `docs/` 或 Markdown 文件，跳过镜像构建。其他推送自动构建，冒烟测试通过后只发布 `ghcr.io/scarecrow928/uu-linux-hybrid:latest`。发布任务串行执行，避免中断正在进行的清理。Actions 中的手动运行只构建和测试。检查包含架构、默认入口、本地健康检查、安装器载荷、Compose 文件和已知网易组件文件名。Wine 自带的系统 DLL 属于运行依赖。
 
 工作流使用内置 GITHUB_TOKEN，权限为 contents 只读、packages 可写。仅构建 amd64，关闭 provenance 和 SBOM。推送后匿名拉取并校验提交号，确认远端为单镜像清单且包中唯一标签为对应的 latest，再清理无标签版本。清理失败时保留新镜像，检查包设置中 Manage Actions access 是否授予本仓库 Admin。
 

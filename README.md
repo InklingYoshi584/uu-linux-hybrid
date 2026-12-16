@@ -128,6 +128,11 @@ services:
     stop_grace_period: 30s
 ```
 
+保存为 `compose.yaml`，在同一目录启动容器。
+
+```sh
+podman-compose up -d
+```
 
 | 配置项 | 默认值 | 用途 |
 | --- | --- | --- |

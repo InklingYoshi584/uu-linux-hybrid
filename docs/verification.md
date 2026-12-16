@@ -17,9 +17,16 @@ PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 ```
 
 - 基线脚本检查首装、损坏组件恢复、管理接口访问保护、SSE、下载中断和停机。组件测试还应覆盖同版本修复、校验失败保留原版、更新时活动会话固定旧版本、未使用版本的安全回收。
-- 宿主链路检查在隔离网络内验证正常停止、控制退出、启动中断、工作进程退出及辅助进程异常退出。比较 DNS、策略路由、nftables 和 veth。
 - 网页夹具覆盖首装、账号恢复、匿名搜索、登录及启停进度。组件或账号查询失败时仍应能停止已有会话。桌面与手机截图见 `web/test-results`。
 - 支持用户凭据的 systemd 环境另跑 `cargo test --locked --offline credential_survives_reopen_without_plaintext_on_disk -- --ignored`。容器用临时目录验证重建、迁移和错误密钥保留密文。禁止拿用户唯一的数据卷做破坏性测试。
+
+### 隔离网络回归
+
+构建后以普通用户运行上面的 `target/debug/uu-linux-hybrid-controld --check-host-link`。需要支持用户命名空间的 Linux、可读写的 `/dev/net/tun`、unshare、iproute2 和 nftables。无需登录、安装 hostd 或连接官方节点。
+
+[测试入口](../crates/controld/src/host_link.rs) 自动创建隔离网络、本地 DNS 和合成引擎。激活后检查 `route.example` 解析到 `198.51.100.17`，并通过 TUN 收发 UDP 42000 回显。启动中断在激活前测试。其余场景覆盖正常停止、控制连接断开、引擎退出和辅助进程被杀。退出码为 0 表示全部通过。
+
+辅助进程被杀时，测试程序直接调用租约清理函数。真实套接字授权和 systemd 的 `ExecStopPost` 需[单独验收](#systemd-授权与回滚)。
 
 ## 安装布局
 
@@ -54,7 +61,7 @@ podman image inspect --format '{{.Digest}} {{index .Labels "org.opencontainers.i
 
 运行 `scripts/check-container-helper 本地镜像名`。断网临时容器模拟 sudo 和 systemd，使用容器自己的用户组数据库。用伪终端确认管道安装和卸载，检查回车、拒绝、无效输入和无终端时均不调用 sudo。覆盖损坏输入、取消授权、并发、原生安装冲突、缺失或修改文件、升级、安装中断、重复操作和组成员归属。
 
-真实验收用隔离虚拟机。连续安装三次，首次新增组权限后重新登录。通过用户中继建立下述 UDP 回显会话，同版重装后回显应继续成功。保持连接，换用系统单元有变化的镜像升级，确认租约释放、网络快照恢复。再验证带会话卸载及重复卸载，确认保留已有组、成员、配置和密钥。
+真实验收用隔离虚拟机。连续安装三次，首次新增组权限后重新登录。通过用户中继建立[系统集成测试会话](#systemd-授权与回滚)，同版重装后回显应继续成功。保持连接，换用系统单元有变化的镜像升级，确认租约释放、网络快照恢复。再验证带会话卸载及重复卸载，确认保留已有组、成员、配置和密钥。
 
 ## systemd 授权与回滚
 
@@ -63,7 +70,9 @@ podman image inspect --format '{{.Digest}} {{index .Labels "org.opencontainers.i
 1. 用 `getent group uu-linux-hybrid` 查组号。加组前后分别在登录终端运行 `id -G` 和 `systemd-run --user --quiet --wait --pipe --collect id -G`。前者对应原生直连，后者对应用户中继。两处已有目标组即可继续。
 2. 普通用户注销全部会话，等用户管理器退出再登录。用 `loginctl show-user "$USER" -p Linger` 检查驻留设置。启用 linger 时重新登录可能只刷新终端的组，若用户服务仍缺组，保存工作后重启再查。
 3. 检查系统套接字为 root 拥有、专属组可读写、权限 0660。非组员应无法连接。组员提交其他 UID 的工作进程应被拒绝。第二个同 UID 会话也不能抢占首个会话，原会话仍应能收发数据。
-4. 在无外网的测试机用本地 DNS 和 `--host-link-peer` 合成引擎验证。先记录 `ip -4 rule`、`ip -4 route show table all`、`nft list tables`、`ip -o link` 和 resolv.conf。激活后确认普通域名保持原解析，route.example 返回 198.51.100.17，UDP 42000 经 TUN 回显。分别测试正常停止、建链后启动失败、控制连接断开、引擎退出和 hostd 强制退出。每次核对网络快照并重新查询原 DNS。隔离自检 `--check-host-link` 不覆盖系统套接字授权或 systemd 的 ExecStopPost。
+4. 在断网虚拟机中，通过真实 hostd 套接字建立合成会话。建链前、激活后、退出后分别记录 `ip -4 rule`、`ip -4 route show table all`、`nft list tables`、`ip -o link` 和 `/etc/resolv.conf`。按[隔离网络回归](#隔离网络回归)的五种场景核对 DNS、UDP 回显和资源恢复。强制退出时检查对应 hostd 实例的 journal，确认 systemd 执行了清理，随后重新查询原 DNS。
+
+仓库尚未提供通过真实系统单元驱动合成会话的脚本。`--host-link-peer` 是内部子进程，需要隔离网络和控制管道。复现第 3、4 步的会话测试时，可参考 [fixture_exchange](../crates/controld/src/host_link.rs) 的握手顺序，用 `HostHelper::start` 连接实际服务并要求 `UU_HOST_INGRESS=1`。缺少驱动时将这些场景标为未验证。
 
 ## 本地官方组件
 
@@ -97,5 +106,9 @@ podman image inspect --format '{{.Digest}} {{index .Labels "org.opencontainers.i
 - `--check-steam-route` 在独立网络中验证路由。追加 `chromium` 可用无头浏览器，需版本匹配的 Chromium 和 ChromeDriver。
 - `--check-steam-host-ingress` 在嵌套网络中验收系统 DNS、预先启动的 Chromium 和停止回滚。其他游戏可用 `--check-game-host-ingress <游戏ID> <域名或路径> [更多目标...]`。
 - 真实桌面还要从网页启动，核对实际浏览器和 Steam。检查目标分流、证书有效的 HTTPS 响应、本次 TUN 回包和无关域名解析。仅有 HTTP 200 不足以证明流量进入引擎。停止后对比解析配置、路由、临时网卡和防火墙规则。
+
+## 安装验收与交接
+
+在干净环境按 [README](../README.md#安装) 拉取镜像、安装并验证授权，启动后更新组件。用测试卷验证容器重建后的登录恢复。经授权后复用会话完成一次 Steam 社区桌面验收，最后按[容器部署](container.md)检查卸载和数据保留。记录镜像摘要、controld 和 hostd 的构建来源及官方组件版本。
 
 交接时注明样本与实际运行构建、测试环境、最后通过的阶段、首个失败阶段、网络恢复结果及下一项可区分原因的检查。

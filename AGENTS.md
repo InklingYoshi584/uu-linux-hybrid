@@ -1,6 +1,16 @@
 # uu-linux-hybrid 协作约定
 
-先读 [项目与架构](docs/project.md)。运行方式见 [README](README.md)，版本相关的逆向证据见 [研究记录](docs/research.md)。
+先读 [项目与架构](docs/project.md)。用户安装入口见 [README](README.md)。
+
+按任务阅读相关文档，跨模块改动同时核对两端。
+
+| 任务 | 参考 |
+| --- | --- |
+| 功能边界、模块职责 | [项目与架构](docs/project.md) |
+| Wine、DLL、ABI、协议 | [研究记录](docs/research.md) |
+| 网络回滚、联测、交接 | [验证与交接](docs/verification.md) |
+| 容器、hostd 安装与卸载 | [容器部署](docs/container.md) |
+| 原生配置、构建与安装 | [原生配置](docs/configuration.md)、[手动构建安装](docs/manual-install.md) |
 
 当前任务以用户指定的目标为准。调查协议兼容差异时按 [运行对照流程](docs/verification.md#官方运行基准) 组织实验。协议改动要有可辨别的运行差异，缺少人工操作或参考环境时直接报告。
 

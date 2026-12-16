@@ -6,7 +6,7 @@
 
 - 使用 x86_64 Linux、glibc 和 systemd。用平时运行 Steam 的普通账号登录，确认 `systemctl --user` 可用。
 - 安装 Podman、podman-compose、iproute2 和 nftables。内核需支持用户命名空间、pidfd 和 `/dev/net/tun`，当前用户要能读写 TUN 设备。
-- 安装器需要 Bash、sudo、GNU coreutils、tar、gzip、cmp、usermod 和 systemd-sysusers。Wine 在镜像里。
+- 安装器需要 Bash、sudo、GNU coreutils、tar、gzip、flock、awk、getent、usermod、gpasswd、groupdel、systemd-sysusers 和 systemd-run。Wine 在镜像里。
 - 已在 Debian 13 虚拟机上用 Podman 5.4.2 和 podman-compose 1.3.0 验证两份配置的启动与文件权限。
 
 ## 获取配置文件
@@ -109,6 +109,7 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 ## 常见问题
 
 - **远程打不开网页**　在自己的电脑运行 `ssh -N -L 8787:127.0.0.1:8787 用户名@服务器地址`，再访问 [控制页](http://127.0.0.1:8787/)。转发只提供管理访问，加速作用于服务器上的应用。
+- **卸载后 `groups` 找不到组名**　用 `id -G` 查看当前会话的组号，用 `id -G "$(id -un)"` 查看账号现在的组号。如果旧组号只在前者出现，且 `getent group 941` 查不到记录（将 941 换成提示的组号），保存工作并注销所有会话后重新登录即可。无需重新建组。
 - **接入权限异常**　检查 `systemctl status uu-linux-hybrid-hostd.socket` 和 `systemctl --user status uu-linux-hybrid-hostd-relay.socket`。用 `getent group uu-linux-hybrid` 核对成员，用 `id -Gn` 和 `systemd-run --user --quiet --wait --pipe --collect id -Gn` 分别检查终端和用户服务的实际组。新加组后请注销所有会话再登录。启用 linger 时用户管理器可能持续运行，可重启系统。
 - **已加速但浏览器无变化**　先看概览的「流量接入」是否显示「宿主机已接入」。测试 Steam 时，在调试页的「Steam 社区加速链路」点「检测当前会话」。「检测直连」只用于对照。若会话检测通过，再检查浏览器的加密 DNS、缓存和 IPv6 直连。
 - **网易返回 419**　请先在官方客户端核对实名状态。

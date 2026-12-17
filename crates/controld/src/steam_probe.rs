@@ -208,9 +208,8 @@ fn fetch_grant(game_id: &str) -> Result<(std::sync::Arc<Component>, GameControl,
 
 fn route_candidate(profile: &Profile) -> Result<usize> {
     profile
-        .ranked_candidates()
-        .into_iter()
-        .find(|candidate| profile.has_route_node(candidate.index))
+        .ranked_routes()
+        .first()
         .map(|candidate| candidate.index)
         .ok_or_else(|| "智能匹配未提供路由节点".into())
 }

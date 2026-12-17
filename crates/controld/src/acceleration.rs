@@ -247,7 +247,13 @@ impl Profile {
             .filter(|token| !token.is_empty())
     }
 
-    pub fn ranked_candidates(&self) -> Vec<Candidate> {
+    pub fn ranked_routes(&self) -> Vec<Candidate> {
+        let mut nodes = self.ranked_candidates();
+        nodes.retain(|node| self.has_route_node(node.index));
+        nodes
+    }
+
+    fn ranked_candidates(&self) -> Vec<Candidate> {
         let mut nodes: Vec<_> = self
             .nodes()
             .iter()
@@ -731,7 +737,7 @@ mod tests {
             "result": 200,
             "array": [
                 {"type": "proxy", "rtt": 50, "online": 40, "total": 100},
-                {"type": "tun2proxy", "rtt": 50, "online": 12, "total": 100},
+                {"type": "tun2proxy", "id": "a", "ip": "192.0.2.1", "port": 443, "rtt": 50, "online": 12, "total": 100},
                 {"type": "socks5", "rtt": 49, "online": 90, "total": 100},
                 {"type": "proxy", "rtt": 50, "online": 0, "total": 0},
                 {"type": "openvpn_tcp", "rtt": 40, "online": 0, "total": 100},
@@ -742,6 +748,9 @@ mod tests {
         .unwrap()
         .clone();
         let profile = Profile::from_reply(fields, "game", "zone", 0).unwrap();
+        let routes = profile.ranked_routes();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].index, 1);
         let nodes = profile.ranked_candidates();
         assert_eq!(
             nodes.iter().map(|node| node.index).collect::<Vec<_>>(),

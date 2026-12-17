@@ -145,7 +145,6 @@ struct CachedProfile {
     revision: u64,
     profile: Arc<Profile>,
     candidates: Vec<Candidate>,
-    route: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -235,7 +234,7 @@ async fn game_nodes(
         .and_then(|game| game.profile.as_ref())
         .filter(|profile| query.sid.as_ref().is_none_or(|sid| sid == &profile.sid));
     let nodes = profile.map_or(&[][..], |cached| cached.candidates.as_slice());
-    let can_auto_select = profile.is_some_and(|cached| cached.route.is_some());
+    let can_auto_select = !nodes.is_empty();
     let total = nodes.len();
     let pages = total.div_ceil(PAGE_SIZE).max(1);
     let page = query.page.clamp(1, pages);
@@ -264,6 +263,7 @@ async fn game_node(
         .game(&gid)
         .and_then(|game| game.profile.as_ref())
         .filter(|cached| query.sid == cached.sid && query.revision == cached.revision)
+        .filter(|cached| cached.profile.has_route_node(index))
         .and_then(|cached| cached.profile.nodes().get(index))
         .and_then(Value::as_object)
         .ok_or_else(|| {
@@ -339,15 +339,8 @@ async fn game_profile(
                 Outcome::Passed,
                 format!("{game} · {zone}（本地缓存）"),
             ));
-            let (profile, candidates, route) = state.query_control(&op, |control| {
-                let profile = control.profile(&gid, &input.sid)?;
-                let candidates = profile.ranked_candidates();
-                let route = candidates
-                    .iter()
-                    .find(|candidate| profile.has_route_node(candidate.index))
-                    .map(|candidate| candidate.index);
-                Ok((profile, candidates, route))
-            })?;
+            let profile = state.query_control(&op, |control| control.profile(&gid, &input.sid))?;
+            let candidates = profile.ranked_routes();
             let summary = profile.summary();
             op.step(Step::new(
                 "应用官方配置",
@@ -372,7 +365,6 @@ async fn game_profile(
                 revision: state.games.next_revision,
                 profile: Arc::new(profile),
                 candidates,
-                route,
             });
             Ok(Json(summary))
         })();
@@ -419,19 +411,17 @@ async fn start_game(
             .and_then(|game| game.profile.as_ref())
             .filter(|profile| profile.sid == input.sid && profile.revision == input.revision)
             .ok_or_else(|| (StatusCode::CONFLICT, "节点配置已变更，请刷新节点。".into()))?;
-        let index = cached.route.ok_or_else(|| {
+        let best = cached.candidates.first().ok_or_else(|| {
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "当前区服没有可用的路由节点授权。进程模式尚未接入流量。".into(),
+                "当前区服没有可启动的路由节点。".into(),
             )
         })?;
-        let node_index = input.node_index.unwrap_or(index);
+        let node_index = input.node_index.unwrap_or(best.index);
         let candidate = cached
             .candidates
             .iter()
-            .find(|candidate| {
-                candidate.index == node_index && cached.profile.has_route_node(node_index)
-            })
+            .find(|candidate| candidate.index == node_index)
             .ok_or_else(|| {
                 (
                     StatusCode::UNPROCESSABLE_ENTITY,

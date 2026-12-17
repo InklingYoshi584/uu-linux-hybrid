@@ -35,7 +35,7 @@ def check(binary, root, *, broken=False, updating=False, lan=False):
         env[f"XDG_{kind}_HOME"] = str(root / kind.lower())
     config = root / "config/uu-linux-hybrid"
     config.mkdir(parents=True, exist_ok=True)
-    (config / "config.toml").write_text('listen = "127.0.0.1:1"\ncomponents_dir = "unused"\nwine_runtime_dir = "runtime"\n')
+    (config / "config.toml").write_text('listen = "127.0.0.1:1"\ncomponents_dir = "unused"\ncache_dir = "cache"\n')
     # The development sample layout should never affect first-run detection.
     sample = config.parent / "UU/5256"
     sample.mkdir(parents=True, exist_ok=True)
@@ -92,6 +92,8 @@ def check(binary, root, *, broken=False, updating=False, lan=False):
                 request(port, "/api/settings", 401)
                 settings = request(port, "/api/settings", extra_headers=auth)
                 assert settings["management_auth"] and "local-test-password" not in json.dumps(settings)
+                for path in ("/api/cache/images", "/api/cache/wine", "/api/recent/test"):
+                    request(port, path, 403, method="DELETE", extra_headers=auth)
                 request(port, "/api/account/status", 404, extra_headers=auth)
                 request(port, "/api/acceleration", 404, extra_headers=auth)
                 return
@@ -100,15 +102,34 @@ def check(binary, root, *, broken=False, updating=False, lan=False):
             settings = request(port, "/api/settings")
             assert set(settings) == {
                 "listen", "management_auth", "credential_backend", "ingress", "components_dir",
-                "wine_runtime_dir", "cache_dir", "install_temp_dir", "wine", "wineserver", "build",
+                "state_dir", "cache_dir", "install_temp_dir", "wine", "wineserver", "build",
             }
             assert settings["listen"] == env["UU_LISTEN"] and not settings["management_auth"]
             assert settings["components_dir"] == str(components)
-            assert settings["wine_runtime_dir"] == str(config / "runtime")
+            assert settings["cache_dir"] == str(config / "cache")
             assert settings["credential_backend"] == settings["ingress"] == "disabled"
             build = settings["build"]
             assert set(build) == {"commit", "timestamp", "target"}
             assert build["target"] and isinstance(build["timestamp"], int)
+            request(port, "/api/cache", 403, api_header=False)
+            request(port, "/api/cache/wine", 403, api_header=False, method="DELETE")
+            cache = Path(settings["cache_dir"])
+            state = Path(settings["state_dir"])
+            assert state == root / "state/uu-linux-hybrid"
+            state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            (state / "recent.json").write_text('["test"]')
+            images = cache / "images"
+            cache.mkdir(mode=0o700, exist_ok=True)
+            images.mkdir(mode=0o700, parents=True, exist_ok=True)
+            (images / ("1" * 64)).write_bytes(b"fixture")
+            (images / "unrelated").write_bytes(b"keep")
+            assert request(port, "/api/cache")["images"] == {"count": 1, "bytes": 7}
+            request(port, "/api/cache/images", 204, method="DELETE")
+            assert (images / "unrelated").exists()
+            assert request(port, "/api/cache")["images"]["count"] == 0
+            request(port, "/api/cache/wine", 204, method="DELETE")
+            assert (state / "recent.json").read_text() == '["test"]'
+            request(port, "/api/recent", 503)
             assert request(port, "/api/service")["account_enabled"]
             request(port, "/api/components", 403, api_header=False)
             request(port, "/api/components", 403, extra_headers={"Origin": "https://example.invalid"})
@@ -155,6 +176,9 @@ def check(binary, root, *, broken=False, updating=False, lan=False):
                 if not marker.exists():
                     response = update.getresponse()
                     raise RuntimeError(f"Update returned HTTP {response.status}: {response.read().decode()}")
+                request(port, "/api/cache/wine", 409, method="DELETE")
+                assert not list(cache.glob("*/.release-*"))
+                assert list((root / "install").glob("*/.release-*"))
                 worker = Path("/proc") / marker.read_text().strip()
                 assert worker.exists()
                 update.close()

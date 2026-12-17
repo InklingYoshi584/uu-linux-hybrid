@@ -29,6 +29,7 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 | `src/account.rs`、`src/account/`、`src/credentials.rs`、`src/control.rs`、`src/control/` | 登录、凭据持久化、控制连接与节点协商 |
 | `src/config.rs`、`src/components.rs`、`src/components/` | 配置、官方组件下载、自检与版本启用 |
 | `src/catalog.rs`、`src/acceleration.rs` | 游戏目录、区服、节点配置与排序 |
+| `src/recent.rs`、`src/images.rs`、`src/cache.rs` | 最近加速、按需下载目录图片、统计和清理缓存 |
 | `src/engine_run.rs`、`src/wine.rs`、`engine/` | 引擎生命周期、跨进程参数和 Windows DLL 加载 |
 | [`src/wine/abi.rs`](../crates/controld/src/wine/abi.rs) | 检查 PE 接口和路由 ABI 指纹，识别已知样本 |
 | `src/tun.rs`、`src/host_dns.rs`、`src/host_link.rs` | 隔离工作进程的流量交接、DNS 网关和辅助服务连接 |
@@ -47,9 +48,15 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 
 启动、加速和停止期间允许更新，禁止手动切换、删除副本或调整保留数量。正在加速的引擎继续使用原副本。组件损坏或账号接口异常时，已有会话仍能停止。宿主接入状态独立显示，隔离会话不代表宿主流量已接入。
 
+顶栏提供 [账号菜单](../web/src/AccountMenu.vue)。会员类型来自现有会话，未知时隐藏。官网在新标签页打开，用户自行登录。
+
 账号状态、恢复和退出共用 `/api/account/{status,restore,logout}`。短信验证由 `account/sms.rs` 处理。登录和恢复共用会话建立逻辑，重连时只保存更新过的凭据。每次打开登录窗口都需主动勾选网易服务协议才能获取验证码和登录。微信扫码尚无法建立 UU 会话，页面仅说明限制，不发起取码或轮询。
 
 网页独立读取 `/api/service`、`/api/components`、`/api/account/status` 和 `/api/acceleration`。SSE 通知网页刷新。单项失败时提示数据可能过期，其他项继续更新。概览与游戏详情共用停止操作，停止请求带会话 ID。
+
+引擎首次就绪后记录最近八个游戏 ID。网页从当前目录解析卡片，删除只改本地记录，通过 SSE 通知其他页面。图片由后端根据游戏 ID 和类型查目录，只访问受支持的网易 HTTPS 图片域名，不接收外部 URL，不发送登录信息。封面与标识共用按 URL 摘要索引的磁盘缓存。
+
+重置 Wine 与启动、组件变更及自检互斥。引擎使用期间持有运行目录共享锁，重置必须取得独占锁。只清理标记过的项目目录中已知运行文件和 prefix，保留锁文件。安装和更新验证另用临时目录。
 
 ## 组件、账号与加速
 

@@ -36,10 +36,18 @@ struct CacheGame {
     forbid_search: bool,
     search_key: String,
     search_string: String,
+    #[serde(default)]
+    logo_url: Option<String>,
+    #[serde(default)]
+    card_url: Option<String>,
 }
 
 #[derive(Serialize)]
 struct Game {
+    #[serde(skip_serializing)]
+    logo: Option<String>,
+    #[serde(skip_serializing)]
+    card: Option<String>,
     id: String,
     name: String,
     subtitle: String,
@@ -83,10 +91,73 @@ pub fn load(source: &Path) -> io::Result<Arc<Catalog>> {
 
 pub fn routes<S: Clone + Send + Sync + 'static>(
     components: crate::components::Components,
+    journal: crate::journal::Journal,
+    settings: &'static crate::config::Config,
+    writable: bool,
 ) -> Router<S> {
+    let recent = components.clone();
+    let pictures = components.clone();
+    let images = crate::images::Images::new(settings.cache_dir.join("images"));
     let search = components.clone();
 
     Router::new()
+        .route(
+            "/api/recent",
+            get(move || async move {
+                let catalog = current_catalog(&recent)?;
+                let ids = crate::recent::list(&settings.state_dir)
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "无法读取最近加速记录。"))?;
+                let games: Vec<_> = ids.iter().filter_map(|id| catalog.game(id)).collect();
+                Ok::<_, (StatusCode, &str)>(Json(games).into_response())
+            }),
+        )
+        .route(
+            "/api/recent/{id}",
+            axum::routing::delete(move |RoutePath(id): RoutePath<String>| async move {
+                if !writable {
+                    return Err((StatusCode::FORBIDDEN, "请在本机管理最近加速记录。"));
+                }
+                tokio::task::spawn_blocking(move || {
+                    crate::recent::change(&settings.state_dir, &id, false)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or((StatusCode::CONFLICT, "无法移除最近加速记录。"))?;
+                journal.notify();
+                Ok::<_, (StatusCode, &str)>(StatusCode::NO_CONTENT)
+            }),
+        )
+        .route(
+            "/api/catalog/{id}/image/{kind}",
+            get(
+                move |RoutePath((id, kind)): RoutePath<(String, String)>| async move {
+                    let catalog = current_catalog(&pictures)?;
+                    let game = catalog
+                        .game(&id)
+                        .ok_or((StatusCode::NOT_FOUND, "未知游戏"))?;
+                    let url = match kind.as_str() {
+                        "logo" => &game.logo,
+                        "card" => &game.card,
+                        _ => &None,
+                    }
+                    .as_deref()
+                    .filter(|url| crate::images::allowed(url))
+                    .ok_or((StatusCode::NOT_FOUND, "无图片"))?;
+                    let (mime, data) = images
+                        .get(url.to_owned())
+                        .await
+                        .map_err(|_| (StatusCode::BAD_GATEWAY, "暂无图片"))?;
+                    Ok::<_, (StatusCode, &str)>((
+                        [
+                            (axum::http::header::CONTENT_TYPE, mime),
+                            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                        ],
+                        data,
+                    ))
+                },
+            ),
+        )
         .route(
             "/api/catalog",
             get(move |Query(filters): Query<Filters>| async move {
@@ -205,6 +276,8 @@ impl Catalog {
                     terms,
                     game: Game {
                         id: game.gid,
+                        logo: game.logo_url,
+                        card: game.card_url,
                         name: game.name,
                         subtitle: game.subname,
                         platform: game.platform,

@@ -43,10 +43,9 @@ ENV HOME=/var/lib/uu-linux-hybrid \
     UU_HOST_INGRESS=1 \
     UU_COMPONENTS_DIR=/var/lib/uu-linux-hybrid/components \
     UU_CREDENTIAL_BACKEND=file \
-    UU_CREDENTIAL_PATH=/var/lib/uu-linux-hybrid/state/account.file.cred \
+    UU_STATE_DIR=/var/lib/uu-linux-hybrid/state \
     UU_CREDENTIAL_KEY_PATH=/var/lib/uu-linux-hybrid/account.key \
-    UU_CACHE_DIR=/tmp/uu-linux-hybrid-cache \
-    UU_WINE_RUNTIME_DIR=/tmp/uu-linux-hybrid-runtime/wine \
+    UU_CACHE_DIR=/var/lib/uu-linux-hybrid/cache \
     UU_INSTALL_TEMP_DIR=/tmp/uu-linux-hybrid-runtime/install
 RUN printf '%s\n' '#!/bin/sh' 'exec curl --noproxy "*" -fsS -o /dev/null -H "x-uu-linux-hybrid: 1" "http://$UU_LISTEN/api/components"' > /usr/local/bin/uu-linux-hybrid-health \
     && chmod 0755 /usr/local/bin/uu-linux-hybrid-health

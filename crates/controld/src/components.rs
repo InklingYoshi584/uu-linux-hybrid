@@ -264,6 +264,27 @@ impl Components {
                 "当前使用手动指定的组件目录，自动更新需要使用托管组件",
             ));
         }
+        self.with_store_lock(update)
+    }
+
+    pub(crate) fn while_idle(&self, work: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        {
+            let mut state = lock(&self.update);
+            if state.running.is_some() || state.local_task.is_some() {
+                return Err(io::Error::other("组件正在更新或管理中。"));
+            }
+            state.local_task = Some("cleaning");
+        }
+        let result = if self.override_dir.is_some() {
+            work()
+        } else {
+            self.with_store_lock(work)
+        };
+        lock(&self.update).local_task = None;
+        result
+    }
+
+    fn with_store_lock<T>(&self, update: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         trusted_dir(&self.root)?;
         let file = OpenOptions::new()
             .write(true)
@@ -394,12 +415,12 @@ impl Components {
         };
         verify_claimed_build(build, &hash_file(&source.join("tun2proxy.dll"))?)?;
         self.with_update_lock(|| {
-            let work = self.work_dirs()?;
+            let work = self.work_dir()?;
             self.install(
                 build,
                 UpdateMode::Check,
                 |target| copy_components(source, target),
-                |path| validate_route(path, &work.temp, build, &self.shutting_down),
+                |path| validate_route(path, &work, build, &self.shutting_down),
             )
         })
     }
@@ -425,8 +446,8 @@ impl Components {
             op.step(Step::new(stage.label(), Outcome::Running, ""));
         };
         self.with_update_lock(|| {
-            let work = self.work_dirs()?;
-            let release = installer::Release::discover(&work.cache, &self.shutting_down)?;
+            let work = self.work_dir()?;
+            let release = installer::Release::discover(&work, &self.shutting_down)?;
             self.install(
                 release.build,
                 mode,
@@ -434,22 +455,20 @@ impl Components {
                 |path| {
                     stage(UpdateStage::Validate);
                     installer::check_cancelled(&self.shutting_down)?;
-                    validate_route(path, &work.temp, release.build, &self.shutting_down)
+                    validate_route(path, &work, release.build, &self.shutting_down)
                 },
             )
         })
     }
 
-    fn work_dirs(&self) -> io::Result<WorkDirs> {
+    fn work_dir(&self) -> io::Result<PathBuf> {
         let settings = config::get()?;
         let root = self.root.canonicalize()?;
         let scope = openssl::sha::sha256(root.as_os_str().as_encoded_bytes());
         let name: String = scope.iter().map(|byte| format!("{byte:02x}")).collect();
-        let cache = trusted_dir(&trusted_dir(&settings.cache_dir)?.join(&name))?;
         let temp = trusted_dir(&trusted_dir(&settings.install_temp_dir)?.join(&name))?;
-        reclaim(&cache, &["release", "download"])?;
-        reclaim(&temp, &["install", "probe"])?;
-        Ok(WorkDirs { cache, temp })
+        reclaim(&temp, &["release", "download", "install", "probe"])?;
+        Ok(temp)
     }
 
     async fn update_with(
@@ -832,7 +851,7 @@ fn validate_route(
     command
         .env("UU_ENGINE_DIR", path)
         .env("UU_ENGINE_BUILD", build.to_string())
-        .env("UU_WINE_RUNTIME_DIR", &scratch.0)
+        .env("UU_CACHE_DIR", &scratch.0)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -883,7 +902,7 @@ fn private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
-fn trusted_dir(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn trusted_dir(path: &Path) -> io::Result<PathBuf> {
     private_dir(path)?;
     if !path.symlink_metadata()?.is_dir() {
         return Err(invalid("组件工作目录必须是普通目录"));
@@ -922,11 +941,6 @@ fn check_directory_chain(path: &Path) -> io::Result<()> {
         private |= metadata.is_dir() && owner == uid && mode & 0o077 == 0;
     }
     Ok(())
-}
-
-struct WorkDirs {
-    cache: PathBuf,
-    temp: PathBuf,
 }
 
 fn random_suffix() -> io::Result<String> {

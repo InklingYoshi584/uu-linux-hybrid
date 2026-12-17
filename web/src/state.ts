@@ -53,9 +53,6 @@ export const activityLabel = computed(() => ({
   starting: '启动中', idle: '空闲',
 })[accelerationPhase.value])
 
-export const accountLabel = computed(() => account.value?.restoring ? '恢复登录中'
-  : account.value?.authenticated ? '已登录' : account.value === undefined ? '加载中' : '未登录')
-
 export const hostStatus = computed(() => !service.value ? '接入状态未知'
   : service.value.host_disabled ? '宿主机接入已禁用'
     : service.value.host_ingress === null ? '接入权限异常'

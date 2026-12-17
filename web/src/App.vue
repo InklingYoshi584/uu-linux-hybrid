@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { darkTheme, NButton, NConfigProvider, NPopconfirm } from 'naive-ui'
-import { Activity as ActivityIcon, ArrowRight, Gamepad2, Gauge, Layers3, Menu, Moon, Network, Settings2, Sun, Terminal, X } from 'lucide-vue-next'
-import { accountLabel as phase, accelerationPhase, canStopAcceleration, servicePhase, hostStatus, account, activity, activityLabel, canLogIn, canRestoreAccount, components, componentBusy, componentTaskLabel, installed, refresh, service, sessionBusy, stateError, stopAcceleration } from './state'
-import { api, message } from './api'
-import AccountPage from './AccountPage.vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { darkTheme, NButton, NConfigProvider } from 'naive-ui'
+import { Activity as ActivityIcon, ArrowRight, Gamepad2, Gauge, Github, Layers3, Menu, Moon, Network, Settings2, Sun, Terminal, X } from 'lucide-vue-next'
+import { accelerationPhase, canStopAcceleration, servicePhase, hostStatus, account, activity, activityLabel, components, componentBusy, installed, refresh, service, sessionBusy, stateError, stopAcceleration } from './state'
+import { message } from './api'
+import { repo } from './links'
+import AccountMenu from './AccountMenu.vue'
 import CatalogPage from './CatalogPage.vue'
 import ComponentsPanel from './ComponentsPanel.vue'
 import GamePage from './GamePage.vue'
+import RecentGames from './RecentGames.vue'
 import SettingsPage from './SettingsPage.vue'
 import DiagnosticsPage from './DiagnosticsPage.vue'
 
@@ -23,7 +25,7 @@ const page = computed(() => route.value.split(/[/?]/)[0])
 const gameId = computed(() => page.value === 'game' ? route.value.split('/')[1]?.split('?')[0] || '' : '')
 const catalogHash = ref('#games')
 const menu = ref(false)
-const login = ref(false)
+const accountMenu = ref<InstanceType<typeof AccountMenu>>()
 const error = ref('')
 const stop = async () => {
   error.value = ''
@@ -35,6 +37,7 @@ const appearance = ref<Appearance>(storedTheme === 'light' || storedTheme === 'd
 const media = matchMedia('(prefers-color-scheme: dark)')
 const systemDark = ref(media.matches)
 const dark = computed(() => appearance.value === 'dark' || (appearance.value === 'system' && systemDark.value))
+const themeAction = computed(() => dark.value ? '切换浅色主题' : '切换深色主题')
 function chooseTheme(theme: Appearance) {
   appearance.value = theme
   localStorage.setItem('appearance', theme)
@@ -42,18 +45,15 @@ function chooseTheme(theme: Appearance) {
 function mediaChange(event: MediaQueryListEvent) { systemDark.value = event.matches }
 
 const activeNav = computed(() => page.value === 'game' ? 'games' : page.value)
-const pageLabel = computed(() => page.value === 'account' ? '账号' : navigation.find(([key]) => key === activeNav.value)?.[1] ?? '概览')
+const pageLabel = computed(() => navigation.find(([key]) => key === activeNav.value)?.[1] ?? '概览')
 function readRoute() {
   route.value = location.hash.slice(1) || 'overview'
   menu.value = false
+  accountMenu.value?.close()
   error.value = ''
   window.scrollTo(0, 0)
 }
-function openAccount() {
-  if (account.value?.authenticated || account.value?.can_retry_restore) location.hash = 'account'
-  else if (canLogIn.value) login.value = true
-}
-const overview = computed(() => !['account', 'games', 'game', 'components', 'settings', 'debug'].includes(page.value))
+const overview = computed(() => !['games', 'game', 'components', 'settings', 'debug'].includes(page.value))
 const waitingForComponents = computed(() => !installed.value &&
   (['games', 'game'].includes(page.value) || (overview.value && !sessionBusy.value)))
 const showSessionNotice = computed(() => activity.value && !overview.value &&
@@ -75,9 +75,6 @@ const revision = ref(0)
 function refreshVisible() {
   if (!document.hidden) void refresh()
 }
-watch([installed, () => account.value?.authenticated], ([ready, authenticated]) => {
-  if (!ready || authenticated) login.value = false
-})
 onMounted(() => {
   addEventListener('hashchange', readRoute)
   document.addEventListener('visibilitychange', refreshVisible)
@@ -105,13 +102,6 @@ onUnmounted(() => {
   clearInterval(timer)
   clearTimeout(signalTimer)
 })
-async function logout() {
-  error.value = ''
-  try {
-    await api('account/logout', {})
-    await refresh()
-  } catch (e) { error.value = message(e) }
-}
 </script>
 
 <template>
@@ -145,64 +135,41 @@ async function logout() {
             <span class="breadcrumb">{{ pageLabel }}</span>
           </div>
           <div class="top-actions">
-            <button class="icon-button" :aria-label="dark ? '切换浅色主题' : '切换深色主题'" @click="chooseTheme(dark ? 'light' : 'dark')">
+            <a class="icon-button" :href="repo" target="_blank" rel="noopener noreferrer" aria-label="GitHub 项目仓库" title="GitHub 项目仓库">
+              <Github :size="19" />
+            </a>
+            <button class="icon-button" :aria-label="themeAction" :title="themeAction" @click="chooseTheme(dark ? 'light' : 'dark')">
               <Sun v-if="dark" :size="19" /><Moon v-else :size="19" />
             </button>
-            <span v-if="components?.build" class="build-label">构建 {{ components.build }}</span>
-            <button v-if="account?.authenticated" type="button" class="signed-account" @click="openAccount">
-              <span class="avatar" aria-hidden="true">U</span>{{ account.account_label || '网易账号' }}
-            </button>
-            <NButton v-else secondary type="primary" :disabled="!canLogIn && !canRestoreAccount" @click="openAccount">
-              {{ account?.restoring ? '恢复登录中' : account?.can_retry_restore ? '恢复会话' : '登录' }}
-            </NButton>
+            <AccountMenu ref="accountMenu" />
           </div>
         </header>
         <main class="main">
           <p v-if="stateError" class="notice error" role="alert">{{ stateError }} <button class="text-button" @click="refresh">重试</button></p>
           <p v-if="service?.stopping" class="notice" role="status">控制服务正在停止。</p>
-          <p v-if="page !== 'account' && !account?.authenticated && !account?.restoring && account?.notice" class="notice" role="status">{{ account.notice }}</p>
+          <p v-if="!account?.authenticated && !account?.restoring && account?.notice" class="notice" role="status">{{ account.notice }}</p>
 
           <div v-if="showSessionNotice" class="notice session-notice">
             <span>{{ activity?.game }} · {{ activityLabel }}</span>
             <NButton size="small" :disabled="!canStopAcceleration" @click="stop">停止加速</NButton>
           </div>
-          <p v-if="error && showSessionNotice && page !== 'account'" class="notice error" role="alert">{{ error }}</p>
+          <p v-if="error && showSessionNotice" class="notice error" role="alert">{{ error }}</p>
 
           <ComponentsPanel v-if="page === 'components' || waitingForComponents" :status="components" />
 
           <CatalogPage v-else-if="page === 'games' && installed" :key="components?.active_id ?? undefined" :route="route" @catalog="catalogHash = $event" />
-          <GamePage v-else-if="page === 'game' && installed" :key="gameId + '/' + components?.active_id" :id="gameId" :back="catalogHash" @login="openAccount" />
+          <GamePage v-else-if="page === 'game' && installed" :key="gameId + '/' + components?.active_id" :id="gameId" :back="catalogHash" @login="accountMenu?.open()" />
           <DiagnosticsPage v-else-if="page === 'debug'" :revision="revision" />
 
-          <SettingsPage v-else-if="page === 'settings'" :appearance="appearance" @theme="chooseTheme" />
-
-          <template v-else-if="page === 'account'">
-            <div class="page-heading"><h1>网易账号</h1><p>查看登录状态与本地会话。</p></div>
-            <section class="panel account-panel">
-              <span class="avatar big">U</span>
-              <div class="grow"><h2>{{ account?.account_label || phase }}</h2>
-                <p class="muted">{{ account?.persisted ? '登录已加密保存' : '暂无加密登录会话' }}</p>
-                <p v-if="account?.notice" class="action-status" role="status">{{ account.notice }}</p>
-                <p v-if="error" class="notice error" role="alert">{{ error }}</p>
-              </div>
-              <NPopconfirm v-if="account?.authenticated" positive-text="退出" negative-text="取消" @positive-click="logout">
-                <template #trigger><NButton>退出本机登录</NButton></template>
-                退出会删除本机保存的登录会话。
-              </NPopconfirm>
-              <template v-else>
-                <NButton v-if="account?.can_retry_restore" :disabled="!canRestoreAccount" type="primary" @click="async () => { try { await api('account/restore', {}); await refresh() } catch (e) { error = message(e) } }">恢复会话</NButton>
-                <NButton :disabled="!canLogIn" @click="login = true">登录</NButton>
-              </template>
-            </section>
-          </template>
+          <SettingsPage v-else-if="page === 'settings'" :revision="revision" :appearance="appearance" @theme="chooseTheme" />
 
           <template v-else>
             <div class="page-heading"><h1>加速概览</h1><p>管理当前会话，或从游戏库开始加速。</p></div>
             <section class="hero" aria-label="当前加速">
               <div class="hero-content">
-                <span class="hero-state"><span class="state-dot" :class="{ live: activity?.ready && !activity?.stopping }"></span>{{ activityLabel }}</span>
+                <span class="hero-state"><span class="state-dot" :class="{ live: activity?.ready && !activity?.stopping }"></span>{{ accelerationPhase === 'starting' ? (activity ? '2/3 启动路由引擎' : '1/3 请求加速授权') : activityLabel }}</span>
                 <h2>{{ activity?.game || (accelerationPhase === 'starting' ? '准备加速' : '暂无加速会话') }}</h2>
-                <p>{{ activity?.node || (accelerationPhase === 'starting' ? '正在建立加速连接。' : '从游戏库选择游戏，由客户端匹配合适的路由节点。') }}</p>
+                <p>{{ activity ? activity.node + ' · 路由模式' : (accelerationPhase === 'starting' ? '正在建立加速连接。' : '从游戏库选择游戏，由客户端匹配合适的路由节点。') }}</p>
                 <NButton v-if="activity" color="#4e4786" :disabled="!canStopAcceleration" @click="stop">停止加速</NButton>
                 <NButton v-else tag="a" :href="catalogHash" type="primary">浏览游戏 <ArrowRight :size="17" /></NButton>
               </div>
@@ -211,15 +178,11 @@ async function logout() {
               </div>
             </section>
             <p v-if="error" class="notice error" role="alert">{{ error }}</p>
-            <section class="overview-status" aria-label="客户端状态">
-              <a class="panel status-card" href="#components"><span class="feature-icon"><Layers3 :size="21" /></span><div><h3>客户端组件</h3><p>{{ componentBusy ? componentTaskLabel : components?.build ? `构建 ${components.build}` : '无可用版本' }}</p></div><ArrowRight :size="16" /></a>
-              <button class="panel status-card" @click="openAccount"><span class="feature-icon"><span class="small-initial">U</span></span><span><strong>网易账号</strong><small>{{ phase }}</small></span><ArrowRight :size="16" /></button>
-              <a class="panel status-card" href="#debug"><span class="feature-icon"><Network :size="21" /></span><div><h3>流量接入</h3><p>{{ activity?.host_connected ? '宿主机已接入' : hostStatus }}</p></div><ArrowRight :size="16" /></a>
-            </section>
+            <a v-if="service?.host_ingress === null" class="notice error" href="#debug">流量接入 · {{ hostStatus }}，查看诊断</a>
+            <RecentGames v-if="installed" :key="components?.active_id || components?.build || undefined" :revision="revision" />
           </template>
         </main>
       </div>
-      <AccountPage v-if="login" @close="login = false" />
     </div>
   </NConfigProvider>
 </template>

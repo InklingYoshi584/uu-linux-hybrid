@@ -3,18 +3,19 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { Check, Copy, ExternalLink, Monitor, Moon, Sun } from 'lucide-vue-next'
 import { NButton } from 'naive-ui'
 import { api, message } from './api'
+import CachePanel from './CachePanel.vue'
+import { repo } from './links'
 
 const themes = [['system', '跟随系统', Monitor], ['light', '浅色', Sun], ['dark', '深色', Moon]] as const
 type Appearance = typeof themes[number][0]
-defineProps<{ appearance: Appearance }>()
+defineProps<{ appearance: Appearance; revision: number }>()
 defineEmits<{ theme: [value: Appearance] }>()
 
-const repo = 'https://github.com/Scarecrow928/uu-linux-hybrid'
 const credentials = { systemd: 'systemd 加密凭据', file: '本地加密文件', disabled: '不保存登录' }
 const ingress = { auto: '自动检测', required: '要求宿主机接入', disabled: '仅隔离网络' }
 const paths = [
   ['components_dir', '客户端组件'], ['cache_dir', '缓存目录'], ['install_temp_dir', '安装临时目录'],
-  ['wine_runtime_dir', 'Wine 运行目录'], ['wine', 'Wine'], ['wineserver', 'Wineserver'],
+  ['state_dir', '状态目录'], ['wine', 'Wine'], ['wineserver', 'Wineserver'],
 ] as const
 type Settings = Record<typeof paths[number][0], string> & {
   listen: string
@@ -86,6 +87,7 @@ onMounted(load)
         </dl>
       </template>
     </section>
+    <CachePanel :revision="revision" />
     <section v-if="build" class="panel about">
       <header><h2>关于</h2><a :href="repo" target="_blank" rel="noopener">GitHub <ExternalLink :size="14" /></a></header>
       <p class="muted">uu-linux-hybrid · Linux 控制端</p>

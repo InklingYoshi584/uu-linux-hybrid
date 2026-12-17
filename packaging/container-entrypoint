@@ -4,11 +4,12 @@ fail() { echo "$*" >&2; exit 1; }
 
 prepare_storage() {
     local data=/var/lib/uu-linux-hybrid key=$UU_CREDENTIAL_KEY_PATH
+    local credential=${UU_CREDENTIAL_PATH:-$UU_STATE_DIR/account.file.cred}
     [[ -d $data && -O $data && ! -L $data ]] || fail "数据目录必须归当前用户所有。"
     [[ $(stat -c %a "$data") == 700 ]] || chmod 700 "$data"
     [[ $UU_CREDENTIAL_BACKEND == file ]] || return 0
     if [[ $key == "$data/account.key" && ! -e $key && ! -L $key ]]; then
-        [[ ! -e $UU_CREDENTIAL_PATH && ! -L $UU_CREDENTIAL_PATH ]] ||
+        [[ ! -e $credential && ! -L $credential ]] ||
             fail "已有登录密文，请恢复原密钥后重启。"
         # Publish only a complete key, without overwriting a concurrent first start.
         (

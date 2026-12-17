@@ -243,7 +243,12 @@ impl Guard {
         }
         ready?;
         let host_connected = session.host_connected();
-        self.mark_ready(host_connected);
+        let Some(gid) = self.mark_ready(host_connected) else {
+            return Ok(());
+        };
+        if let Err(e) = crate::recent::record(&gid) {
+            tracing::warn!(reason = %e, "无法保存最近加速记录");
+        }
         op.check(
             "acceleration",
             started,
@@ -287,11 +292,15 @@ impl Guard {
         Ok(())
     }
 
-    pub fn mark_ready(&self, host_connected: bool) {
-        if let Some(active) = self.run.slot.lock().unwrap().active.as_mut() {
-            active.ready = true;
-            active.host_connected = host_connected;
+    fn mark_ready(&self, host_connected: bool) -> Option<String> {
+        let mut slot = self.run.slot.lock().unwrap();
+        let active = slot.active.as_mut()?;
+        if active.stopping || active.ready || self.cancel.load(Ordering::Acquire) {
+            return None;
         }
+        active.ready = true;
+        active.host_connected = host_connected;
+        Some(active.gid.clone())
     }
 
     pub fn cancel_flag(&self) -> &AtomicBool {
@@ -337,6 +346,22 @@ mod tests {
         );
         drop(pending);
         assert!(run.try_start().is_none());
+    }
+
+    #[test]
+    fn only_first_successful_transition_returns_a_recent_game() {
+        let run = EngineRun::default();
+        let guard = run
+            .begin("a".into(), "First".into(), "Node".into(), 0, 1, 5264)
+            .unwrap();
+        assert_eq!(guard.mark_ready(true).as_deref(), Some("a"));
+        assert!(guard.mark_ready(true).is_none());
+        drop(guard);
+        let cancelled = run
+            .begin("b".into(), "Next".into(), "Node".into(), 0, 1, 5264)
+            .unwrap();
+        run.stop(cancelled.id());
+        assert!(cancelled.mark_ready(false).is_none());
     }
 
     #[test]

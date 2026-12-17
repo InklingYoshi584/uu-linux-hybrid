@@ -18,7 +18,7 @@ PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 
 - 基线脚本检查首装、损坏组件恢复、管理接口访问保护、设置页字段白名单与配置覆盖、局域网账号限制、SSE、下载中断和停机。组件测试还应覆盖同版本修复、校验失败保留原版、更新时活动会话固定旧版本、未使用版本的安全回收。
 - 用 `cargo test --locked --offline --bin uu-linux-hybrid-controld components::` 验证副本排序、手动启用后重启、同构建替换、删除回退、保留上限、租约释放和启动互斥。只使用临时目录及合成文件。
-- 网页夹具覆盖双窗口 SSE 刷新、主题切换与构建信息复制、手机端副本管理、清除后保留账号、首装、账号恢复、匿名搜索、登录及启停进度。组件或账号查询失败时仍应能停止已有会话。桌面与手机截图见 `web/test-results`。
+- 网页夹具覆盖双窗口 SSE 刷新、最近游戏布局与移除、缓存清理确认、主题切换与构建信息复制、手机端副本管理、清除后保留账号、首装、账号菜单、会话恢复与退出确认、匿名搜索、登录及启停进度。组件或账号查询失败时仍应能停止已有会话。桌面与手机截图见 `web/test-results`。
 - 支持用户凭据的 systemd 环境另跑 `cargo test --locked --offline credential_survives_reopen_without_plaintext_on_disk -- --ignored`。容器用临时目录验证重建、迁移和错误密钥保留密文。禁止拿用户唯一的数据卷做破坏性测试。
 
 ### 隔离网络回归
@@ -56,7 +56,7 @@ podman image inspect --format '{{.Digest}} {{index .Labels "org.opencontainers.i
 
 ## Compose
 
-运行 `scripts/check-compose 本地镜像名 [测试端口]`，默认端口为 38765。用镜像导出的两份 Podman 配置分别启动、停止、重启、重建并执行健康检查。只将中继挂载替换为空目录。检查宿主数据目录和密钥的属主、权限、密钥复用、独立密钥及异常输入。脚本不安装服务、不登录。
+运行 `scripts/check-compose 本地镜像名 [测试端口]`，默认端口为 38765。用镜像导出的两份 Podman 配置分别启动、停止、重启、重建并执行健康检查。只将中继挂载替换为空目录。检查宿主数据目录和密钥的属主、权限、密钥复用、独立密钥、缓存和最近记录跨容器重建保留、Wine 重置及异常输入。脚本不安装服务、不登录。
 
 Docker 单独验证。先用 `UU_HOST_GID=1234 docker compose -f compose.docker.yaml config -q` 检查配置。在有 Rootful Docker 的测试机按[部署说明](container.md#docker)启动，核对容器用户、授权组、数据目录属主和健康状态。配置解析不能代替实际启动。另用非 1000 的宿主账号检查容器内为 1000:1000，挂载文件在宿主归该账号所有。真实中继和游戏流量另验。
 
@@ -79,7 +79,7 @@ Docker 单独验证。先用 `UU_HOST_GID=1234 docker compose -f compose.docker.
 
 ## 本地官方组件
 
-用 `UU_ENGINE_DIR` 指定只读样本，另设独立的 `UU_WINE_RUNTIME_DIR`。要验证托管安装，使用临时 `UU_COMPONENTS_DIR` 和 `target/debug/uu-linux-hybrid-controld --install-components /绝对路径/5263`。导入要求完整 DLL 和可读的 `cache.data`。
+用 `UU_ENGINE_DIR` 指定只读样本，另设独立的 `UU_CACHE_DIR` 和 `UU_STATE_DIR`。要验证托管安装，使用临时 `UU_COMPONENTS_DIR` 和 `target/debug/uu-linux-hybrid-controld --install-components /绝对路径/5263`。导入要求完整 DLL 和可读的 `cache.data`。
 
 | 参数 | 核对内容 |
 | --- | --- |

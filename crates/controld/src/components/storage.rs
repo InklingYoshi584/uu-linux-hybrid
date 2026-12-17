@@ -345,13 +345,9 @@ impl Components {
                 if manifest.route_issue.is_none() {
                     return Err(invalid("此副本已通过检测。"));
                 }
-                let work = self.work_dirs()?;
-                let result = validate_route(
-                    &candidate.directory,
-                    &work.temp,
-                    item.build,
-                    &self.shutting_down,
-                );
+                let work = self.work_dir()?;
+                let result =
+                    validate_route(&candidate.directory, &work, item.build, &self.shutting_down);
                 self.record_check(&candidate.directory, manifest, &result)?;
                 result.map_err(|err| retained(item.build, err))
             }

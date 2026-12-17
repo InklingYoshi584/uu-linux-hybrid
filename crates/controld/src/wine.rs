@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -34,6 +34,7 @@ const HTTPS_MAPPING_SIZE: usize = 16_384;
 pub struct HttpsProcess {
     child: Child,
     _lock: File,
+    _cache: Option<Arc<File>>,
 }
 
 impl HttpsProcess {
@@ -127,7 +128,8 @@ impl StartProbe {
 pub struct Client {
     root: PathBuf,
     source: PathBuf,
-    _component_lease: Option<std::sync::Arc<File>>,
+    _component_lease: Option<Arc<File>>,
+    cache: Option<Arc<File>>,
 }
 
 pub struct RouteProcess {
@@ -135,6 +137,7 @@ pub struct RouteProcess {
     pub log: File,
     prefix: PathBuf,
     _lock: File,
+    _cache: Option<Arc<File>>,
 }
 
 impl Drop for RouteProcess {
@@ -150,11 +153,91 @@ impl Drop for RouteProcess {
 const LIVE_ROUTE_DIR: &str = "route-live";
 const COMPAT_LOCK: &str = "compat.lock";
 
+const RUNTIMES: [&str; 4] = ["", LIVE_ROUTE_DIR, "route-fixture", "https"];
+
+// Keep the locked directory itself in place, including while removing its children.
+fn lock_runtime(root: &Path, exclusive: bool) -> io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+    let info = root.symlink_metadata()?;
+    if !info.is_dir() || info.uid() != unsafe { libc::geteuid() } || info.mode() & 0o022 != 0 {
+        return Err(io::Error::other("Wine 缓存目录权限异常"));
+    }
+    let lock = File::open(root)?;
+    let busy = |_| io::Error::other("Wine 环境正在使用，请稍后重试。");
+    if exclusive {
+        lock.try_lock().map_err(busy)?;
+    } else {
+        lock.try_lock_shared().map_err(busy)?;
+    }
+    let marker = root.join(".uu-linux-hybrid");
+    if marker.is_symlink() || (marker.try_exists()? && !marker.is_file()) {
+        return Err(io::Error::other("Wine 目录标记异常。"));
+    }
+    if !marker.try_exists()? {
+        if fs::read_dir(root)?.next().is_some() {
+            return Err(io::Error::other("拒绝接管非本项目的 Wine 目录。"));
+        }
+        File::create_new(marker)?;
+    }
+    for name in RUNTIMES {
+        let dir = root.join(name);
+        if dir.is_symlink() || dir.join("prefix").is_symlink() {
+            return Err(io::Error::other("Wine 环境目录不能为符号链接。"));
+        }
+    }
+    Ok(lock)
+}
+
+pub(crate) fn reset_cache(root: &Path) -> io::Result<()> {
+    if !root.try_exists()? {
+        return Ok(());
+    }
+    let _guard = lock_runtime(root, true)?;
+    for name in RUNTIMES {
+        stop_server(&root.join(name).join("prefix"))?;
+    }
+    for name in RUNTIMES {
+        let dir = root.join(name);
+        let prefix = dir.join("prefix");
+        if prefix.is_dir() {
+            fs::remove_dir_all(prefix)?;
+        } else if prefix.try_exists()? {
+            fs::remove_file(prefix)?;
+        }
+        for file in MODULES.iter().chain(HTTPS_MODULES).chain(
+            [
+                "compat.exe",
+                "compat.out",
+                "fixture.pcap",
+                "https.exe",
+                "uu-linux-hybrid-wintun.dll",
+                "tun2proxy.dll",
+                "local_proxy.dll",
+            ]
+            .iter(),
+        ) {
+            match fs::remove_file(dir.join(file)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                other => other?,
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn reap_abandoned_route() {
     let Ok(settings) = crate::config::get() else {
         return;
     };
-    let directory = settings.wine_runtime_dir.join(LIVE_ROUTE_DIR);
+    let root = settings.cache_dir.join("wine");
+    if !root.exists() {
+        return;
+    }
+    let Ok(_cache) = lock_runtime(&root, false) else {
+        return;
+    };
+    let directory = root.join(LIVE_ROUTE_DIR);
     let Ok(lock) = OpenOptions::new()
         .write(true)
         .open(directory.join(COMPAT_LOCK))
@@ -191,20 +274,22 @@ fn stop_server(prefix: &std::path::Path) -> io::Result<()> {
 
 impl Client {
     pub fn new() -> Result<Self, String> {
-        let settings = crate::config::get().map_err(|error| error.to_string())?;
         let components =
             crate::components::Components::configured().map_err(|error| error.to_string())?;
-        Self::from_store(settings.wine_runtime_dir.clone(), &components)
+        Self::from_store(&components)
     }
 
-    pub fn from_store(
-        root: PathBuf,
-        components: &crate::components::Components,
-    ) -> Result<Self, String> {
+    pub fn from_store(components: &crate::components::Components) -> Result<Self, String> {
         let (source, lease) = components
             .probe_source()
             .map_err(|error| error.to_string())?;
+        let root = crate::config::get()
+            .map_err(|e| e.to_string())?
+            .cache_dir
+            .join("wine");
+        let cache = lock_runtime(&root, false).map_err(|e| e.to_string())?;
         let mut client = Self::at(root, source)?;
+        client.cache = Some(Arc::new(cache));
         client._component_lease = lease;
         Ok(client)
     }
@@ -219,6 +304,7 @@ impl Client {
             root,
             source,
             _component_lease: None,
+            cache: None,
         })
     }
 
@@ -323,7 +409,11 @@ impl Client {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut process = HttpsProcess { child, _lock: lock };
+        let mut process = HttpsProcess {
+            child,
+            _lock: lock,
+            _cache: self.cache.clone(),
+        };
         let sink = process
             .child
             .stdin
@@ -465,6 +555,7 @@ impl Client {
             log,
             prefix,
             _lock: lock,
+            _cache: self.cache.clone(),
         })
     }
 
@@ -659,5 +750,33 @@ mod tests {
         write_route_grant(&mut wire, &grant).unwrap();
         assert_eq!(&wire[17..27], &[0x92, 0x10, 0, 0, 1, 5, 1, 1, 0, 1]);
         assert!(wire.ends_with(b"\x1d\x00whitelist,198.51.100.9/32:443\x0b\x00fixture-key"));
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn exclusive_reset_preserves_external_files_and_respects_leases() {
+        let tmp = crate::components::test_scratch("wine-cache");
+        let root = tmp.0.join("wine");
+        let lease = lock_runtime(&root, false).unwrap();
+        fs::write(root.join("compat.exe"), b"cache").unwrap();
+        fs::write(root.join("fixture.pcap"), b"test").unwrap();
+        assert!(reset_cache(&root).is_err());
+        lease.unlock().unwrap();
+        let sibling = tmp.0.join("user-data");
+        fs::create_dir(&sibling).unwrap();
+        fs::write(sibling.join("compat.exe"), b"keep").unwrap();
+        symlink(&sibling, root.join(LIVE_ROUTE_DIR)).unwrap();
+        assert!(reset_cache(&root).is_err());
+        fs::remove_file(root.join(LIVE_ROUTE_DIR)).unwrap();
+        reset_cache(&root).unwrap();
+        assert!(!root.join("compat.exe").exists());
+        assert!(!root.join("fixture.pcap").exists());
+        assert!(sibling.join("compat.exe").exists());
+        assert!(reset_cache(&sibling).is_err());
     }
 }

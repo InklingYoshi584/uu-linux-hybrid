@@ -38,6 +38,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
     components: Components,
     journal: Journal,
     account_enabled: bool,
+    engine: Arc<Mutex<()>>,
 ) -> Router<S> {
     Router::new()
         .route("/api/probe", post(probe_all))
@@ -47,7 +48,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         .route("/api/diagnostics/route-bridge", post(route_bridge))
         .with_state(Diagnostics {
             components,
-            engine: Default::default(),
+            engine,
             journal,
             direct_check: Arc::new(Semaphore::new(1)),
             account_enabled,
@@ -90,15 +91,12 @@ async fn probe(
             return Err((StatusCode::CONFLICT, reason));
         };
 
-        let settings = crate::config::get()
-            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "运行配置不可用。"))?;
-        let client = Client::from_store(settings.wine_runtime_dir.clone(), &state.components)
-            .map_err(|_| {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "组件或 Wine 运行目录不可用。",
-                )
-            })?;
+        let client = Client::from_store(&state.components).map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "组件或 Wine 运行目录不可用。",
+            )
+        })?;
         let installed = state
             .components
             .current()

@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import GameImage from './GameImage.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NButton, NModal, NPagination, NSelect } from 'naive-ui'
-import { ArrowLeft, ChevronRight, Gamepad2, RefreshCw, Zap } from 'lucide-vue-next'
+import { ArrowLeft, ChevronRight, RefreshCw, Zap } from 'lucide-vue-next'
 import { api, flight, gameQuery, message, modes, number, platformLabel } from './api'
 import type { Activity, Game, Node, NodePage, Zone } from './api'
 import { account, activity, activityLabel, canStopAcceleration, canLogIn, canQueryNodes, canRestoreAccount, canStartAcceleration, pendingGame, refresh, stopAcceleration } from './state'
@@ -147,7 +148,7 @@ function loadLabel(node: Node) {
   <p v-else-if="!game" class="panel empty" role="status">正在读取游戏信息…</p>
   <template v-else>
     <header class="page-heading game-heading">
-      <span class="feature-icon"><Gamepad2 :size="28" /></span>
+      <GameImage :id="game.id" kind="logo" />
       <div><h1>{{ game.name }}</h1><p>{{ [platformLabel(game.platform), game.free ? '免费支持' : '', game.subtitle !== game.name ? game.subtitle : ''].filter(Boolean).join(' · ') }}</p></div>
     </header>
     <div class="game-layout">

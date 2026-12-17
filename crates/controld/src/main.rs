@@ -1,4 +1,5 @@
 mod account;
+mod cache;
 mod catalog;
 mod chromium_probe;
 mod cli;
@@ -10,7 +11,9 @@ mod engine_run;
 mod host_dns;
 mod host_link;
 mod https_fixture;
+mod images;
 mod journal;
+mod recent;
 mod steam_probe;
 mod tun;
 mod web;
@@ -115,7 +118,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         ),
         vec![],
     );
-    let catalog = catalog::routes(components.clone());
+    let catalog = catalog::routes(components.clone(), journal.clone(), settings, local_access);
+    let engine = std::sync::Arc::new(std::sync::Mutex::new(()));
     let run = engine_run::EngineRun::default();
     let account = if local_access {
         account::routes(components.clone(), run.clone(), journal.clone())
@@ -135,10 +139,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         journal: journal.clone(),
         shutting_down: shutting_down.clone(),
     })
+    .merge(cache::routes(
+        components.clone(),
+        journal.clone(),
+        settings,
+        local_access,
+        run.clone(),
+        engine.clone(),
+    ))
     .merge(diagnostics::routes(
         components.clone(),
         journal.clone(),
         local_access,
+        engine,
     ))
     .merge(components::routes(
         components.clone(),

@@ -70,6 +70,8 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
       return route.fulfill({ json: { ok: true } })
     }
     switch (path) {
+      case 'recent': return route.fulfill({ json: [] })
+      case 'cache': return route.fulfill({ json: { images: { count: 0, bytes: 0 }, wine_bytes: 0, writable: true } })
       case 'events': return route.fulfill({ status: 204 })
       case 'service': return route.fulfill({ json: { account_enabled: true, host_ingress: true, host_disabled: false, stopping: false } })
       case 'components/local':
@@ -211,7 +213,8 @@ test('迁移提示可恢复，更新期间仍能从概览停止加速', async ({
   await page.goto('/')
   await page.getByRole('button', { name: '恢复会话', exact: true }).click()
   await expect(page.getByRole('status')).toContainText('原密钥')
-  await page.getByRole('main').getByRole('button', { name: '恢复会话' }).click()
+  await page.getByRole('button', { name: '重试恢复' }).click()
+  await page.getByRole('button', { name: '网易账号', exact: true }).click()
   await expect(page.getByText('登录已加密保存')).toBeVisible()
   await page.getByRole('link', { name: '客户端组件', exact: true }).click()
   await page.getByRole('button', { name: '下载 / 更新客户端' }).click()
@@ -533,7 +536,7 @@ test('设置页展示生效配置、复制路径与构建信息，手机可切�
   await page.route('**/api/settings', route => route.fulfill({ json: {
     listen: '127.0.0.1:18888', management_auth: true, credential_backend: 'file', ingress: 'auto',
     components_dir: path, wine: '/usr/bin/wine', wineserver: '/usr/bin/wineserver',
-    wine_runtime_dir: '/tmp/wine', cache_dir: '/tmp/cache', install_temp_dir: '/tmp/install',
+    state_dir: '/tmp/state', cache_dir: '/tmp/cache', install_temp_dir: '/tmp/install',
     build: { commit, timestamp: 1750000000, target: 'x86_64-unknown-linux-gnu' },
   } }))
   await page.goto('/')
@@ -554,4 +557,100 @@ test('设置页展示生效配置、复制路径与构建信息，手机可切�
   await expect(page.getByText(path)).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
   await page.screenshot({ path: 'test-results/settings-mobile.png', fullPage: true })
+})
+
+test('账号菜单保留页面，外链独立，桌面与手机均可关闭', async ({ page }) => {
+  const name = '很长的昵称'.repeat(12)
+  const backend = await fixture(page, { account: { ...signedOut, authenticated: true, account_label: name, membership: 'advanced' } })
+  await page.goto('/')
+  const github = page.getByRole('link', { name: 'GitHub 项目仓库' })
+  await expect(github).toHaveAttribute('href', 'https://github.com/Scarecrow928/uu-linux-hybrid')
+  const menu = page.getByRole('region', { name: '账号菜单' })
+  const trigger = page.getByRole('button', { name, exact: true })
+  await trigger.click()
+  await expect(menu).toContainText('高级会员')
+  await expect(menu).toContainText('登录未保存到本机')
+  const official = menu.getByRole('link', { name: '网易 UU 官网' })
+  await expect(official).toHaveAttribute('href', 'https://uu.163.com/')
+  for (const link of [github, official]) {
+    await expect(link).toHaveAttribute('target', '_blank')
+    await expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+  }
+  await page.screenshot({ path: 'test-results/account-desktop.png' })
+  await page.keyboard.press('Escape')
+  await expect(menu).toBeHidden()
+  await trigger.click()
+  await expect(menu).toBeVisible()
+  await page.getByRole('heading', { name: '加速概览' }).click()
+  await expect(menu).toBeHidden()
+  await page.setViewportSize({ width: 320, height: 640 })
+  await page.getByRole('button', { name: '切换深色主题' }).click()
+  await trigger.click()
+  await expect(menu).toBeVisible()
+  await expect(trigger.getByText(name)).toBeHidden()
+  await page.screenshot({ path: 'test-results/account-mobile.png' })
+  expect(await menu.evaluate(el => el.getBoundingClientRect().left >= 0 && el.scrollWidth <= el.clientWidth)).toBe(true)
+  await menu.getByRole('button', { name: '退出本机登录' }).click()
+  await menu.getByRole('button', { name: '取消' }).click()
+  await expect(menu.getByRole('button', { name: '退出本机登录' })).toBeVisible()
+  expect(new URL(page.url()).hash).toBe('')
+  expect(backend.actions).toEqual([])
+})
+
+test('恢复提示可转到手机号登录并保留当前页面', async ({ page }) => {
+  const backend = await fixture(page, { account: { ...signedOut, can_retry_restore: true } })
+  await page.goto('/#components')
+  await page.getByRole('button', { name: '恢复会话', exact: true }).click()
+  await page.getByRole('button', { name: '重新登录' }).click()
+  await expect(page.getByLabel('手机号')).toBeVisible()
+  await expect(page.getByRole('region', { name: '账号菜单' })).toBeHidden()
+  expect(new URL(page.url()).hash).toBe('#components')
+  expect(backend.actions).toEqual([])
+})
+
+test('最近加速保持封面比例，移除历史不会停止当前会话', async ({ page }) => {
+  const backend = await fixture(page, { active: session, account: { ...signedOut, authenticated: true } })
+  const items = [game, ...Array.from({ length: 7 }, (_, i) => ({ ...game, id: 'id' + i, name: '测试游戏' + i }))]
+  await page.route('**/api/recent', route => route.fulfill({ json: items }))
+  await page.route('**/api/recent/steam', route => {
+    expect(route.request().method()).toBe('DELETE')
+    items.shift()
+    return route.fulfill({ status: 204 })
+  })
+  await page.setViewportSize({ width: 1500, height: 850 })
+  await page.goto('/')
+  const recent = page.getByRole('region', { name: '最近加速' })
+  await expect(recent.getByRole('link', { name: /Steam 商店/ })).toContainText('加速中')
+  await expect(recent.getByRole('listitem')).toHaveCount(8)
+  const tiles = recent.locator('.art')
+  expect(await tiles.evaluateAll(items => new Set(items.map(i => i.getBoundingClientRect().top)).size)).toBe(1)
+  await page.setViewportSize({ width: 390, height: 844 })
+  const box = await tiles.first().boundingBox()
+  expect(box!.width / box!.height).toBeCloseTo(436 / 640, 2)
+  expect(await tiles.evaluateAll(items => new Set(items.map(i => i.getBoundingClientRect().top)).size)).toBe(4)
+  await recent.getByRole('button', { name: '从最近加速移除Steam 商店' }).click()
+  await expect(recent.getByRole('listitem')).toHaveCount(7)
+  await expect(page.getByRole('button', { name: '停止加速' })).toBeEnabled()
+  expect(backend.actions).toEqual([])
+  await recent.getByRole('link', { name: '测试游戏0' }).click()
+  await expect(page).toHaveURL(/#game\/id0$/)
+})
+
+test('缓存清理独立确认，活动会话只能清理图片', async ({ page }) => {
+  await fixture(page, { active: session })
+  const cache = { images: { count: 5, bytes: 102400 }, wine_bytes: 1073741824, writable: true }
+  await page.route('**/api/cache', route => route.fulfill({ json: cache }))
+  await page.route('**/api/cache/images', route => {
+    expect(route.request().method()).toBe('DELETE')
+    cache.images = { count: 0, bytes: 0 }
+    return route.fulfill({ status: 204 })
+  })
+  await page.goto('/#settings')
+  await expect(page.getByText('5 张 · 100.0 KiB')).toBeVisible()
+  await expect(page.getByRole('button', { name: '重置环境' })).toBeDisabled()
+  await page.getByRole('button', { name: '清理缓存' }).click()
+  await page.getByRole('button', { name: '清理', exact: true }).click()
+  await expect(page.getByText('0 张 · 0 B')).toBeVisible()
+  await expect(page.getByText('1.0 GiB')).toBeVisible()
+  await expect(page.getByRole('button', { name: '停止加速' })).toBeEnabled()
 })

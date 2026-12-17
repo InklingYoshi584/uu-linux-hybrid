@@ -14,12 +14,12 @@
 | --- | --- | --- |
 | `listen` | `UU_LISTEN` | `127.0.0.1:8787` |
 | `components_dir` | `UU_COMPONENTS_DIR` | `$XDG_DATA_HOME/uu-linux-hybrid/components` |
-| `wine_runtime_dir` | `UU_WINE_RUNTIME_DIR` | `$XDG_DATA_HOME/uu-linux-hybrid/wine`，各引擎的运行 prefix 位于其下 |
+| 仅环境变量 | `UU_STATE_DIR` | `$XDG_STATE_HOME/uu-linux-hybrid`，保存最近游戏和默认凭据 |
 | `cache_dir` | `UU_CACHE_DIR` | `$XDG_CACHE_HOME/uu-linux-hybrid` |
 | `install_temp_dir` | `UU_INSTALL_TEMP_DIR` | 系统临时目录下的 `uu-linux-hybrid-<UID>` |
 | `wine`、`wineserver` | `UU_WINE`、`UU_WINESERVER` | PATH 中的命令。指定 Wine 路径时默认使用同目录的 wineserver |
 | `engine_dir`、`engine_build` | `UU_ENGINE_DIR`、`UU_ENGINE_BUILD` | 托管组件。手动目录优先从清单取得构建号 |
-| `credential_path` | `UU_CREDENTIAL_PATH` | `$XDG_STATE_HOME/uu-linux-hybrid/account.cred`，文件后端默认用同目录的 `account.file.cred` |
+| `credential_path` | `UU_CREDENTIAL_PATH` | 状态目录下的 `account.cred`，文件后端默认用同目录的 `account.file.cred` |
 | `credential_backend` | `UU_CREDENTIAL_BACKEND` | `systemd`，也可用 `file` 或 `disabled` |
 | `credential_key_path` | `UU_CREDENTIAL_KEY_PATH` | `file` 后端需要独立密钥文件，由运行用户持有且仅该用户可访问。可用 `(umask 077; set -C; openssl rand 32 > /path/to/key)` 生成 |
 | `web_password_file` | `UU_WEB_PASSWORD_FILE` | 常规回环监听可选，非回环监听或局域网测试模式必填。文件由运行用户持有且仅该用户可访问 |
@@ -28,11 +28,26 @@
 | 仅环境变量 | `UU_HOST_GID` | 直连宿主服务的容器指定宿主授权组 GID。原生默认按 `uu-linux-hybrid` 组名查询 |
 | `host_relay_socket` | `UU_HOST_RELAY_SOCKET` | 可选。rootless Podman 使用普通用户的 systemd 中继套接字 |
 
+## 最近加速与缓存
+
+概览最多显示八个成功启动的游戏。记录保存在本机状态目录的 `recent.json`，同一实例的浏览器和账号共享。移除卡片不影响当前加速。退出登录、更新或清空组件不会删除记录，当前游戏目录没有的条目暂时隐藏。
+
+「设置 → 缓存管理」提供两项独立操作。
+
+- **清理缓存**只移除 `cache_dir/images` 里的游戏图片。浏览游戏时按需下载，上限 256 MiB，超出时清理最早写入的文件。
+- **重置环境**清理 `cache_dir/wine` 中本项目创建的引擎运行文件和 Wine prefix。请先停止加速，等待更新和自检结束。下次启动或自检会重新初始化。重置保留组件、登录和最近游戏。
+
+使用专用缓存目录。安装包、安装器和新组件验证使用 `install_temp_dir` 下的临时目录，正常退出后清理。
+
+## 客户端组件
+
 在网页「客户端组件」中选择保留 1、2、3、5、10 份或不限，默认 3 份。同一构建重复安装也会占用名额。降低上限会清理较早的空闲副本。正在加速时请先手动停止，再切换、清除或调整上限。
 
 「暂不兼容」时可继续用已启用的副本。更新镜像或原生程序后，点「重新检测」，通过后再点「启用」。「检测失败」时先检查 Wine、用户命名空间和 TUN。「文件异常」时使用「重新下载并修复」。普通更新会优先复用本地同构建的完整副本，复测通过后自动启用。已启用的副本和最新待复测下载可能暂时超过保留上限。
 
 托管目录的 `active` 记录启用的副本，`retention` 记录保留数量（0 表示不限），`versions/` 下每份副本都有独立的 `manifest.json`。容器中显示的是容器内路径。已安装组件受损时，可重新点击更新恢复同一个构建，正在使用的版本目录会保留。组件工作目录须由运行用户持有，并且禁止其他用户写入。清理缓存时保留托管目录与凭据目录。网页更新需要回环监听，远程管理可使用 SSH 转发。
+
+## 网页访问和账号
 
 网页管理密码与网易登录独立。启用时，浏览器使用用户名 `admin`，密码取文件中的一行无空格 ASCII 字符。可用 `(umask 077 && openssl rand -hex 24 > /path/to/admin-password)` 创建。远程管理继续通过 SSH 转发，网页管理认证本身使用 HTTP Basic，凭据应通过加密连接传输。
 

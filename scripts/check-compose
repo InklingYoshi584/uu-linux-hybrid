@@ -39,12 +39,23 @@ for file in compose.yaml compose.full.yaml; do
     [[ $(stat -c %u:%a:%s data/account.key) == "$UID:600:32" ]]
     if [[ -e original ]]; then ! cmp -s original data/account.key || exit 1; fi
     cp data/account.key original
+    (umask 077; mkdir -p data/cache/images data/cache/wine data/state)
+    printf '["fixture"]' >data/state/recent.json
+    printf 'image' >"data/cache/images/$(printf '%064d' 1)"
+    touch data/cache/wine/.uu-linux-hybrid
+    printf 'fixture' >data/cache/wine/fixture.pcap
     compose stop
     compose start
     health
     compose down
     compose up -d
     health
+    cmp original data/account.key
+    [[ $(cat data/state/recent.json) == '["fixture"]' ]]
+    curl --noproxy '*' -fsS -H 'x-uu-linux-hybrid: 1' "http://127.0.0.1:$UU_CONTAINER_PORT/api/cache" |
+        python3 -c 'import json,sys; c=json.load(sys.stdin); assert c["images"]=={"count":1,"bytes":5} and c["wine_bytes"]>0'
+    curl --noproxy '*' -fsS -X DELETE -H 'x-uu-linux-hybrid: 1' "http://127.0.0.1:$UU_CONTAINER_PORT/api/cache/wine"
+    [[ ! -e data/cache/wine/fixture.pcap && -f data/state/recent.json ]]
     cmp original data/account.key
     compose down
     mv data "$file.data"

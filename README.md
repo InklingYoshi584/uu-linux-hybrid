@@ -146,7 +146,7 @@ podman-compose up -d
 | `devices` | `/dev/net/tun` | 创建 TUN 虚拟网卡 |
 | `UU_LISTEN` | `127.0.0.1:8787` | 管理面板地址，用 `UU_CONTAINER_PORT` 改端口 |
 | `UU_HOST_RELAY_SOCKET` | `/run/uu-linux-hybrid-host/control.sock` | 通过用户中继联系 hostd |
-| `volumes` | `./data` 可写，机器 ID 和中继目录只读 | `UU_CONTAINER_DATA` 指定数据目录，内含组件、登录凭据和密钥 |
+| `volumes` | `./data` 可写，机器 ID 和中继目录只读 | `UU_CONTAINER_DATA` 指定数据目录，内含组件、账号数据、最近游戏和缓存 |
 | `healthcheck` | `uu-linux-hybrid-health` | 检查管理面板能否访问 |
 | `stop_grace_period` | `30s` | 给退出和恢复网络留点时间 |
 

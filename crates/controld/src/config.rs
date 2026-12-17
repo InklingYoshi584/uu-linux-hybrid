@@ -29,7 +29,6 @@ pub enum CredentialBackend {
 struct FileConfig {
     listen: Option<SocketAddr>,
     components_dir: Option<PathBuf>,
-    wine_runtime_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     install_temp_dir: Option<PathBuf>,
     wine: Option<PathBuf>,
@@ -47,7 +46,7 @@ pub struct Config {
     pub listen: SocketAddr,
     pub lan_test: bool,
     pub components_dir: PathBuf,
-    pub wine_runtime_dir: PathBuf,
+    pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub install_temp_dir: PathBuf,
     pub wine: PathBuf,
@@ -180,6 +179,14 @@ impl Config {
             CredentialBackend::File => "account.file.cred",
             _ => "account.cred",
         };
+        let state_dir = required(
+            env::var_os("UU_STATE_DIR")
+                .map(|v| cwd.join(v))
+                .or_else(|| {
+                    xdg("XDG_STATE_HOME", ".local/state").map(|p| p.join("uu-linux-hybrid"))
+                }),
+            "UU_STATE_DIR",
+        )?;
         Ok(Self {
             listen,
             lan_test: lan_test || !listen.ip().is_loopback(),
@@ -190,12 +197,6 @@ impl Config {
                 }),
                 "UU_COMPONENTS_DIR",
             )?,
-            wine_runtime_dir: required(
-                path("UU_WINE_RUNTIME_DIR", file.wine_runtime_dir).or_else(|| {
-                    xdg("XDG_DATA_HOME", ".local/share").map(|p| p.join("uu-linux-hybrid/wine"))
-                }),
-                "UU_WINE_RUNTIME_DIR",
-            )?,
             install_temp_dir: path("UU_INSTALL_TEMP_DIR", file.install_temp_dir).unwrap_or_else(
                 || env::temp_dir().join(format!("uu-linux-hybrid-{}", unsafe { libc::geteuid() })),
             ),
@@ -204,13 +205,9 @@ impl Config {
             wineserver: resolve_command(wineserver),
             engine_dir: path("UU_ENGINE_DIR", file.engine_dir),
             engine_build: parse_env("UU_ENGINE_BUILD")?.or(file.engine_build),
-            credential_path: required(
-                path("UU_CREDENTIAL_PATH", file.credential_path).or_else(|| {
-                    xdg("XDG_STATE_HOME", ".local/state")
-                        .map(|p| p.join("uu-linux-hybrid").join(credential_filename))
-                }),
-                "UU_CREDENTIAL_PATH",
-            )?,
+            credential_path: path("UU_CREDENTIAL_PATH", file.credential_path)
+                .unwrap_or_else(|| state_dir.join(credential_filename)),
+            state_dir,
             credential_backend,
             credential_key_path,
             web_password_file: path("UU_WEB_PASSWORD_FILE", file.web_password_file),

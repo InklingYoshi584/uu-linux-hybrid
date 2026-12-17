@@ -97,21 +97,22 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 ## 数据与迁移
 
 - 完整版的 `config/config.toml` 可留空。镜像中的其他路径见 [Dockerfile](../Dockerfile)。
-- `data/components` 保存官方组件，`data/state/account.file.cred` 保存登录密文。缓存和临时 Wine 环境无需迁移。
+- `data/components` 保存官方组件，`data/state/account.file.cred` 保存登录密文。`data/state/recent.json` 保存最近加速的游戏 ID。
+- `data/cache/images` 和 `data/cache/wine` 在重建容器后保留，备份或迁移时可以跳过。可在「设置 → 缓存管理」分别清理图片或重置 Wine。安装包及验证环境使用容器临时目录。
 - 默认密钥为 `data/account.key`，首次启动自动创建，长度 32 字节，权限 `0600`。持有整个数据目录就能解密登录信息，请保护备份。已有密文时丢失密钥会阻止启动。
 
 ### 单独保存密钥
 
 先停止容器。在完整版中同时取消 `UU_CREDENTIAL_KEY_PATH` 和 `UU_CONTAINER_KEY` 挂载行的注释。在 `.env` 中设置 `UU_CONTAINER_KEY` 为密钥文件绝对路径。已有登录数据时，将原密钥移到该位置。仅全新安装可用 `(umask 077; set -C; openssl rand 32 > "$HOME/uu-account.key")` 创建新密钥。容器只读挂载该文件。重新启动后备份密钥和数据，分开保管。
 
-迁移前先停止旧容器，复制配置、数据和原密钥，将所有者改为新主机上获得授权的用户，再启动。提示密钥错误时保留密文，换回原密钥后重建容器并在账号页选择「恢复会话」。重启不会自动开始加速。
+迁移前先停止旧容器，复制配置、数据和原密钥，将所有者改为新主机上获得授权的用户，再启动。提示密钥错误时保留密文，换回原密钥后重建容器并在右上角点「恢复会话」，再选「重试恢复」。重启不会自动开始加速。
 
 ## 常见问题
 
 - **远程打不开网页**　在自己的电脑运行 `ssh -N -L 8787:127.0.0.1:8787 用户名@服务器地址`，再访问 [控制页](http://127.0.0.1:8787/)。转发只提供管理访问，加速作用于服务器上的应用。
 - **卸载后 `groups` 找不到组名**　用 `id -G` 查看当前会话的组号，用 `id -G "$(id -un)"` 查看账号现在的组号。如果旧组号只在前者出现，且 `getent group 941` 查不到记录（将 941 换成提示的组号），保存工作并注销所有会话后重新登录即可。无需重新建组。
 - **接入权限异常**　检查 `systemctl status uu-linux-hybrid-hostd.socket` 和 `systemctl --user status uu-linux-hybrid-hostd-relay.socket`。用 `getent group uu-linux-hybrid` 核对成员，用 `id -Gn` 和 `systemd-run --user --quiet --wait --pipe --collect id -Gn` 分别检查终端和用户服务的实际组。新加组后请注销所有会话再登录。启用 linger 时用户管理器可能持续运行，可重启系统。
-- **已加速但浏览器无变化**　先看概览的「流量接入」是否显示「宿主机已接入」。测试 Steam 时，在调试页的「Steam 社区加速链路」点「检测当前会话」。「检测直连」只用于对照。若会话检测通过，再检查浏览器的加密 DNS、缓存和 IPv6 直连。
+- **已加速但浏览器无变化**　先看「诊断」顶部的「流量接入」是否显示「宿主机已接入」。测试 Steam 时，在调试页的「Steam 社区加速链路」点「检测当前会话」。「检测直连」只用于对照。若会话检测通过，再检查浏览器的加密 DNS、缓存和 IPv6 直连。
 - **网易返回 419**　请先在官方客户端核对实名状态。
 - **无法创建网络命名空间**　用 `sudo journalctl -k -g userns_create` 查看内核日志。仅在确认是 AppArmor 拒绝创建用户命名空间时，才考虑在现有 `security_opt` 列表末尾加一行 `- apparmor=unconfined` 并重建容器排查。这会降低容器隔离，排查后删除该行并再次重建。
 

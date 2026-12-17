@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Scratch, UpdateStage, WorkDirs, copy_components, invalid};
+use super::{Scratch, UpdateStage, copy_components, invalid};
 use crate::config;
 
 const WINDOWS_DOWNLOAD: &str = "https://adl.netease.com/d/g/uu/c/gw?type=pc";
@@ -51,19 +51,19 @@ impl Release {
     pub fn extract(
         &self,
         destination: &Path,
-        work: &WorkDirs,
+        work: &Path,
         stage: impl Fn(UpdateStage),
         cancelled: &AtomicBool,
     ) -> io::Result<()> {
         let settings = config::get()?;
         stage(UpdateStage::Download);
-        let cache = Scratch::new(&work.cache, "download")?;
+        let cache = Scratch::new(work, "download")?;
         let package = cache.0.join("setup.exe");
         fetch(&self.url, &package, "300000000", cancelled)?;
         check_pe(&package)?;
 
         stage(UpdateStage::Install);
-        let staging = Scratch::new(&work.temp, "install")?;
+        let staging = Scratch::new(work, "install")?;
         let prefix = staging.0.join("prefix");
         let mut command = Command::new("timeout");
         command

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import GameImage from './GameImage.vue'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { NButton, NCheckbox, NInput, NPagination, NSelect } from 'naive-ui'
 import { ArrowUpRight, Gamepad2, Search } from 'lucide-vue-next'
@@ -71,7 +72,7 @@ const total = computed(() => result.value?.total ?? 0)
     <ul v-if="result?.games.length && !error" class="game-grid" :aria-busy="loading">
       <li v-for="game in result.games" :key="game.id">
         <a class="game-card" :href="`#game/${encodeURIComponent(game.id)}`">
-          <span class="game-mark"><Gamepad2 :size="21" /></span>
+          <GameImage :id="game.id" kind="logo" />
           <span class="grow"><strong>{{ game.name }}</strong><small>{{ game.subtitle && game.subtitle !== game.name ? game.subtitle : platformLabel(game.platform) }}</small></span>
           <span v-if="game.free" class="pill free">免费</span><ArrowUpRight :size="16" />
         </a>

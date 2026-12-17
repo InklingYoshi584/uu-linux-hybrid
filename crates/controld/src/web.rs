@@ -133,7 +133,7 @@ async fn settings(State(service): State<Service>) -> Json<serde_json::Value> {
         "credential_backend": cfg.credential_backend,
         "ingress": cfg.ingress,
         "components_dir": cfg.engine_dir.as_ref().unwrap_or(&cfg.components_dir).to_string_lossy(),
-        "wine_runtime_dir": cfg.wine_runtime_dir.to_string_lossy(),
+        "state_dir": cfg.state_dir.to_string_lossy(),
         "cache_dir": cfg.cache_dir.to_string_lossy(),
         "install_temp_dir": cfg.install_temp_dir.to_string_lossy(),
         "wine": cfg.wine.to_string_lossy(),

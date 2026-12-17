@@ -118,8 +118,11 @@ async function copyPath(item: LocalComponent) {
     <p v-if="localNotice" class="action-status" role="status">{{ localNotice }}</p>
     <article v-for="item in items" :key="item.id" class="panel local-version">
       <div class="local-version-header">
-        <h3>构建 {{ item.build }} <span v-if="item.active" class="pill">已启用</span></h3>
-        <span class="pill">{{ compatibilityLabels[item.compatibility] }}</span>
+        <h3>
+          构建 {{ item.build }}
+          <span v-if="item.active" class="pill">已启用</span>
+          <span class="pill">{{ compatibilityLabels[item.compatibility] }}</span>
+        </h3>
         <div class="component-actions">
           <NButton v-if="canRecheck(item)" size="small" :disabled="!canMutate"
             @click="change(() => api(versionPath(item) + '/recheck', {}, { timeoutMs: 120_000 }), '兼容检测通过，可以启用此版本。')">

@@ -418,6 +418,13 @@ test('手机管理本地版本，另一窗口刷新组件清单', async ({ page,
   await expect(page.getByRole('heading', { name: '本地版本' })).toBeVisible()
   await expect(other.getByText('当前构建 5263')).toBeVisible()
   const rows = page.getByRole('region', { name: '本地版本' }).getByRole('article')
+  for (const tab of [page, other]) {
+    const tags = tab.locator('.local-version').first().locator('h3 .pill')
+    await expect(tags).toHaveText(['已启用', '兼容'])
+    const [active, compatible] = await tags.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect()))
+    expect(compatible.top).toBeCloseTo(active.top, 0)
+    expect(compatible.left - active.right).toBeLessThanOrEqual(10)
+  }
   const latest = rows.first()
   await expect(latest.getByRole('heading', { name: '构建 5263 已启用' })).toBeVisible()
   await expect(latest.getByText('/fixture/versions/5263', { exact: true })).toBeVisible()

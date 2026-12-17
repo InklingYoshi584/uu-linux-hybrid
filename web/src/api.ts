@@ -49,6 +49,7 @@ export type LocalComponent = {
   build: number
   active: boolean
   valid: boolean
+  compatibility: 'compatible' | 'unsupported' | 'failed' | 'broken'
   installed_at: number
   path: string
   files: { name: string; size: number }[]

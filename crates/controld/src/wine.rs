@@ -490,9 +490,8 @@ impl Client {
         let compatibility = inspect(engine, &image)?;
         if start && !compatibility.start_verified {
             return Err(format!(
-                "{} 构建 {} 仅验证了冷态调用，启动 ABI 尚未验证。",
+                "{} 仅验证了冷态调用，启动 ABI 尚未验证。",
                 engine.dll(),
-                compatibility.build
             ));
         }
         let write = |module: &str, data: &[u8]| {

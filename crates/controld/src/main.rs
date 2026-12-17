@@ -80,10 +80,6 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             None
         }
     };
-    let source = components
-        .probe_source()
-        .map(|(path, _)| path)
-        .unwrap_or_else(|_| settings.components_dir.join("versions"));
     startup.step(Step::new(
         "官方组件配置",
         if component.is_some() {
@@ -96,15 +92,18 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             |item| format!("构建 {}", item.build),
         ),
     ));
+    let environment_ready = diagnostics::environment(
+        &startup,
+        component.as_ref().map(|item| item.directory.as_path()),
+    );
     drop(component);
-    let environment_ready = diagnostics::environment(&startup, &source);
     startup.check(
         "host_authorization",
         Instant::now(),
         diagnostics::host_authorization(),
         vec![],
     );
-    let catalog_ready = catalog_result.outcome == Outcome::Passed;
+    let catalog_valid = catalog_result.outcome != Outcome::Failed;
     startup.check("catalog", Instant::now(), catalog_result, vec![]);
     startup.check(
         "steam_accelerated",
@@ -149,7 +148,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     .merge(account)
     .layer(middleware::from_fn_with_state(access, web::local_only));
 
-    if environment_ready && catalog_ready {
+    if environment_ready && catalog_valid {
         startup.finish(Outcome::Passed, "控制端已就绪。");
     } else {
         startup.finish(Outcome::Failed, "网页已就绪，部分本机配置检查未通过。");

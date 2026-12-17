@@ -24,14 +24,14 @@ const outcomeOptions = [
 ]
 const labels: Record<string, string> = Object.fromEntries(outcomeOptions.map(({value,label}) => [value,label]))
 const actions: Record<string, [string, string]> = {
-  tun2proxy: ['probe/tun2proxy', '检测路由引擎'], localproxy: ['probe/localproxy', '检测进程引擎'],
+  tun2proxy: ['probe/tun2proxy', '检测路由引擎'],
   route_bridge: ['diagnostics/route-bridge', '检测路由桥接'], steam_direct: ['diagnostics/steam-community', '检测直连'],
   steam_accelerated: ['diagnostics/steam-accelerated', '检测当前会话'],
 }
 const checksList = [
   ['environment', '本机环境与组件'], ['catalog', '本地游戏目录'],
   ['account', '登录会话'], ['credential', '本地加密会话'], ['tun', '隔离 TUN'], ['host_authorization', '宿主机透明接入授权'],
-  ['tun2proxy', '路由引擎 · Tun2Proxy'], ['localproxy', '进程引擎 · LocalProxy'], ['acceleration', '加速控制'],
+  ['tun2proxy', '路由引擎 · Tun2Proxy'], ['acceleration', '加速控制'],
   ['route_bridge', '隔离路由桥接'], ['steam_direct', 'Steam 社区直连'], ['steam_accelerated', 'Steam 社区加速链路'], ['route_check', '当前会话域名检测'],
 ]
 const componentIndependent = ['environment', 'catalog', 'account', 'credential', 'tun', 'host_authorization', 'steam_direct']

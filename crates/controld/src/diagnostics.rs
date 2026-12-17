@@ -62,7 +62,7 @@ async fn snapshot(State(state): State<Diagnostics>) -> Json<crate::journal::Snap
 }
 
 async fn probe_all(State(state): State<Diagnostics>) -> Result<StatusCode, ApiError> {
-    probe(state, &[Engine::Tun2Proxy, Engine::LocalProxy], true).await
+    probe(state, &[Engine::Tun2Proxy], true).await
 }
 
 async fn probe_one(
@@ -99,10 +99,14 @@ async fn probe(
                     "组件或 Wine 运行目录不可用。",
                 )
             })?;
+        let installed = state
+            .components
+            .current()
+            .is_ok_and(|current| current.is_some());
         let mut failed = 0;
         let mut skipped = 0;
         if check_environment {
-            failed += usize::from(!environment(&op, client.source()));
+            failed += usize::from(!environment(&op, installed.then_some(client.source())));
             let started = Instant::now();
             let result = match tun::diagnose(OfflineCheck::Tun) {
                 Ok(()) => Step::new(
@@ -127,6 +131,16 @@ async fn probe(
         }
         for &engine in engines {
             let started = Instant::now();
+            if !installed {
+                skipped += 1;
+                op.check(
+                    engine_key(engine),
+                    started,
+                    Step::new("引擎检测", Outcome::Skipped, "请先启用兼容的客户端组件。"),
+                    vec![],
+                );
+                continue;
+            }
             let report = client.probe_engine(engine);
             failed += usize::from(!report.passed());
             engine_check(&op, started, engine, report);
@@ -237,7 +251,7 @@ pub(crate) fn host_authorization() -> Step {
     }
 }
 
-pub fn environment(op: &Operation, source: &Path) -> bool {
+pub fn environment(op: &Operation, source: Option<&Path>) -> bool {
     let started = Instant::now();
     let mut steps = [
         "unshare",
@@ -266,22 +280,20 @@ pub fn environment(op: &Operation, source: &Path) -> bool {
             steps.push(Step::new(label, outcome(command_available(&name)), name));
         }
     }
-    for module in [
-        "local_proxy.dll",
-        "tun2proxy.dll",
-        "uu_fp.dll",
-        "uu_dp.dll",
-        "msvcp140.dll",
-        "vcruntime140.dll",
-        "cache.data",
-    ] {
-        let (status, detail) =
-            match std::fs::File::open(source.join(module)).and_then(|file| file.metadata()) {
-                Ok(metadata) if metadata.is_file() => (Outcome::Passed, "文件可读取".into()),
-                Ok(_) => (Outcome::Failed, "需要普通文件".into()),
-                Err(error) => (Outcome::Failed, error.to_string()),
-            };
-        steps.push(Step::new(module, status, detail));
+    if let Some(source) = source {
+        for module in crate::components::X86_FILES
+            .iter()
+            .copied()
+            .chain(["cache.data"])
+        {
+            let (status, detail) =
+                match std::fs::File::open(source.join(module)).and_then(|file| file.metadata()) {
+                    Ok(metadata) if metadata.is_file() => (Outcome::Passed, "文件可读取".into()),
+                    Ok(_) => (Outcome::Failed, "需要普通文件".into()),
+                    Err(error) => (Outcome::Failed, error.to_string()),
+                };
+            steps.push(Step::new(module, status, detail));
+        }
     }
     let failed = steps
         .iter()
@@ -309,18 +321,25 @@ fn command_available(program: &str) -> bool {
     })
 }
 
-fn engine_check(op: &Operation, started: Instant, engine: Engine, report: Probe) {
-    let status = outcome(report.passed());
-    let key = match engine {
+fn engine_key(engine: Engine) -> &'static str {
+    match engine {
         Engine::Tun2Proxy => "tun2proxy",
         Engine::LocalProxy => "localproxy",
-    };
+    }
+}
+
+fn engine_check(op: &Operation, started: Instant, engine: Engine, report: Probe) {
+    let status = outcome(report.passed());
+    let key = engine_key(engine);
     let mut steps = Vec::new();
     if let Some(abi) = report.compatibility {
         steps.push(Step::new(
             "引擎文件",
             Outcome::Passed,
-            format!("构建 {} · SHA-256 匹配已验证样本", abi.build),
+            abi.sample_build.map_or_else(
+                || "路由 ABI 指纹与已验证实现一致".to_owned(),
+                |build| format!("文件与构建 {build} 的样本一致"),
+            ),
         ));
         steps.push(Step::new(
             "PE 接口",
@@ -334,7 +353,7 @@ fn engine_check(op: &Operation, started: Instant, engine: Engine, report: Probe)
             Step::new(
                 "启动 ABI",
                 Outcome::Passed,
-                "该构建已通过离线启动夹具，本次仅做冷态检查",
+                "兼容层支持此启动布局，本次仅做冷态检查",
             )
         } else {
             Step::new(

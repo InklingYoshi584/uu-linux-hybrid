@@ -29,8 +29,7 @@ use crate::{
     wine,
 };
 
-pub const X86_FILES: &[&str] = &[
-    "local_proxy.dll",
+pub(crate) const X86_FILES: &[&str] = &[
     "tun2proxy.dll",
     "uu_fp.dll",
     "uu_dp.dll",
@@ -38,8 +37,19 @@ pub const X86_FILES: &[&str] = &[
     "vcruntime140.dll",
 ];
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Compatibility {
+    Compatible,
+    Unsupported,
+    Failed,
+    Broken,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Manifest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route_issue: Option<Compatibility>,
     #[serde(default)]
     installed_at_ns: u64,
     build: i32,
@@ -165,14 +175,16 @@ impl Components {
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     match self.override_build {
-                        Some(build) if build > 0 => build,
+                        Some(build) if build > 0 => {
+                            verify_claimed_build(build, &hash_file(&path.join("tun2proxy.dll"))?)?;
+                            build
+                        }
                         Some(_) => return Err(invalid("组件构建号无效")),
                         None => local_build(path)?,
                     }
                 }
                 Err(error) => return Err(error),
             };
-            verify_claimed_build(build, &command_dll_hashes(path)?)?;
             let component = Component::load(path.clone(), build, lease);
             *selected = Some(component.clone());
             return Ok(Some(component));
@@ -229,6 +241,18 @@ impl Components {
         }
     }
 
+    fn refresh_checks(&self, op: &Operation) {
+        let started = Instant::now();
+        let current = self.current();
+        let source = current
+            .as_ref()
+            .ok()
+            .and_then(|c| c.as_ref())
+            .map(|c| c.directory.as_path());
+        crate::diagnostics::environment(op, source);
+        op.check("catalog", started, catalog_check(&current), vec![]);
+    }
+
     fn verified_active(&self) -> Option<Arc<Component>> {
         let (build, path) = self.active_version().ok().flatten()?;
         load_managed(path, build).ok()
@@ -281,29 +305,44 @@ impl Components {
                 return Err(invalid("官网当前提供的是较旧版本，已保留本地组件"));
             }
         }
-        let stage = Scratch::new(&versions, "stage")?;
+        // An intact but unsupported download can be tested by a newer
+        // controller without fetching the installer again.
         let recovered = if mode == UpdateMode::Check {
             storage::copies(&versions)?
                 .into_iter()
                 .filter(|item| item.build == build)
-                .find_map(|item| load_managed(item.path, build).ok())
+                .find_map(|item| read_candidate(item.path, build).ok())
         } else {
             None
         };
-        let component = if let Some(verified) = recovered {
-            verified
+        let component = if let Some((candidate, manifest)) = recovered {
+            if manifest.route_issue.is_some() {
+                let check = validate(&candidate.directory);
+                self.record_check(&candidate.directory, manifest, &check)?;
+                check.map_err(|error| retained(build, error))?;
+            }
+            candidate
         } else {
+            let stage = Scratch::new(&versions, "stage")?;
             let image = stage.0.join("component");
             private_dir(&image)?;
             extract(&image)?;
             write_manifest(&image, build)?;
-            let candidate = load_managed(image.clone(), build)?;
-            validate(&image)?;
+            let (candidate, manifest) = read_candidate(image.clone(), build)?;
+            let result = validate(&image);
+            self.record_check(&image, manifest, &result)?;
+            installer::check_cancelled(&self.shutting_down)?;
             sync_component(&image)?;
-            // Never replace a directory that a running worker may still have pinned.
             let destination = versions.join(format!("{build}-{}", random_suffix()?));
             fs::rename(&image, &destination)?;
             File::open(&versions)?.sync_all()?;
+            if let Err(error) = result {
+                drop(candidate);
+                if let Err(reason) = self.prune() {
+                    tracing::warn!(%reason,"回收未启用组件失败");
+                }
+                return Err(retained(build, error));
+            }
             Arc::new(Component {
                 build,
                 directory: destination,
@@ -321,6 +360,28 @@ impl Components {
         })
     }
 
+    fn record_check(
+        &self,
+        path: &Path,
+        mut manifest: Manifest,
+        result: &io::Result<()>,
+    ) -> io::Result<()> {
+        installer::check_cancelled(&self.shutting_down)?;
+        let issue = result.as_ref().err().map(|error| match error.kind() {
+            io::ErrorKind::Unsupported => Compatibility::Unsupported,
+            _ => Compatibility::Failed,
+        });
+        if manifest.route_issue != issue {
+            manifest.route_issue = issue;
+            let stage = Scratch::new(&self.root.join("versions"), "stage")?;
+            let temp = stage.0.join("manifest.json");
+            write_file(&temp, &serde_json::to_vec_pretty(&manifest)?)?;
+            fs::rename(temp, path.join("manifest.json"))?;
+            File::open(path)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     pub fn install_local(&self, source: &Path) -> io::Result<UpdateResult> {
         let _source_lease = pin_directory(source)?;
         let build = match read_manifest(source) {
@@ -331,14 +392,14 @@ impl Components {
             Err(error) if error.kind() == io::ErrorKind::NotFound => local_build(source)?,
             Err(error) => return Err(error),
         };
-        verify_claimed_build(build, &command_dll_hashes(source)?)?;
+        verify_claimed_build(build, &hash_file(&source.join("tun2proxy.dll"))?)?;
         self.with_update_lock(|| {
             let work = self.work_dirs()?;
             self.install(
                 build,
                 UpdateMode::Check,
                 |target| copy_components(source, target),
-                |path| validate_engines(path, &work.temp, build, &self.shutting_down),
+                |path| validate_route(path, &work.temp, build, &self.shutting_down),
             )
         })
     }
@@ -373,7 +434,7 @@ impl Components {
                 |path| {
                     stage(UpdateStage::Validate);
                     installer::check_cancelled(&self.shutting_down)?;
-                    validate_engines(path, &work.temp, release.build, &self.shutting_down)
+                    validate_route(path, &work.temp, release.build, &self.shutting_down)
                 },
             )
         })
@@ -549,8 +610,7 @@ async fn update(
             let result = worker.official_update(mode, &op);
 
             if result.as_ref().is_ok_and(|result| result.changed) {
-                let started = Instant::now();
-                op.check("catalog", started, catalog_check(&worker.current()), vec![]);
+                worker.refresh_checks(&op);
             }
             match &result {
                 Ok(result) => op.finish(Outcome::Passed, format!("当前组件构建 {}", result.build)),
@@ -560,6 +620,13 @@ async fn update(
         })
         .await
         .map(Json)
+}
+
+fn retained(build: i32, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("构建 {build} 未启用，已保留本地副本。{error}"),
+    )
 }
 
 fn version_build(name: &str) -> Option<i32> {
@@ -594,25 +661,13 @@ fn local_build(path: &Path) -> io::Result<i32> {
     known.ok_or_else(|| invalid("无法确定手动组件的构建号，请提供组件清单或 UU_ENGINE_BUILD"))
 }
 
-fn command_dll_hashes(path: &Path) -> io::Result<BTreeMap<String, String>> {
-    [Engine::Tun2Proxy, Engine::LocalProxy]
-        .into_iter()
-        .map(|engine| Ok((engine.dll().into(), hash_file(&path.join(engine.dll()))?)))
-        .collect()
-}
-
-fn verify_claimed_build(build: i32, hashes: &BTreeMap<String, String>) -> io::Result<()> {
-    for engine in [Engine::Tun2Proxy, Engine::LocalProxy] {
-        if let Some(actual) = hashes
-            .get(engine.dll())
-            .and_then(|hash| wine::engine_build(engine, hash))
-            && actual != build
-        {
-            return Err(invalid(&format!(
-                "{} 属于构建 {actual}，组件声明构建 {build}",
-                engine.dll()
-            )));
-        }
+fn verify_claimed_build(build: i32, hash: &str) -> io::Result<()> {
+    if let Some(actual) = wine::engine_build(Engine::Tun2Proxy, hash)
+        && actual != build
+    {
+        return Err(invalid(&format!(
+            "路由 DLL 属于构建 {actual}，组件声明构建 {build}"
+        )));
     }
     Ok(())
 }
@@ -629,18 +684,30 @@ fn pin_directory(path: &Path) -> io::Result<Arc<File>> {
     Ok(Arc::new(lease))
 }
 
-fn load_managed(path: PathBuf, build: i32) -> io::Result<Arc<Component>> {
+fn read_candidate(path: PathBuf, build: i32) -> io::Result<(Arc<Component>, Manifest)> {
     let lease = pin_directory(&path)?;
     let manifest = check_manifest(&path, build)?;
-    verify_claimed_build(build, &manifest.files)?;
+    // The official installer already matched the downloaded build directory.
+    // Identical route DLLs may be shipped in different client builds.
     let catalog = catalog::load(&path)
         .map_err(|error| io::Error::other(format!("官方游戏目录不可用（{error}）")))?;
-    Ok(Arc::new(Component {
-        build,
-        directory: path,
-        catalog: Some(catalog),
-        lease: Some(lease),
-    }))
+    Ok((
+        Arc::new(Component {
+            build,
+            directory: path,
+            catalog: Some(catalog),
+            lease: Some(lease),
+        }),
+        manifest,
+    ))
+}
+
+fn load_managed(path: PathBuf, build: i32) -> io::Result<Arc<Component>> {
+    let (component, manifest) = read_candidate(path, build)?;
+    if manifest.route_issue.is_some() {
+        return Err(invalid("路由引擎尚未通过兼容性检测，请重新检测。"));
+    }
+    Ok(component)
 }
 
 fn open_component_directory(path: &Path) -> io::Result<File> {
@@ -651,8 +718,15 @@ fn open_component_directory(path: &Path) -> io::Result<File> {
 }
 
 fn read_manifest(path: &Path) -> io::Result<Manifest> {
-    let bytes = fs::read(path.join("manifest.json"))?;
-    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path.join("manifest.json"))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > 65536 {
+        return Err(invalid("无效的组件清单"));
+    }
+    let manifest: Manifest = serde_json::from_reader(io::BufReader::new(file))?;
     if manifest.build <= 0 || manifest.architecture != "x86" {
         return Err(invalid("组件清单构建号或架构无效"));
     }
@@ -663,8 +737,10 @@ fn copy_components(source: &Path, target: &Path) -> io::Result<()> {
     for name in X86_FILES {
         fs::copy(source.join(name), target.join(name))?;
     }
-    if source.join("cache.data").is_file() {
-        fs::copy(source.join("cache.data"), target.join("cache.data"))?;
+    for name in ["cache.data", "local_proxy.dll"] {
+        if source.join(name).is_file() {
+            fs::copy(source.join(name), target.join(name))?;
+        }
     }
     if source.join("x64/uu_neths_helper.exe").is_file() {
         private_dir(&target.join("x64"))?;
@@ -680,8 +756,10 @@ fn component_hashes(path: &Path) -> io::Result<BTreeMap<String, String>> {
     for &name in X86_FILES {
         hashes.insert(name.to_owned(), hash_file(&path.join(name))?);
     }
-    if path.join("cache.data").is_file() {
-        hashes.insert("cache.data".into(), hash_file(&path.join("cache.data"))?);
+    for name in ["cache.data", "local_proxy.dll"] {
+        if path.join(name).is_file() {
+            hashes.insert(name.into(), hash_file(&path.join(name))?);
+        }
     }
     if path.join("x64").is_dir() {
         for name in wine::HTTPS_MODULES {
@@ -694,6 +772,7 @@ fn component_hashes(path: &Path) -> io::Result<BTreeMap<String, String>> {
 
 fn write_manifest(path: &Path, build: i32) -> io::Result<()> {
     let manifest = Manifest {
+        route_issue: None,
         installed_at_ns: storage::timestamp_ns(std::time::SystemTime::now()),
         build,
         architecture: "x86".into(),
@@ -725,39 +804,42 @@ fn sync_component(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-fn validate_engines(
+fn validate_route(
     path: &Path,
     parent: &Path,
     build: i32,
     cancelled: &AtomicBool,
 ) -> io::Result<()> {
-    for engine in [Engine::Tun2Proxy, Engine::LocalProxy] {
-        let name = engine.dll();
-        let image = fs::read(path.join(name))?;
-        let actual = wine::inspect(engine, &image)
-            .map_err(|reason| invalid(&reason))?
-            .build;
-        if actual != build {
-            return Err(invalid(&format!(
-                "{name} 属于构建 {actual}，组件声明构建 {build}"
-            )));
-        }
-    }
+    let engine = Engine::Tun2Proxy;
+    let image = fs::read(path.join(engine.dll()))?;
+    wine::inspect(engine, &image)
+        .map_err(|reason| io::Error::new(io::ErrorKind::Unsupported, reason))?;
+    installer::check_cancelled(cancelled)?;
     let scratch = Scratch::new(parent, "probe")?;
     let client = wine::Client::at(scratch.0.clone(), path.to_owned()).map_err(io::Error::other)?;
-    for engine in [Engine::LocalProxy, Engine::Tun2Proxy] {
-        installer::check_cancelled(cancelled)?;
-        let report = client.component_probe(engine, cancelled);
-        // End the validation prefix's wineserver before dropping the scratch directory.
-        client.stop_probe_server()?;
-        installer::check_cancelled(cancelled)?;
-        if !report.passed() {
-            return Err(io::Error::other(format!(
-                "{} 自检失败（{}）",
-                engine.dll(),
-                report.detail
-            )));
-        }
+    let report = client.component_probe(engine, cancelled);
+    client.stop_probe_server()?;
+    installer::check_cancelled(cancelled)?;
+    if !report.passed() {
+        return Err(io::Error::other(format!(
+            "路由引擎自检失败（{}）",
+            report.detail
+        )));
+    }
+    // Exercise startup, HTTP/UDP forwarding and stop without touching a live
+    // namespace, credentials or the user's running Wine prefix.
+    let mut command = crate::tun::bridge_command()?;
+    command
+        .env("UU_ENGINE_DIR", path)
+        .env("UU_ENGINE_BUILD", build.to_string())
+        .env("UU_WINE_RUNTIME_DIR", &scratch.0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if !installer::run(&mut command, cancelled)?.success() {
+        return Err(io::Error::other(
+            "离线路由桥接自检失败，请检查 Wine、TUN 和网络命名空间。",
+        ));
     }
     Ok(())
 }
@@ -1008,7 +1090,7 @@ mod tests {
             Some(5256)
         );
         assert_eq!(new_store(&test.0).require().unwrap().build, 5256);
-        assert_eq!(fs::read_dir(test.0.join("versions")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(test.0.join("versions")).unwrap().count(), 2);
         assert_eq!(hash_file(&old_dll).unwrap(), old_hash);
 
         assert!(install_fixture(&store, 5263, true).unwrap().changed);
@@ -1238,12 +1320,9 @@ mod tests {
         assert!(missing.unwrap_err().to_string().contains("游戏目录"));
         assert_eq!(store.require().unwrap().build, 5256);
 
-        let known = BTreeMap::from([(
-            "tun2proxy.dll".into(),
-            "9605c334181c198a9afb19c6a7ed140559a97404fdfbc5309d48d8e9d5690415".into(),
-        )]);
-        assert!(verify_claimed_build(5256, &known).is_ok());
-        assert!(verify_claimed_build(5263, &known).is_err());
+        let known = "9605c334181c198a9afb19c6a7ed140559a97404fdfbc5309d48d8e9d5690415";
+        assert!(verify_claimed_build(5256, known).is_ok());
+        assert!(verify_claimed_build(5263, known).is_err());
     }
 
     #[test]

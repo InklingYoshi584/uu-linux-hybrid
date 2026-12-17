@@ -1,11 +1,11 @@
 import { expect, test, type Page } from '@playwright/test'
-import type { AccountState } from '../src/api'
+import type { AccountState, LocalComponent } from '../src/api'
 
 const game = { id: 'steam', name: 'Steam 商店', subtitle: 'Steam 社区与商店', platform: 'client', free: true }
 const session = { id: 5, gid: 'steam', game: game.name, node: '华东 · 上海', ready: true, host_connected: true, stopping: false, component_build: 5263 }
 const signedOut = { authenticated: false, persisted: false, restoring: false, can_retry_restore: false, account_label: null, membership: null, notice: null }
-const localVersion = (build: number, active: boolean) => ({
-  id: `fixture-${build}`, build, active, valid: true,
+const localVersion = (build: number, active: boolean): LocalComponent => ({
+  id: `fixture-${build}`, build, active, valid: true, compatibility: 'compatible',
   installed_at: 1_750_000_000,
   path: `/fixture/versions/${build}`,
   files: [
@@ -18,6 +18,7 @@ type Fixture = {
   build: number | null
   account: AccountState
   active: typeof session | null
+  items?: LocalComponent[]
 }
 async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates = 0) {
   const state: Fixture = { build: 5263, account: { ...signedOut }, active: null, ...setup }
@@ -27,7 +28,7 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
   let inUpdate = false
   let revision = 0
   let retention = 2
-  let items = state.build ? [localVersion(state.build - 1, false), localVersion(state.build, true)] : []
+  let items = state.items ?? (state.build ? [localVersion(state.build - 1, false), localVersion(state.build, true)] : [])
   let updateStep = 2
   const stages = [
     { task: 'checking', label: '检查官方版本' },
@@ -48,7 +49,13 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
       const id = path.split('/')[2]
       const item = items.find(item => item.id === id)
       expect(item).toBeDefined()
-      if (post) {
+      if (post && path.endsWith('/recheck')) {
+        expect(route.request().postDataJSON()).toEqual({})
+        if (item!.compatibility === 'unsupported') {
+          return route.fulfill({ status: 422, body: '当前兼容层暂不支持此版本，请等待项目更新。' })
+        }
+        items = items.map(item => item.id === id ? { ...item, compatibility: 'compatible', valid: true } : item)
+      } else if (post) {
         state.build = item!.build
         items = items.map(item => ({ ...item, active: item.id === id }))
       } else {
@@ -356,6 +363,7 @@ test('离线自检使用独立超时，页面显示后台任务仍在运行', as
     return route.fulfill({ status: 504, body: '仍在执行' })
   })
   await page.goto('/#debug')
+  await expect(page.getByText(/进程引擎|LocalProxy/)).toHaveCount(0)
   const probe = page.getByRole('button', { name: '运行离线自检' })
   await probe.click()
   await expect(page.getByRole('alert')).toContainText('仍在执行')
@@ -460,4 +468,52 @@ test('手机管理本地版本，另一窗口刷新组件清单', async ({ page,
     'components/local',
     'account/logout',
   ])
+})
+
+test('retained versions explain compatibility and can be rechecked before activation', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const backend = await fixture(page, {
+    build: null,
+    items: [
+      { ...localVersion(5264, false), valid: false, compatibility: 'unsupported' },
+      { ...localVersion(5263, false), valid: false, compatibility: 'failed' },
+      { ...localVersion(5262, false), valid: false, compatibility: 'broken' },
+    ],
+  })
+  await page.route('**/api/components/repair', route =>
+    route.fulfill({ status: 422, body: '已保留下载的本地版本，当前兼容层暂不支持此版本。' }))
+  await page.goto('/#components')
+  const version = (build: number) => page.getByRole('article').filter({
+    has: page.getByRole('heading', { name: `构建 ${build}`, exact: true }),
+  })
+  const unsupported = version(5264)
+  const failed = version(5263)
+  const broken = version(5262)
+  const enable = { name: '启用', exact: true }
+
+  const repair = page.getByRole('button', { name: '重新下载并修复' })
+  await repair.click()
+  await page.getByRole('button', { name: '重新下载', exact: true }).click()
+  await expect(page.getByText('已保留下载的本地版本，当前兼容层暂不支持此版本。')).toBeVisible()
+  await expect(unsupported.getByText('暂不兼容', { exact: true })).toBeVisible()
+  await expect(unsupported.getByText('当前兼容层暂不支持此版本，请等待项目更新。')).toBeVisible()
+  await expect(failed.getByText('检测失败', { exact: true })).toBeVisible()
+  await expect(broken.getByText('文件异常', { exact: true })).toBeVisible()
+  await expect(broken.getByRole('button', { name: '重新检测' })).toHaveCount(0)
+  await expect(page.getByRole('button', enable)).toHaveCount(0)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+
+  await unsupported.getByRole('button', { name: '重新检测' }).click()
+  await expect(page.getByRole('status').filter({ hasText: '当前兼容层暂不支持此版本' })).toBeVisible()
+  await failed.getByRole('button', { name: '重新检测' }).click()
+  await expect(failed.getByText('兼容', { exact: true })).toBeVisible()
+  await expect(page.getByText('兼容检测通过，可以启用此版本。')).toBeVisible()
+  await expect(page.getByText('尚未安装可用的组件')).toBeVisible()
+  expect(backend.actions).toEqual([
+    'components/local/fixture-5264/recheck',
+    'components/local/fixture-5263/recheck',
+  ])
+  await failed.getByRole('button', enable).click()
+  await page.getByRole('button', enable).last().click()
+  await expect(page.getByText('当前构建 5263')).toBeVisible()
 })

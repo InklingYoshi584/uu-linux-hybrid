@@ -75,6 +75,10 @@ pub fn check() -> Result<(), Box<dyn std::error::Error>> {
     isolated("--route-tun-fixture", "8s")
 }
 
+pub(crate) fn bridge_command() -> io::Result<Command> {
+    isolated_command("--route-bridge-fixture", "44s")
+}
+
 pub fn check_bridge() -> Result<(), Box<dyn std::error::Error>> {
     isolated("--route-bridge-fixture", "44s")
 }

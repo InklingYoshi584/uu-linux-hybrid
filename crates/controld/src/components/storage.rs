@@ -16,6 +16,8 @@ pub(super) struct CopyInfo {
     pub path: PathBuf,
     pub build: i32,
     installed_at: f64,
+    #[serde(skip)]
+    pending: bool,
 }
 
 pub(super) fn copies(versions: &Path) -> io::Result<Vec<CopyInfo>> {
@@ -36,8 +38,9 @@ pub(super) fn copies(versions: &Path) -> io::Result<Vec<CopyInfo>> {
             continue;
         }
         let path = entry.path();
-        let installed = read_manifest(&path)
-            .ok()
+        let manifest = read_manifest(&path).ok();
+        let pending = manifest.as_ref().is_some_and(|m| m.route_issue.is_some());
+        let installed = manifest
             .map(|m| m.installed_at_ns)
             .filter(|n| *n > 0)
             .unwrap_or_else(|| {
@@ -52,6 +55,7 @@ pub(super) fn copies(versions: &Path) -> io::Result<Vec<CopyInfo>> {
             path,
             build,
             installed_at: installed as f64 / 1e9,
+            pending,
         });
     }
     items.sort_by(|a, b| {
@@ -74,6 +78,7 @@ struct Item {
     info: CopyInfo,
     active: bool,
     valid: bool,
+    compatibility: Compatibility,
     files: Vec<LocalFile>,
 }
 
@@ -147,8 +152,10 @@ impl Directory {
                 let known = if sub {
                     wine::HTTPS_MODULES.contains(&name.as_str())
                 } else {
-                    matches!(name.as_str(), "manifest.json" | "cache.data")
-                        || X86_FILES.contains(&name.as_str())
+                    matches!(
+                        name.as_str(),
+                        "manifest.json" | "cache.data" | "local_proxy.dll"
+                    ) || X86_FILES.contains(&name.as_str())
                 };
                 if !meta.is_file() || !known {
                     return Err(invalid("组件目录包含未知文件或非普通文件，已保留。"));
@@ -165,20 +172,24 @@ impl Directory {
 
     // Listing must not hash every DLL and decode every game catalog. Activation
     // and fallback always go through load_managed for full validation.
-    fn complete(&self, build: i32) -> bool {
+    fn compatibility(&self, build: i32) -> Compatibility {
         let Ok(manifest) = read_manifest(&anchored(&self.root)) else {
-            return false;
+            return Compatibility::Broken;
         };
-        manifest.build == build
+        let complete = manifest.build == build
             && manifest.files.contains_key("cache.data")
             && X86_FILES
                 .iter()
                 .all(|name| manifest.files.contains_key(*name))
             && self.files.len() == manifest.files.len() + 1
-            && self
-                .files
-                .iter()
-                .all(|file| file.name == "manifest.json" || manifest.files.contains_key(&file.name))
+            && self.files.iter().all(|file| {
+                file.name == "manifest.json" || manifest.files.contains_key(&file.name)
+            });
+        if complete {
+            manifest.route_issue.unwrap_or(Compatibility::Compatible)
+        } else {
+            Compatibility::Broken
+        }
     }
 
     fn remove(self, path: &Path) -> io::Result<()> {
@@ -199,6 +210,7 @@ impl Directory {
 
 enum Action {
     Activate(String),
+    Recheck(String),
     Delete(Option<String>),
     Retain(usize),
 }
@@ -226,11 +238,14 @@ impl Components {
                 for info in copies(&versions)? {
                     let current = active.as_ref() == Some(&info.path);
                     let dir = Directory::inspect(&info.path, false);
-                    let valid = dir.as_ref().is_ok_and(|d| d.complete(info.build));
+                    let compatibility = dir
+                        .as_ref()
+                        .map_or(Compatibility::Broken, |d| d.compatibility(info.build));
                     items.push(Item {
                         info,
                         active: current,
-                        valid,
+                        valid: compatibility == Compatibility::Compatible,
+                        compatibility,
                         files: dir.map(|d| d.files).unwrap_or_default(),
                     });
                 }
@@ -277,16 +292,21 @@ impl Components {
         if limit == 0 {
             return Ok(());
         }
-        let Some((_, active)) = self.active_version()? else {
-            return Ok(());
-        };
-        let items = copies(&trusted_dir(&self.root.join("versions"))?)?;
+        let active = self.active_version()?.map(|(_, path)| path);
+        let mut items = copies(&trusted_dir(&self.root.join("versions"))?)?;
         let mut excess = items.len().saturating_sub(limit);
+        // Keep the newest rejected download for a later recheck, even with
+        // limit=1 and an older active copy. Reclaim other failed copies first.
+        let pending = items
+            .first()
+            .filter(|item| item.pending)
+            .map(|item| item.path.clone());
+        items.sort_by_key(|item| item.pending);
         for item in items.into_iter().rev() {
             if excess == 0 {
                 break;
             }
-            if item.path == active {
+            if Some(&item.path) == active.as_ref() || Some(&item.path) == pending.as_ref() {
                 continue;
             }
             let Ok(dir) = Directory::inspect(&item.path, true) else {
@@ -315,13 +335,34 @@ impl Components {
                 }
                 Ok(())
             }
+            Action::Recheck(id) => {
+                let item = copies(&versions)?
+                    .into_iter()
+                    .find(|item| item.id == id)
+                    .ok_or_else(|| invalid("组件副本不存在"))?;
+                Directory::inspect(&item.path, false)?;
+                let (candidate, manifest) = read_candidate(item.path, item.build)?;
+                if manifest.route_issue.is_none() {
+                    return Err(invalid("此副本已通过检测。"));
+                }
+                let work = self.work_dirs()?;
+                let result = validate_route(
+                    &candidate.directory,
+                    &work.temp,
+                    item.build,
+                    &self.shutting_down,
+                );
+                self.record_check(&candidate.directory, manifest, &result)?;
+                result.map_err(|err| retained(item.build, err))
+            }
             Action::Activate(id) => {
                 let item = copies(&versions)?
                     .into_iter()
                     .find(|item| item.id == id)
                     .ok_or_else(|| invalid("组件副本不存在"))?;
                 Directory::inspect(&item.path, false)?;
-                self.publish(Some(load_managed(item.path, item.build)?))
+                self.publish(Some(load_managed(item.path, item.build)?))?;
+                self.prune()
             }
             Action::Delete(id) => {
                 let (targets, remaining): (Vec<_>, Vec<_>) = copies(&versions)?
@@ -386,6 +427,10 @@ pub(super) fn routes(run: EngineRun) -> Router<ApiState> {
             post(|State(s), Extension(run), Param(id)| change(s, run, Action::Activate(id))),
         )
         .route(
+            "/api/components/local/{id}/recheck",
+            post(|State(s), Extension(run), Param(id)| change(s, run, Action::Recheck(id))),
+        )
+        .route(
             "/api/components/retention",
             post(|State(s), Extension(run), Json(Preference { retention })| {
                 change(s, run, Action::Retain(retention))
@@ -412,6 +457,7 @@ async fn change(
     }
     let (label, task) = match action {
         Action::Activate(_) => ("启用客户端组件", "switching"),
+        Action::Recheck(_) => ("重新检测路由兼容性", "checking"),
         Action::Delete(_) => ("清除客户端组件", "cleaning"),
         Action::Retain(0 | 1 | 2 | 3 | 5 | 10) => ("设置组件保留数量", "cleaning"),
         Action::Retain(_) => {
@@ -437,7 +483,6 @@ async fn change(
     tokio::task::spawn_blocking(move || {
         let _guard = start;
         let op = journal.begin("网页", "组件", label);
-        let started = Instant::now();
         let result = store.with_update_lock(|| store.apply(action));
         {
             let mut state = lock(&store.update);
@@ -445,7 +490,7 @@ async fn change(
             state.recent = None;
             state.revision += 1;
         }
-        op.check("catalog", started, catalog_check(&store.current()), vec![]);
+        store.refresh_checks(&op);
         match result {
             Ok(()) => {
                 op.finish(Outcome::Passed, label);
@@ -534,6 +579,61 @@ mod tests {
         assert_ne!(third, install(&restarted, 5263));
         assert!(manage(&restarted, Action::Delete(Some(third))).is_err());
         assert!(restarted.current().unwrap().is_some());
+    }
+
+    #[test]
+    fn failed_check_survives_restart_without_replacing_active_or_downloading_again() {
+        let root = test_scratch("uu-recheck");
+        let store = new_store(&root.0);
+        manage(&store, Action::Retain(1)).unwrap();
+        let old = install(&store, 5256);
+        assert!(install_fixture(&store, 5263, false).is_err());
+        drop(store);
+        let store = new_store(&root.0);
+        let items = store.inventory().unwrap().items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].compatibility, Compatibility::Failed);
+        assert!(!items[0].valid);
+        let id = items[0].info.id.clone();
+        assert!(manage(&store, Action::Activate(id.clone())).is_err());
+        assert!(store.require().unwrap().directory.ends_with(&old));
+        let retry = |check: io::Result<()>| {
+            store.with_update_lock(|| {
+                store.install(
+                    5263,
+                    UpdateMode::Check,
+                    |_| panic!("must reuse the existing download"),
+                    |_| check,
+                )
+            })
+        };
+        assert!(retry(Err(io::Error::new(io::ErrorKind::Unsupported, "ABI"))).is_err());
+        assert_eq!(
+            store.inventory().unwrap().items[0].compatibility,
+            Compatibility::Unsupported
+        );
+        retry(Ok(())).unwrap();
+        let items = store.inventory().unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert!(items[0].active && items[0].valid);
+        assert_eq!(items[0].info.id, id);
+        assert_eq!(items[0].compatibility, Compatibility::Compatible);
+    }
+
+    #[test]
+    fn deletion_skips_unverified_fallback_and_pruning_prefers_pending_copies() {
+        let root = test_scratch("uu-skip");
+        let store = new_store(&root.0);
+        let old = install(&store, 5256);
+        assert!(install_fixture(&store, 5263, false).is_err());
+        let latest = install(&store, 5264);
+        manage(&store, Action::Delete(Some(latest))).unwrap();
+        assert!(store.require().unwrap().directory.ends_with(old));
+        install(&store, 5264);
+        manage(&store, Action::Retain(2)).unwrap();
+        let items = store.inventory().unwrap().items;
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.valid));
     }
 
     #[test]

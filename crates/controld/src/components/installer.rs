@@ -106,8 +106,8 @@ impl Release {
             .stderr(Stdio::null());
         let status = run(&mut command, cancelled)
             .map_err(|error| io::Error::other(format!("无法启动隔离安装器（{error}）")))?;
-        // 5263 returns 9 even after installing the complete payload. Activation
-        // additionally requires the matching build directory and both offline probes.
+        // 5263 and 5264 can return 9 after extracting the complete payload.
+        // Still require the expected build directory and offline route checks.
         if !matches!(status.code(), Some(0 | 9)) {
             return Err(io::Error::other(format!("Wine 安装器退出异常（{status}）")));
         }

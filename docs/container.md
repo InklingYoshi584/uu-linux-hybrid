@@ -5,7 +5,7 @@
 ## 安装前
 
 - 使用 x86_64 Linux、glibc 和 systemd。用平时运行 Steam 的普通账号登录，确认 `systemctl --user` 可用。
-- 安装 Podman、podman-compose、iproute2 和 nftables。内核需支持用户命名空间、pidfd 和 `/dev/net/tun`，当前用户要能读写 TUN 设备。
+- 安装 iproute2 和 nftables。容器推荐 Podman 和 podman-compose，也可以用 [Docker](#docker)。内核需支持用户命名空间、pidfd 和 `/dev/net/tun`，当前用户要能读写 TUN 设备。
 - 安装器需要 Bash、sudo、GNU coreutils、tar、gzip、flock、awk、getent、usermod、gpasswd、groupdel、systemd-sysusers 和 systemd-run。Wine 在镜像里。
 - 已在 Debian 13 虚拟机上用 Podman 5.4.2 和 podman-compose 1.3.0 验证两份配置的启动与文件权限。
 
@@ -113,24 +113,32 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 - **接入权限异常**　检查 `systemctl status uu-linux-hybrid-hostd.socket` 和 `systemctl --user status uu-linux-hybrid-hostd-relay.socket`。用 `getent group uu-linux-hybrid` 核对成员，用 `id -Gn` 和 `systemd-run --user --quiet --wait --pipe --collect id -Gn` 分别检查终端和用户服务的实际组。新加组后请注销所有会话再登录。启用 linger 时用户管理器可能持续运行，可重启系统。
 - **已加速但浏览器无变化**　先看概览的「流量接入」是否显示「宿主机已接入」。测试 Steam 时，在调试页的「Steam 社区加速链路」点「检测当前会话」。「检测直连」只用于对照。若会话检测通过，再检查浏览器的加密 DNS、缓存和 IPv6 直连。
 - **网易返回 419**　请先在官方客户端核对实名状态。
-- **无法创建网络命名空间**　检查宿主审计日志。仅在确认 AppArmor 拒绝 `userns_create` 且接受降低隔离时，为手动 Compose 追加 `-f compose.apparmor.yaml` 后重建。
+- **无法创建网络命名空间**　用 `sudo journalctl -k -g userns_create` 查看内核日志。仅在确认是 AppArmor 拒绝创建用户命名空间时，才考虑在现有 `security_opt` 列表末尾加一行 `- apparmor=unconfined` 并重建容器排查。这会降低容器隔离，排查后删除该行并再次重建。
 
-## 其他运行方式
+## Docker
 
-使用独立密钥并预先创建目录。以下方式直连系统辅助服务，不使用用户中继。应用仍以授权用户运行。将宿主组的数字 GID 通过 `group_add` 和 `UU_HOST_GID` 传给容器，分别用于内核授权和套接字属组检查。
+实验性支持 Rootful Docker Engine 和 Compose v2。Docker 用 sudo，安装脚本和创建数据目录用平时运行 Steam 的账号。容器直连 hostd，按该账号的 UID 分流。请勿在 root 终端执行下面的步骤。
+
+在空目录保存 [compose.docker.yaml](../compose.docker.yaml)。首次安装先运行下面的命令，已安装 hostd 的用户可跳过。
 
 ```sh
-export UU_CONTAINER_UID="$(id -u)" UU_CONTAINER_GID="$(id -g)"
-export UU_CONTAINER_DATA="$PWD" UU_CONTAINER_KEY="$HOME/uu-account.key"
-mkdir -p -m 700 config data
-export UU_HOST_GID="$(getent group uu-linux-hybrid | cut -d: -f3)"
-
-# Rootful Podman
-sudo --preserve-env=UU_CONTAINER_UID,UU_CONTAINER_GID,UU_CONTAINER_DATA,UU_CONTAINER_KEY,UU_CONTAINER_PORT,UU_HOST_GID \
-  podman-compose -f compose.host.yaml -f compose.podman.yaml up -d
-
-# Docker，实验性支持
-docker compose -f compose.host.yaml -f compose.docker.yaml up -d
+sudo docker run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash -s -- install
 ```
 
-Docker 覆盖文件放宽了 seccomp 和系统路径限制。使用前请检查 [Docker 配置](../compose.docker.yaml)。同一宿主同时只支持一个透明加速会话。
+创建数据目录，把当前账号和 hostd 授权组的编号写入新建的 `.env`，再启动容器。
+
+```sh
+mkdir -m 700 data
+cat > .env <<EOF
+UU_CONTAINER_UID=$(id -u)
+UU_CONTAINER_GID=$(id -g)
+UU_HOST_GID=$(getent group uu-linux-hybrid | cut -d: -f3)
+EOF
+sudo docker compose -f compose.docker.yaml up -d
+```
+
+打开 [控制页](http://127.0.0.1:8787/)。UID 和 GID 默认均为 1000，授权组编号必填。登录密钥自动保存在 `data/account.key`。重装 hostd 后若组号变化，请更新 `.env` 并重建容器。
+
+Docker 配置放宽了 seccomp 和系统路径限制，供工作进程创建网络命名空间和设置网络参数。容器仍移除全部 capabilities。不要与 Podman 实例同时加速。
+
+更新前先停止加速，执行 `sudo docker compose -f compose.docker.yaml pull` 后重新执行启动命令。卸载时先停止加速，再执行 `sudo docker compose -f compose.docker.yaml down`。如需卸载 hostd，将上面的安装命令末尾改为 `uninstall`。

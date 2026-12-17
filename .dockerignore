@@ -21,7 +21,4 @@ web/playwright-report/
 !packaging/uu-linux-hybrid-hostd*
 !compose.yaml
 !compose.full.yaml
-!compose.host.yaml
-!compose.podman.yaml
 !compose.docker.yaml
-!compose.apparmor.yaml

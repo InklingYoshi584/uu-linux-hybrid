@@ -35,7 +35,7 @@ COPY --from=build /stage/usr/local/libexec/uu-linux-hybrid-hostd /usr/local/shar
 COPY --from=build /stage/usr/local/lib/systemd/system/ /usr/local/share/uu-linux-hybrid/host/
 COPY --from=build /stage/usr/local/lib/sysusers.d/ /usr/local/share/uu-linux-hybrid/host/sysusers.d/
 COPY packaging/helper packaging/uu-linux-hybrid-hostd-relay.* /usr/local/share/uu-linux-hybrid/host/
-COPY compose*.yaml /opt/uu-linux-hybrid/
+COPY compose.yaml compose.full.yaml compose.docker.yaml /opt/uu-linux-hybrid/
 ENV HOME=/var/lib/uu-linux-hybrid \
     XDG_CONFIG_HOME=/etc \
     UU_LISTEN=127.0.0.1:8787 \

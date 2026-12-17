@@ -49,7 +49,7 @@
 
 ###  容器（推荐）
 
-无需担心distro自带包兼容性问题。以下以 Rootless Podman + podman-compose 为例。
+无distro自带包兼容性问题。以下以 Rootless Podman + podman-compose 为例。Docker用户查看[Docker 部署](docs/container.md#docker)。
 
 #### Step 1. 拉取镜像
 
@@ -69,7 +69,7 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 <details>
 <summary>卸载 uu-linux-hybrid-hostd</summary>
 
-先停止加速，执行 `podman-compose down` 后再卸载。
+先停止加速，执行 `podman compose down` 后再卸载。
 
 ```bash
 podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash -s -- uninstall

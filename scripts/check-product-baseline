@@ -95,6 +95,10 @@ def check(binary, root, *, broken=False, updating=False):
             status = request(port, "/api/components")
             assert status["build"] is None and status["managed"] and not status["updating"], status
             assert bool(status["error"]) == broken, status
+            assert status["task"] == "idle" and status["active_id"] is None
+            assert request(port, "/api/components/local") == {"retention": 3, "items": []}
+            request(port, "/api/components/local", 403, method="DELETE", api_header=False)
+            request(port, "/api/components/local/unknown", 409, method="DELETE")
             request(port, "/api/catalog", 503)
             account = request(port, "/api/account/status")
             assert not account["authenticated"] and not account["restoring"], account

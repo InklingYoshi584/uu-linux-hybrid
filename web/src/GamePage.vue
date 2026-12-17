@@ -4,7 +4,7 @@ import { NButton, NModal, NPagination, NSelect } from 'naive-ui'
 import { ArrowLeft, ChevronRight, Gamepad2, RefreshCw, Zap } from 'lucide-vue-next'
 import { api, flight, gameQuery, message, modes, number, platformLabel } from './api'
 import type { Activity, Game, Node, NodePage, Zone } from './api'
-import { account, activity, activityLabel, pendingGame, refresh, service, stopAcceleration } from './state'
+import { account, activity, activityLabel, canStopAcceleration, canLogIn, canQueryNodes, canRestoreAccount, canStartAcceleration, pendingGame, refresh, stopAcceleration } from './state'
 
 const props = defineProps<{ id: string; back: string }>()
 const emit = defineEmits<{ login: [] }>()
@@ -23,12 +23,12 @@ const starting = computed(() => pendingGame.value === props.id)
 const activeHere = computed(() => activity.value?.gid === props.id)
 const phase = computed(() => {
   if (starting.value) return { step: 1, label: '请求加速授权' }
-  if (!activeHere.value || activityLabel.value === '停止中') return null
+  if (!activeHere.value || !canStopAcceleration.value) return null
   if (!activity.value?.ready) return { step: 2, label: '启动路由引擎与网络接入' }
   return { step: 3, label: activity.value.host_connected ? '已加速' : '隔离会话已就绪' }
 })
-const canStart = computed(() => nodes.value?.can_auto_select && !pendingGame.value && !loading.value && !service.value?.stopping)
-const isAuthenticated = computed(() => account.value?.authenticated === true)
+const canStart = computed(() => nodes.value?.can_auto_select && canStartAcceleration.value && !loading.value)
+const isAuthenticated = canQueryNodes
 let disposed = false
 let detailRequest = 0
 const catalogId = (() => {
@@ -138,6 +138,11 @@ function loadLabel(node: Node) {
 
 <template>
   <a :href="back" class="standalone-link back-link"><ArrowLeft :size="16" /> 返回游戏库</a>
+  <div v-if="activeHere && (!game || !isAuthenticated)" class="notice session-notice">
+    <span>{{ activity?.game }} · {{ activityLabel }}</span>
+    <NButton :disabled="!canStopAcceleration" @click="stop">停止加速</NButton>
+  </div>
+  <p v-if="feedback && activeHere && (!game || !isAuthenticated)" class="notice error" role="alert">{{ feedback }}</p>
   <div v-if="gameError" class="notice error" role="alert">{{ gameError }}</div>
   <p v-else-if="!game" class="panel empty" role="status">正在读取游戏信息…</p>
   <template v-else>
@@ -151,7 +156,7 @@ function loadLabel(node: Node) {
         <template v-if="isAuthenticated">
           <label for="zone-select">区服</label>
           <NSelect id="zone-select" :value="zone || null" :options="zones" :loading="loading" :disabled="loading || Boolean(pendingGame)" placeholder="等待区服列表" @update:value="value => reload(value)" />
-          <NButton v-if="activeHere" type="error" secondary :disabled="activityLabel === '停止中'" @click="stop">{{ activityLabel === '停止中' ? '停止中' : '停止加速' }}</NButton>
+          <NButton v-if="activeHere" type="error" secondary :disabled="!canStopAcceleration" @click="stop">{{ !canStopAcceleration ? '停止中' : '停止加速' }}</NButton>
           <NButton v-else type="primary" :loading="starting" :disabled="!canStart" @click="start()"><template #icon><Zap :size="16" /></template>自动加速</NButton>
           <NButton :disabled="loading || Boolean(pendingGame)" @click="reload(undefined, true)"><template #icon><RefreshCw :size="16" /></template>刷新节点</NButton>
           <div v-if="phase" class="acceleration-progress" role="status">
@@ -160,9 +165,9 @@ function loadLabel(node: Node) {
             <small v-if="phase.step === 3 && activity?.node">{{ activity.node }}</small>
             <small v-if="phase.step === 3 && !activity?.host_connected">宿主游戏和浏览器仍走原有网络。</small>
           </div>
-          <p v-if="feedback || (activeHere && activityLabel === '停止中')" class="action-status" role="status">{{ feedback || '正在停止并恢复网络…' }}</p>
+          <p v-if="feedback || (activeHere && !canStopAcceleration)" class="action-status" role="status">{{ feedback || '正在停止并恢复网络…' }}</p>
         </template>
-        <template v-else><p class="muted">{{ account?.restoring ? '正在恢复登录会话。' : '登录后查询节点并启动加速。' }}</p><NButton type="primary" :disabled="account?.restoring" @click="emit('login')">登录网易账号</NButton></template>
+        <template v-else><p class="muted">{{ account?.restoring ? '正在恢复登录会话。' : '登录后查询节点并启动加速。' }}</p><NButton type="primary" :disabled="!canLogIn && !canRestoreAccount" @click="emit('login')">{{ canRestoreAccount ? '恢复会话' : '登录网易账号' }}</NButton></template>
       </section>
       <section class="panel node-panel">
         <header class="list-heading"><h2>候选节点</h2><span class="muted">{{ nodes ? `${number.format(nodes.total)} 个节点` : '' }}</span></header>

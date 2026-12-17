@@ -17,7 +17,8 @@ PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 ```
 
 - 基线脚本检查首装、损坏组件恢复、管理接口访问保护、SSE、下载中断和停机。组件测试还应覆盖同版本修复、校验失败保留原版、更新时活动会话固定旧版本、未使用版本的安全回收。
-- 网页夹具覆盖首装、账号恢复、匿名搜索、登录及启停进度。组件或账号查询失败时仍应能停止已有会话。桌面与手机截图见 `web/test-results`。
+- 用 `cargo test --locked --offline --bin uu-linux-hybrid-controld components::` 验证副本排序、手动启用后重启、同构建替换、删除回退、保留上限、租约释放和启动互斥。只使用临时目录及合成文件。
+- 网页夹具覆盖双窗口 SSE 刷新、手机端副本管理、清除后保留账号、首装、账号恢复、匿名搜索、登录及启停进度。组件或账号查询失败时仍应能停止已有会话。桌面与手机截图见 `web/test-results`。
 - 支持用户凭据的 systemd 环境另跑 `cargo test --locked --offline credential_survives_reopen_without_plaintext_on_disk -- --ignored`。容器用临时目录验证重建、迁移和错误密钥保留密文。禁止拿用户唯一的数据卷做破坏性测试。
 
 ### 隔离网络回归

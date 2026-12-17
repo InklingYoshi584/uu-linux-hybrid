@@ -34,7 +34,10 @@ const checksList = [
   ['tun2proxy', '路由引擎 · Tun2Proxy'], ['localproxy', '进程引擎 · LocalProxy'], ['acceleration', '加速控制'],
   ['route_bridge', '隔离路由桥接'], ['steam_direct', 'Steam 社区直连'], ['steam_accelerated', 'Steam 社区加速链路'], ['route_check', '当前会话域名检测'],
 ]
-const checks = computed(() => checksList.filter(([key]) => installed.value || ['environment', 'catalog', 'host_authorization'].includes(key)).map(([key, name]) =>
+const componentIndependent = ['environment', 'catalog', 'account', 'credential', 'tun', 'host_authorization', 'steam_direct']
+const sessionChecks = ['acceleration', 'route_check', 'steam_accelerated']
+const checks = computed(() => checksList.filter(([key]) => installed.value ||
+  componentIndependent.includes(key) || (activity.value && sessionChecks.includes(key))).map(([key, name]) =>
   data.value.checks.find(check => check.key === key) || { key, name, outcome: 'unchecked', detail: '', steps: [] }
 ))
 const categories = computed(() => [{ value: '', label: '全部操作' }, ...[...new Set(data.value.operations.map(row => row.category))].map(value => ({ value, label: value }))])

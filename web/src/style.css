@@ -255,3 +255,15 @@ details[open] summary svg { transform: rotate(180deg); }
 @media (max-width: 600px) {
   .component-actions { width: 100%; }
 }
+
+.session-notice,.local-version-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+.local-components { margin-top: 24px; }
+.local-version { margin: 12px 0; padding: 16px; }
+.local-version h3 .pill { margin-inline-start: 6px; }
+.local-version-header .component-actions { align-items: center; }
+.retention-select { width: 85px; }
+.retention-modal { width: min(440px, calc(100vw - 24px)); }
+.version-path,.component-files code { overflow-wrap: anywhere; }
+.component-files { padding: 0; }
+.component-files li { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.component-files li span { white-space: nowrap; }

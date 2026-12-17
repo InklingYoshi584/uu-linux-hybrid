@@ -49,13 +49,14 @@
 
 ###  容器（推荐）
 
-比较省力的方式，无需担心distro自带包兼容性问题。以下以 Rootless Podman + podman-compose 为例。[Docker（实验性）](docs/container.md#其他运行方式)。
+无需担心distro自带包兼容性问题。以下以 Rootless Podman + podman-compose 为例。
 
 #### Step 1. 拉取镜像
 
 ```bash
 podman pull ghcr.io/scarecrow928/uu-linux-hybrid:latest
 ```
+也可用此命令更新镜像，本仓库只提供 `latest` 。
 
 #### Step 2. 安装辅助服务 `uu-linux-hybrid-hostd`
 
@@ -76,7 +77,7 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 
 </details>
 
-安装和卸载都会先列出改动，输入 `y` 才会继续，直接回车就取消。安装时会用到 sudo，并将当前用户加入 `uu-linux-hybrid` 组。如果提示权限未生效，注销再登录即可。更新或修复也用这条安装命令，同版且服务正常时不会中断加速。
+安装、卸载会先列出改动，请求用户授权 `[y/N]` 后才进行。要求sudo权限，以安装hostd路由服务和对应systemd单元文件。安装、卸载会分别将用户加入、移除 `uu-linux-hybrid` 组，首次加入需注销重登录生效。
 
 <details>
 <summary>具体装了哪些文件？</summary>

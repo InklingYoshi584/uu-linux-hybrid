@@ -82,6 +82,7 @@ struct ServiceStatus {
     account_enabled: bool,
     management_auth: bool,
     host_ingress: Option<bool>,
+    host_disabled: bool,
     stopping: bool,
 }
 
@@ -127,6 +128,7 @@ async fn status(State(service): State<Service>) -> Json<ServiceStatus> {
     Json(ServiceStatus {
         account_enabled: service.account_enabled,
         management_auth: service.management_auth,
+        host_disabled: std::env::var("UU_HOST_INGRESS").as_deref() == Ok("0"),
         host_ingress: crate::host_link::check_authorization().ok(),
         stopping: *service.shutting_down.borrow(),
     })

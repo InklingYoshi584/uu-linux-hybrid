@@ -29,7 +29,7 @@ type Shared = Arc<Mutex<LoginState>>;
 struct LoginState {
     sms: sms::SmsState,
     components: Option<Components>,
-    component: Option<Arc<Component>>,
+    component: std::sync::Weak<Component>,
     account: Option<AccountCredential>,
     control: Option<GameControl>,
     games: games::Cache,
@@ -100,13 +100,20 @@ impl LoginState {
     fn use_component(&mut self, selected: Arc<Component>) {
         if self
             .component
-            .as_ref()
-            .is_none_or(|previous| !Arc::ptr_eq(previous, &selected))
+            .upgrade()
+            .is_none_or(|previous| !Arc::ptr_eq(&previous, &selected))
         {
             self.games.set_catalog(selected.catalog.clone());
             self.control = None;
-            self.component = Some(selected);
+            self.component = Arc::downgrade(&selected);
         }
+    }
+
+    // Cached game metadata must not pin obsolete DLLs after an update.
+    fn game_component(&self) -> Result<Arc<Component>, HttpError> {
+        self.component
+            .upgrade()
+            .ok_or_else(|| (StatusCode::CONFLICT, "组件已切换，请刷新游戏配置。".into()))
     }
 
     fn query_control<T>(
@@ -138,11 +145,7 @@ impl LoginState {
             }
             request(control)
         };
-        let build = self
-            .component
-            .as_ref()
-            .expect("selected game component")
-            .build;
+        let build = self.game_component()?.build;
         let cached = self
             .control
             .take()
@@ -181,11 +184,7 @@ impl LoginState {
     }
 
     fn reconnect_control(&mut self, op: &Operation) -> Result<GameControl, HttpError> {
-        let build = self
-            .component
-            .as_ref()
-            .expect("selected game component")
-            .build;
+        let build = self.game_component()?.build;
         let account = self
             .account
             .as_mut()

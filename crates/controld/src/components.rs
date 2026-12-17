@@ -1,4 +1,5 @@
 mod installer;
+mod storage;
 
 pub(crate) use installer::run as run_update_command;
 
@@ -39,6 +40,8 @@ pub const X86_FILES: &[&str] = &[
 
 #[derive(Deserialize, Serialize)]
 struct Manifest {
+    #[serde(default)]
+    installed_at_ns: u64,
     build: i32,
     architecture: String,
     files: BTreeMap<String, String>,
@@ -113,6 +116,8 @@ fn update_failure(error: impl std::fmt::Display) -> (StatusCode, String) {
 
 #[derive(Default)]
 struct Update {
+    revision: u64,
+    local_task: Option<&'static str>,
     stage: Option<UpdateStage>,
     running: Option<(UpdateMode, UpdateWatch)>,
     recent: Option<(Instant, UpdateResult)>,
@@ -211,11 +216,6 @@ impl Components {
         })
     }
 
-    #[cfg(test)]
-    fn version_dir(&self, build: i32) -> PathBuf {
-        self.root.join("versions").join(build.to_string())
-    }
-
     fn active_version(&self) -> io::Result<Option<(i32, PathBuf)>> {
         match fs::read_to_string(self.root.join("active")) {
             Ok(value) => {
@@ -234,10 +234,7 @@ impl Components {
         load_managed(path, build).ok()
     }
 
-    fn with_update_lock(
-        &self,
-        update: impl FnOnce() -> io::Result<UpdateResult>,
-    ) -> io::Result<UpdateResult> {
+    fn with_update_lock<T>(&self, update: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         if self.override_dir.is_some() {
             return Err(io::Error::other(
                 "当前使用手动指定的组件目录，自动更新需要使用托管组件",
@@ -284,20 +281,16 @@ impl Components {
                 return Err(invalid("官网当前提供的是较旧版本，已保留本地组件"));
             }
         }
-        let previous = self.active_version().ok().flatten().map(|(_, path)| path);
         let stage = Scratch::new(&versions, "stage")?;
-        let original = versions.join(build.to_string());
         let recovered = if mode == UpdateMode::Check {
-            fs::read_dir(&versions)?
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .filter(|entry| entry.file_name().to_str().and_then(version_build) == Some(build))
-                .find_map(|entry| load_managed(entry.path(), build).ok())
+            storage::copies(&versions)?
+                .into_iter()
+                .filter(|item| item.build == build)
+                .find_map(|item| load_managed(item.path, build).ok())
         } else {
             None
         };
         let component = if let Some(verified) = recovered {
-            // A previous update may have published the version before it replaced the pointer.
             verified
         } else {
             let image = stage.0.join("component");
@@ -308,11 +301,7 @@ impl Components {
             validate(&image)?;
             sync_component(&image)?;
             // Never replace a directory that a running worker may still have pinned.
-            let destination = match original.symlink_metadata() {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => original,
-                Err(error) => return Err(error),
-                Ok(_) => versions.join(format!("{build}-{}", random_suffix()?)),
-            };
+            let destination = versions.join(format!("{build}-{}", random_suffix()?));
             fs::rename(&image, &destination)?;
             File::open(&versions)?.sync_all()?;
             Arc::new(Component {
@@ -322,22 +311,8 @@ impl Components {
                 lease: candidate.lease.clone(),
             })
         };
-        let pointer = stage.0.join("active");
-        let name = component
-            .directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("managed version directory name");
-        write_file(&pointer, format!("{name}\n").as_bytes())?;
-        let mut selected = lock(&self.selected);
-        installer::check_cancelled(&self.shutting_down)?;
-        fs::rename(pointer, self.root.join("active"))?;
-        *selected = Some(component.clone());
-        drop(selected);
-        if let Err(error) = File::open(&self.root).and_then(|dir| dir.sync_all()) {
-            tracing::warn!(%error, "组件版本已切换，目录同步失败");
-        }
-        if let Err(error) = prune_versions(&versions, &component.directory, previous.as_deref()) {
+        self.publish(Some(component))?;
+        if let Err(error) = self.prune() {
             tracing::warn!(%error, "清理旧组件版本失败");
         }
         Ok(UpdateResult {
@@ -424,6 +399,12 @@ impl Components {
         let mut receiver = {
             let mut state = lock(&self.update);
             installer::check_cancelled(&self.shutting_down).map_err(update_failure)?;
+            if state.local_task.is_some() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "正在管理本地组件，请稍后重试。".into(),
+                ));
+            }
             if let Some((running_mode, running)) = &state.running {
                 if mode == UpdateMode::Repair && *running_mode != UpdateMode::Repair {
                     return Err((
@@ -455,6 +436,7 @@ impl Components {
                     let mut state = lock(&update);
                     state.recent = result.as_ref().ok().map(|result| (Instant::now(), *result));
                     sender.send_replace(Some(result));
+                    state.revision += 1;
                     state.running = None;
                     state.stage = None;
                 });
@@ -475,6 +457,9 @@ impl Components {
 
 #[derive(Serialize)]
 struct Status {
+    revision: String,
+    active_id: Option<String>,
+    task: &'static str,
     build: Option<i32>,
     error: Option<String>,
     managed: bool,
@@ -484,8 +469,14 @@ struct Status {
     update_step: Option<u8>,
 }
 
-pub fn routes(components: Components, journal: Journal, writable: bool) -> Router {
+pub fn routes(
+    components: Components,
+    journal: Journal,
+    writable: bool,
+    run: crate::engine_run::EngineRun,
+) -> Router {
     Router::new()
+        .merge(storage::routes(run))
         .route(
             "/api/components",
             get(status).post(|State(state)| update(state, UpdateMode::Check)),
@@ -500,13 +491,33 @@ pub fn routes(components: Components, journal: Journal, writable: bool) -> Route
 async fn status(
     State((components, _, writable)): State<(Components, Journal, bool)>,
 ) -> Json<Status> {
-    let (build, error, catalog_ready) = match components.current() {
+    let current = components.current();
+    let active_id = current
+        .as_ref()
+        .ok()
+        .and_then(|v| v.as_ref())
+        .and_then(|v| v.directory.file_name())
+        .map(|v| v.to_string_lossy().into_owned());
+    let (build, error, catalog_ready) = match current {
         Ok(Some(component)) => (Some(component.build), None, component.catalog.is_some()),
         Ok(None) => (None, None, false),
         Err(error) => (None, Some(error.to_string()), false),
     };
     let update = lock(&components.update);
     Json(Status {
+        revision: format!(
+            "{}:{}",
+            active_id.as_deref().unwrap_or_default(),
+            update.revision
+        ),
+        active_id,
+        task: update.local_task.unwrap_or(match update.stage {
+            Some(UpdateStage::Check) => "checking",
+            Some(UpdateStage::Download) => "downloading",
+            Some(UpdateStage::Install) => "installing",
+            Some(UpdateStage::Validate) => "validating",
+            None => "idle",
+        }),
         build,
         error,
         managed: writable && components.override_dir.is_none(),
@@ -632,103 +643,11 @@ fn load_managed(path: PathBuf, build: i32) -> io::Result<Arc<Component>> {
     }))
 }
 
-// Called under the store update lock after publishing the new active version.
-fn prune_versions(parent: &Path, active: &Path, previous: Option<&Path>) -> io::Result<()> {
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
-        let path = entry.path();
-        let Some(build) = entry.file_name().to_str().and_then(version_build) else {
-            continue;
-        };
-        if path == active
-            || previous.and_then(Path::file_name) == path.file_name()
-            || !entry.file_type()?.is_dir()
-        {
-            continue;
-        }
-        let dir = open_component_directory(&path)?;
-        match dir.try_lock() {
-            Ok(()) => {
-                if let Err(error) = remove_verified_version(&path, &dir, build) {
-                    tracing::warn!(%error, path = %path.display(), "保留无法安全回收的组件目录");
-                }
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
 fn open_component_directory(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)
-}
-
-fn remove_verified_version(path: &Path, dir: &File, build: i32) -> io::Result<()> {
-    let uid = unsafe { libc::geteuid() };
-    if dir.metadata()?.uid() != uid {
-        return Err(invalid("组件目录所有者不符"));
-    }
-    let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-    let mut x64 = None;
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let metadata = entry.path().symlink_metadata()?;
-        if metadata.uid() != uid {
-            return Err(invalid("组件文件所有者不符"));
-        }
-        if name == "x64" && metadata.is_dir() {
-            let directory = open_component_directory(&entry.path())?;
-            if directory.metadata()?.uid() != uid {
-                return Err(invalid("x64 组件目录所有者不符"));
-            }
-            let anchored = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
-            for file in fs::read_dir(&anchored)? {
-                let file = file?;
-                let metadata = file.path().symlink_metadata()?;
-                if !metadata.is_file()
-                    || metadata.uid() != uid
-                    || !file
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| wine::HTTPS_MODULES.contains(&name))
-                {
-                    return Err(invalid("x64 目录包含未知文件或非普通文件"));
-                }
-            }
-            x64 = Some((directory, anchored));
-        } else if !metadata.is_file()
-            || !name.to_str().is_some_and(|name| {
-                matches!(name, "manifest.json" | "cache.data") || X86_FILES.contains(&name)
-            })
-        {
-            return Err(invalid("组件目录包含未知文件或非普通文件"));
-        }
-    }
-
-    let manifest = check_manifest(&root, build)?;
-    if !manifest.files.contains_key("cache.data") {
-        return Err(invalid("组件清单缺少游戏目录"));
-    }
-    // Unlink only inventoried files. If a new file appears during cleanup,
-    // remove_dir leaves it in place. The x64 descriptor prevents following a replacement link.
-    for name in manifest.files.keys() {
-        if let Some(name) = name.strip_prefix("x64/") {
-            let (_, anchored) = x64.as_ref().ok_or_else(|| invalid("x64 组件目录已变更"))?;
-            fs::remove_file(anchored.join(name))?;
-        } else {
-            fs::remove_file(root.join(name))?;
-        }
-    }
-    if x64.is_some() {
-        fs::remove_dir(root.join("x64"))?;
-    }
-    fs::remove_file(root.join("manifest.json"))?;
-    fs::remove_dir(path)
 }
 
 fn read_manifest(path: &Path) -> io::Result<Manifest> {
@@ -775,6 +694,7 @@ fn component_hashes(path: &Path) -> io::Result<BTreeMap<String, String>> {
 
 fn write_manifest(path: &Path, build: i32) -> io::Result<()> {
     let manifest = Manifest {
+        installed_at_ns: storage::timestamp_ns(std::time::SystemTime::now()),
         build,
         architecture: "x86".into(),
         files: component_hashes(path)?,
@@ -994,7 +914,7 @@ mod tests {
 
     use super::*;
 
-    fn new_store(root: &Path) -> Components {
+    pub(super) fn new_store(root: &Path) -> Components {
         Components {
             root: root.to_owned(),
             override_dir: None,
@@ -1034,11 +954,15 @@ mod tests {
         Ok(())
     }
 
-    fn install_fixture(store: &Components, build: i32, good: bool) -> io::Result<UpdateResult> {
+    pub(super) fn install_fixture(
+        store: &Components,
+        build: i32,
+        good: bool,
+    ) -> io::Result<UpdateResult> {
         install_fixture_with_mode(store, build, good, UpdateMode::Check)
     }
 
-    fn install_fixture_with_mode(
+    pub(super) fn install_fixture_with_mode(
         store: &Components,
         build: i32,
         good: bool,
@@ -1078,7 +1002,7 @@ mod tests {
         let old_hash = hash_file(&old_dll).unwrap();
 
         assert!(install_fixture(&store, 5263, false).is_err());
-        assert!(!store.version_dir(5263).exists());
+        assert_eq!(store.require().unwrap().build, 5256);
         assert_eq!(
             store.active_version().unwrap().map(|(build, _)| build),
             Some(5256)
@@ -1175,7 +1099,7 @@ mod tests {
         drop(held);
         install_fixture_with_mode(&store, 5263, true, UpdateMode::Repair).unwrap();
         assert!(!held_path.exists());
-        assert_eq!(fs::read_dir(test.0.join("versions")).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(test.0.join("versions")).unwrap().count(), 3);
     }
 
     #[test]
@@ -1196,6 +1120,7 @@ mod tests {
             write_manifest(&path, build).unwrap();
             path
         };
+        fs::write(test.0.join("retention"), "1").unwrap();
         let known = create_candidate(1, 5263);
         let backup = create_candidate(2, 5263);
         let nested_backup = create_candidate(3, 5263);
@@ -1241,7 +1166,11 @@ mod tests {
 
         // Put the pointer back at its pre-activation value to recreate the
         // on-disk state directly after publishing the verified version directory.
-        fs::write(test.0.join("active"), "5256\n").unwrap();
+        let first = storage::copies(&test.0.join("versions"))
+            .unwrap()
+            .pop()
+            .unwrap();
+        fs::write(test.0.join("active"), first.id).unwrap();
         let reopened = new_store(&test.0);
         assert_eq!(reopened.require().unwrap().build, 5256);
         let recovered = reopened
@@ -1269,7 +1198,7 @@ mod tests {
         let test = test_scratch("uu-components-test");
         let store = new_store(&test.0);
         install_fixture(&store, 5263, true).unwrap();
-        let broken = store.version_dir(5263);
+        let broken = store.require().unwrap().directory.clone();
         fs::remove_file(broken.join("cache.data")).unwrap();
         let reopened = new_store(&test.0);
         let status = status(State((reopened.clone(), Journal::default(), true)))
@@ -1343,7 +1272,7 @@ mod tests {
             .unwrap();
         assert!(!install_fixture(&store, 5256, true).unwrap().changed);
         assert!(!old.exists());
-        assert!(new.0.exists() && store.version_dir(5256).exists());
+        assert!(new.0.exists() && store.require().unwrap().directory.exists());
     }
 
     #[tokio::test]

@@ -143,6 +143,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         components.clone(),
         journal.clone(),
         !settings.lan_test,
+        run.clone(),
     ))
     .merge(catalog)
     .merge(account)

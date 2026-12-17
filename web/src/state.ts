@@ -12,13 +12,55 @@ export const componentNotice = ref('')
 export const stopping = ref(false)
 export const updating = ref(false)
 export const pendingGame = ref('')
-export const componentBusy = computed(() => updating.value || components.value?.updating)
+const changingComponents = ref(false)
+export const componentBusy = computed(() => updating.value || components.value?.updating ||
+  Boolean(components.value?.task && components.value.task !== 'idle'))
+const taskLabels = {
+  idle: '', checking: '检查官方版本', downloading: '下载官方安装包', installing: '安装官方组件',
+  validating: '校验官方组件', switching: '正在切换启用版本', cleaning: '正在清理本地版本',
+}
+export const componentTaskLabel = computed(() => components.value?.update_stage ||
+  taskLabels[components.value?.task ?? 'idle'] || '检查官方版本')
+export const sessionBusy = computed(() => Boolean(activity.value || pendingGame.value || stopping.value))
+export const canUpdateComponents = computed(() => Boolean(servicePhase.value === 'online' && components.value?.managed &&
+  !componentBusy.value && !changingComponents.value && !service.value?.stopping))
+export const canLogIn = computed(() => installed.value && Boolean(service.value?.account_enabled && !service.value.stopping &&
+  !account.value?.restoring))
+export const canRestoreAccount = computed(() => installed.value && Boolean(account.value?.can_retry_restore &&
+  !account.value.restoring && !service.value?.stopping))
+export const canQueryNodes = computed(() => installed.value && account.value?.authenticated === true)
+export const canStartAcceleration = computed(() => canQueryNodes.value && !changingComponents.value &&
+  servicePhase.value === 'online' && !stateErrors.value['加速'] && !stateErrors.value['组件'] &&
+  components.value?.task !== 'switching' && components.value?.task !== 'cleaning' &&
+  !pendingGame.value && !stopping.value && !activity.value?.stopping && !service.value?.stopping)
+export const componentMutationReason = computed(() => {
+  if (servicePhase.value !== 'online' || stateErrors.value['组件']) return '正在等待控制服务确认组件状态。'
+  if (sessionBusy.value) return '加速会话结束后才能管理本地版本。'
+  if (!components.value?.managed) return '当前服务以只读方式管理组件。'
+  if (service.value?.stopping) return '控制服务正在停止。'
+  if (changingComponents.value || componentBusy.value) return '组件操作正在进行。'
+  if (activity.value === undefined || stateErrors.value['加速']) return '无法确认当前加速状态。'
+  return ''
+})
 export const installed = computed(() => Boolean(components.value?.build && components.value.catalog_ready))
-export const activityLabel = computed(() => stopping.value || activity.value?.stopping ? '停止中'
-  : activity.value?.ready ? (activity.value.host_connected ? '加速中' : '隔离会话已就绪')
-    : activity.value || pendingGame.value ? '启动中' : '空闲')
+export const servicePhase = computed(() => stateErrors.value['控制服务'] ? 'offline' : service.value ? 'online' : 'connecting')
+export const componentPhase = computed(() => installed.value ? 'ready' : components.value?.error ? 'broken' : 'missing')
+export const accelerationPhase = computed(() => stopping.value || activity.value?.stopping ? 'stopping'
+  : activity.value?.ready ? 'active' : activity.value || pendingGame.value ? 'starting' : 'idle')
+export const canStopAcceleration = computed(() => Boolean(activity.value && accelerationPhase.value !== 'stopping'))
+export const activityLabel = computed(() => ({
+  stopping: '停止中', active: activity.value?.host_connected ? '加速中' : '隔离会话已就绪',
+  starting: '启动中', idle: '空闲',
+})[accelerationPhase.value])
 
-let writingComponents = false
+export const accountLabel = computed(() => account.value?.restoring ? '恢复登录中'
+  : account.value?.authenticated ? '已登录' : account.value === undefined ? '加载中' : '未登录')
+
+export const hostStatus = computed(() => !service.value ? '接入状态未知'
+  : service.value.host_disabled ? '宿主机接入已禁用'
+    : service.value.host_ingress === null ? '接入权限异常'
+      : service.value.host_ingress ? '宿主机接入待命' : '隔离模式')
+
 function refreshState<T>(label: string, state: Ref<T>, query: () => Promise<T>) {
   let current: Promise<void> | undefined
   let queued: Promise<void> | undefined
@@ -68,33 +110,52 @@ export async function refresh() {
   await Promise.all([refreshService(), refreshComponents(), refreshAccount(), refreshActivity()])
 }
 
+async function restoreAfterFirstInstall(wasInstalled: boolean) {
+  if (wasInstalled || !installed.value) return
+  await refreshAccount()
+  if (!account.value?.authenticated && canRestoreAccount.value) {
+    try { await api('account/restore', {}) }
+    catch { /* The account endpoint reports restore failures. */ }
+    await refreshAccount()
+  }
+}
+
 export async function updateComponents(mode: 'check' | 'repair' = 'check') {
-  if (writingComponents || componentBusy.value) return
-  writingComponents = true
+  if (!canUpdateComponents.value) return
   updating.value = true
+  const wasInstalled = installed.value
   componentNotice.value = ''
-  const firstInstall = !installed.value
   try {
     const path = mode === 'repair' ? 'components/repair' : 'components'
     const result = await api<{ build: number; changed: boolean }>(path, {}, { timeoutMs: 480_000 })
     componentNotice.value = mode === 'repair' ? `已重新下载并启用构建 ${result.build}`
       : result.changed ? `已启用构建 ${result.build}` : `构建 ${result.build} 已是当前版本`
     await refresh()
-    if (firstInstall && account.value?.can_retry_restore && installed.value) {
-      await api('account/restore', {}).catch(() => {})
-      await refresh()
-    }
+    await restoreAfterFirstInstall(wasInstalled)
   } catch (error) {
     componentNotice.value = message(error)
   } finally {
-    writingComponents = false
     updating.value = false
     void refresh()
   }
 }
 
+export async function mutateComponents(action: () => Promise<{ ok: true }>) {
+  if (componentMutationReason.value) throw new Error(componentMutationReason.value)
+  componentNotice.value = ''
+  changingComponents.value = true
+  const wasInstalled = installed.value
+  try {
+    await action()
+  } finally {
+    await refreshComponents()
+    changingComponents.value = false
+  }
+  await restoreAfterFirstInstall(wasInstalled)
+}
+
 export async function stopAcceleration() {
-  if (!activity.value || stopping.value || activity.value.stopping) return
+  if (!activity.value || !canStopAcceleration.value) return
   stopping.value = true
   const id = activity.value.id
   try {

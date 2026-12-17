@@ -7,12 +7,12 @@ export class ApiError extends Error {
 export async function api<T = void>(
   path: string,
   body?: unknown,
-  { signal, timeoutMs = body === undefined ? 8_000 : 45_000 }: { signal?: AbortSignal; timeoutMs?: number } = {},
+  { signal, method = body === undefined ? 'GET' : 'POST', timeoutMs = method === 'GET' ? 8_000 : 45_000 }: { signal?: AbortSignal; method?: 'GET' | 'POST' | 'DELETE'; timeoutMs?: number } = {},
 ) {
   const timeout = AbortSignal.timeout(timeoutMs)
   try {
     const response = await fetch(`/api/${path}`, {
-      method: body === undefined ? 'GET' : 'POST',
+      method,
       headers: {
         'x-uu-linux-hybrid': '1',
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
@@ -24,7 +24,7 @@ export async function api<T = void>(
     return (response.status === 204 ? undefined : await response.json()) as T
   } catch (error) {
     if (timeout.aborted && !signal?.aborted) {
-      throw new Error(body === undefined ? '读取超时' : '等待操作结果超时，请查看当前状态。')
+      throw new Error(method === 'GET' ? '读取超时' : '等待操作结果超时，请查看当前状态。')
     }
     throw error
   }
@@ -33,6 +33,9 @@ export async function api<T = void>(
 export const message = (error: unknown) => error instanceof Error ? error.message : '操作失败，请重试。'
 
 export type ComponentState = {
+  revision: string
+  active_id: string | null
+  task: 'idle' | 'checking' | 'downloading' | 'installing' | 'validating' | 'switching' | 'cleaning'
   build: number | null
   error: string | null
   managed: boolean
@@ -41,6 +44,16 @@ export type ComponentState = {
   update_stage: string | null
   update_step?: number | null
 }
+export type LocalComponent = {
+  id: string
+  build: number
+  active: boolean
+  valid: boolean
+  installed_at: number
+  path: string
+  files: { name: string; size: number }[]
+}
+export type LocalComponents = { retention: number; items: LocalComponent[] }
 export type AccountState = {
   authenticated: boolean
   persisted: boolean
@@ -63,6 +76,7 @@ export type Activity = {
 export type ServiceState = {
   account_enabled: boolean
   management_auth: boolean
+  host_disabled: boolean
   host_ingress: boolean | null
   stopping: boolean
 }

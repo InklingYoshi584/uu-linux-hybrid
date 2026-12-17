@@ -121,7 +121,7 @@ impl Journal {
         self.1.subscribe()
     }
 
-    fn notify(&self) {
+    pub(crate) fn notify(&self) {
         self.1
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }

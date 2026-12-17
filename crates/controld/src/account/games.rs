@@ -470,7 +470,7 @@ async fn start_game(
                 .filter(|cached| cached.revision == revision)
                 .map(|cached| cached.profile.clone())
                 .ok_or_else(|| (StatusCode::CONFLICT, "节点配置已变更，请刷新节点。".into()))?;
-            let component = state.component.clone().expect("selected game component");
+            let component = state.game_component()?;
             state
                 .request_control(&op, false, |control| {
                     control.authorize_route_with(
@@ -551,6 +551,7 @@ async fn start_game(
         )
         .ok_or_else(|| (StatusCode::CONFLICT, "已有加速任务正在处理。".into()))?;
     let active = run.activity().expect("newly reserved session");
+    let components = state.components.clone();
     drop(state);
     op.step(Step::new(
         "游戏区服与节点",
@@ -562,7 +563,12 @@ async fn start_game(
             active.component_build,
         ),
     ));
-    tokio::task::spawn_blocking(move || guard.serve(&grant, session, op));
+    tokio::task::spawn_blocking(move || {
+        guard.serve(&grant, session, op);
+        if let Some(components) = components {
+            components.session_ended(&journal);
+        }
+    });
     Ok((StatusCode::OK, Json(active)))
 }
 

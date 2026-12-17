@@ -4,6 +4,16 @@ import type { AccountState } from '../src/api'
 const game = { id: 'steam', name: 'Steam 商店', subtitle: 'Steam 社区与商店', platform: 'client', free: true }
 const session = { id: 5, gid: 'steam', game: game.name, node: '华东 · 上海', ready: true, host_connected: true, stopping: false, component_build: 5263 }
 const signedOut = { authenticated: false, persisted: false, restoring: false, can_retry_restore: false, account_label: null, membership: null, notice: null }
+const localVersion = (build: number, active: boolean) => ({
+  id: `fixture-${build}`, build, active, valid: true,
+  installed_at: 1_750_000_000,
+  path: `/fixture/versions/${build}`,
+  files: [
+    { name: 'catalog.data', size: 128 },
+    { name: 'fixture.dll', size: 2097152 },
+  ],
+})
+
 type Fixture = {
   build: number | null
   account: AccountState
@@ -15,19 +25,58 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
   let completeUpdate: () => void = () => {}
   const updateComplete = new Promise<void>(resolve => { completeUpdate = resolve })
   let inUpdate = false
+  let revision = 0
+  let retention = 2
+  let items = state.build ? [localVersion(state.build - 1, false), localVersion(state.build, true)] : []
   let updateStep = 2
-  const stageLabels = ["检查官方版本", "下载官方安装包", "安装并提取组件", "校验并启用组件"]
+  const stages = [
+    { task: 'checking', label: '检查官方版本' },
+    { task: 'downloading', label: '下载官方安装包' },
+    { task: 'installing', label: '安装并提取组件' },
+    { task: 'validating', label: '校验并启用组件' },
+  ]
   let zone = 'auto'
   let startGate: Promise<void> | undefined
   let approveStart: () => void = () => {}
-  await page.route('**/api/**', async route => {
+  await page.context().route('**/api/**', async route => {
     const url = new URL(route.request().url())
     const path = url.pathname.slice(5)
-    const post = route.request().method() === 'POST'
-    if (post) actions.push(path)
+    const method = route.request().method()
+    const post = method === 'POST'
+    if (method !== 'GET') actions.push(path)
+    if (path.startsWith('components/local/') && method !== 'GET') {
+      const id = path.split('/')[2]
+      const item = items.find(item => item.id === id)
+      expect(item).toBeDefined()
+      if (post) {
+        state.build = item!.build
+        items = items.map(item => ({ ...item, active: item.id === id }))
+      } else {
+        items = items.filter(item => item.id !== id)
+        if (item?.active) {
+          const replacement = items.filter(item => item.valid).sort((a, b) => b.installed_at - a.installed_at)[0]
+          state.build = replacement?.build ?? null
+          if (replacement) replacement.active = true
+        }
+      }
+      revision++
+      return route.fulfill({ json: { ok: true } })
+    }
     switch (path) {
       case 'events': return route.fulfill({ status: 204 })
-      case 'service': return route.fulfill({ json: { account_enabled: true, management_auth: false, host_ingress: true, stopping: false } })
+      case 'service': return route.fulfill({ json: { account_enabled: true, management_auth: false, host_ingress: true, host_disabled: false, stopping: false } })
+      case 'components/local':
+        if (method === 'DELETE') {
+          items = []
+          state.build = null
+          revision++
+          return route.fulfill({ json: { ok: true } })
+        }
+        return route.fulfill({ json: { retention, items } })
+      case 'components/retention':
+        retention = route.request().postDataJSON().retention
+        revision++
+        return route.fulfill({ json: { ok: true } })
       case 'components/repair':
       case 'components':
         if (post) {
@@ -38,10 +87,23 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
           inUpdate = true
           await updateComplete
           state.build = 5263
+          if (!items.length) items = [localVersion(state.build, true)]
+          revision++
           inUpdate = false
           return route.fulfill({ json: { build: state.build, changed: true } })
         }
-        return route.fulfill({ json: { build: state.build, catalog_ready: Boolean(state.build), error: null, managed: true, updating: inUpdate, update_stage: inUpdate ? stageLabels[updateStep - 1] : null, update_step: inUpdate ? updateStep : null } })
+        return route.fulfill({ json: {
+          build: state.build,
+          catalog_ready: Boolean(state.build),
+          error: null,
+          managed: true,
+          revision: String(revision),
+          active_id: items.find(item => item.active)?.id ?? null,
+          task: inUpdate ? stages[updateStep - 1].task : 'idle',
+          updating: inUpdate,
+          update_stage: inUpdate ? stages[updateStep - 1].label : null,
+          update_step: inUpdate ? updateStep : null,
+        } })
       case 'account/status': return route.fulfill({ json: state.account })
       case 'account/sms/send': return route.fulfill({ json: { result: 200, attempt: 'fixture' } })
       case 'account/sms/verify':
@@ -49,6 +111,9 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
         return route.fulfill({ json: { result: 200, authenticated: true } })
       case 'account/restore':
         state.account = { ...signedOut, authenticated: true, persisted: true }
+        return route.fulfill({ status: 204 })
+      case 'account/logout':
+        state.account = { ...signedOut }
         return route.fulfill({ status: 204 })
       case 'acceleration': return route.fulfill({ json: state.active })
       case 'acceleration/stop':
@@ -90,7 +155,7 @@ test('空卷安装后可以浏览游戏并在详情完成登录', async ({ page 
   const backend = await fixture(page, { build: null })
   await page.goto('/')
   await expect(page.getByRole('heading', { name: '准备客户端' })).toBeVisible()
-  await expect(page.getByRole('button', { name: '登录', exact: true })).toBeHidden()
+  await expect(page.getByRole('button', { name: '登录', exact: true })).toBeDisabled()
   await page.getByRole('button', { name: '下载 / 更新客户端' }).click()
   backend.completeUpdate()
   await expect(page.getByRole('heading', { name: '加速概览' })).toBeVisible()
@@ -171,7 +236,7 @@ test('失败的首装可重试，过期会话返回登录入口', async ({ page 
   await page.goto('/')
   const update = page.getByRole('button', { name: '下载 / 更新客户端' })
   await update.click()
-  await expect(page.getByRole('status')).toContainText('无法下载官方安装包')
+  await expect(page.getByRole('status').filter({ hasText: '无法下载官方安装包' })).toBeVisible()
   await expect(update).toBeEnabled()
   await update.click()
   backend.completeUpdate()
@@ -233,12 +298,12 @@ test('重新下载需要确认，显示实际阶段并保留现有加速', async
   expect(backend.actions).toEqual([])
   await repair.click()
   await page.getByRole('button', { name: '重新下载', exact: true }).click()
-  await expect(page.getByRole('status')).toContainText(/2\/4.*下载官方安装包/s)
+  await expect(page.getByRole('status').filter({ hasText: /2\/4.*下载官方安装包/s })).toBeVisible()
   await expect(repair).toBeDisabled()
   backend.setUpdateStep(4)
-  await expect(page.getByRole('status')).toContainText(/4\/4.*校验并启用组件/s)
+  await expect(page.getByRole('status').filter({ hasText: /4\/4.*校验并启用组件/s })).toBeVisible()
   backend.completeUpdate()
-  await expect(page.getByRole('status')).toContainText('已重新下载并启用构建 5263')
+  await expect(page.getByRole('status').filter({ hasText: '已重新下载并启用构建 5263' })).toBeVisible()
   await page.getByRole('link', { name: '概览', exact: true }).click()
   await expect(page.getByRole('button', { name: '停止加速' })).toBeEnabled()
   expect(backend.actions).toEqual(['components/repair'])
@@ -253,20 +318,23 @@ test('首装完成时等待旧查询结束，再用新的状态恢复登录', as
     if (route.request().method() === 'GET' && backend.actions.includes('components') && !held) {
       held = true
       await oldRead
-      return route.fulfill({ json: { build: null, catalog_ready: false, managed: true, updating: true } })
+      return route.fulfill({ json: { build: null, catalog_ready: false, managed: true, revision: '0', task: 'downloading', updating: true } })
     }
     return route.fallback()
   })
 
-  await page.goto('/')
+  await page.goto('/#components')
+  await expect(page.getByRole('button', { name: '恢复会话', exact: true })).toBeDisabled()
   await page.getByRole('button', { name: '下载 / 更新客户端' }).click()
   await expect.poll(() => held).toBe(true)
   const response = page.waitForResponse(res => res.url().endsWith('/api/components') && res.request().method() === 'POST')
   backend.completeUpdate()
   await response
   releaseOldRead()
-  await expect.poll(() => backend.actions).toContain('account/restore')
+  await expect(page.getByText('当前构建 5263')).toBeVisible()
+  await expect(page.getByRole('heading', { name: '构建 5263 已启用' })).toBeVisible()
   await expect(page.getByRole('button', { name: '网易账号', exact: true })).toBeVisible()
+  expect(backend.actions).toEqual(['components', 'account/restore'])
 })
 
 test('离线自检使用独立超时，页面显示后台任务仍在运行', async ({ page }) => {
@@ -308,4 +376,88 @@ test('登录窗口说明扫码限制，只提供手机验证码', async ({ page 
   await expect(page.getByRole('button', { name: '获取登录码' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '获取验证码' })).toBeDisabled()
   expect(backend.actions).toEqual([])
+})
+
+test('加速期间仍可更新组件，停止后才可管理本地版本', async ({ page }) => {
+  const backend = await fixture(page, { active: { ...session } })
+  await page.goto('/#components')
+  const update = page.getByRole('button', { name: '下载 / 更新客户端' })
+  const removeAll = page.getByRole('button', { name: '删除全部', exact: true })
+  await expect(update).toBeEnabled()
+  await expect(removeAll).toBeDisabled()
+  await expect(page.getByText('加速会话结束后才能管理本地版本。')).toBeVisible()
+  await page.getByRole('button', { name: '停止加速' }).click()
+  await expect(removeAll).toBeEnabled()
+  expect(backend.actions).toEqual(['acceleration/stop'])
+})
+
+test('手机管理本地版本，另一窗口刷新组件清单', async ({ page, context }) => {
+  const backend = await fixture(page, { account: { ...signedOut, authenticated: true, persisted: true } })
+  const other = await context.newPage()
+  let sendChange: () => void = () => {}
+  const change = new Promise<void>(resolve => { sendChange = resolve })
+  let subscribed = false
+  await other.route('**/api/events', async route => {
+    if (subscribed) return route.fulfill({ status: 204 })
+    subscribed = true
+    await change
+    await route.fulfill({ contentType: 'text/event-stream', body: 'event: change\ndata: {}\n\n' })
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/#components')
+  await other.goto('/#components')
+  await page.bringToFront()
+  await expect(page.getByRole('heading', { name: '本地版本' })).toBeVisible()
+  await expect(other.getByText('当前构建 5263')).toBeVisible()
+  const rows = page.getByRole('region', { name: '本地版本' }).getByRole('article')
+  const latest = rows.first()
+  await expect(latest.getByRole('heading', { name: '构建 5263 已启用' })).toBeVisible()
+  await expect(latest.getByText('/fixture/versions/5263', { exact: true })).toBeVisible()
+  await expect(latest.getByText(/2\.0 MiB/)).toBeVisible()
+  await latest.getByText('文件列表 (2)', { exact: true }).click()
+  await expect(latest.getByRole('listitem')).toHaveText([
+    /catalog\.data\s*128 字节/,
+    /fixture\.dll\s*2,097,152 字节/,
+  ])
+  await page.getByRole('button', { name: '启用', exact: true }).click()
+  await expect(page.getByText(/低于|较早|旧版本/)).toBeVisible()
+  await page.getByRole('button', { name: '启用', exact: true }).last().click()
+  await expect(page.getByText('当前构建 5262')).toBeVisible()
+  await expect.poll(() => subscribed).toBe(true)
+  sendChange()
+  await expect(other.getByText('当前构建 5262')).toBeVisible()
+  const activeVersion = (tab: Page) => tab.getByRole('heading', { name: '构建 5262 已启用' })
+  await expect(activeVersion(other)).toBeVisible()
+  await other.close()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+
+  await page.locator('#component-retention').click()
+  await page.getByText('1', { exact: true }).click()
+  await expect(page.getByText(/多余的本地版本可能会被清理/)).toBeVisible()
+  await page.getByRole('button', { name: '取消', exact: true }).click()
+  expect(backend.actions).toEqual(['components/local/fixture-5262/activate'])
+  await page.locator('#component-retention').click()
+  await page.getByText('3', { exact: true }).click()
+  await expect(page.getByText('已更新保留版本数。')).toBeVisible()
+
+  await page.locator('article').filter({ has: activeVersion(page) }).getByRole('button', { name: '删除', exact: true }).click()
+  await page.getByRole('button', { name: '删除', exact: true }).last().click()
+  await expect(page.getByText('当前构建 5263')).toBeVisible()
+  await page.getByRole('button', { name: '删除全部', exact: true }).click()
+  await expect(page.getByText(/网易账号会保留/)).toBeVisible()
+  await page.getByRole('button', { name: '删除全部', exact: true }).last().click()
+  await expect(page.getByText('暂无本地版本。')).toBeVisible()
+  await expect(page.getByRole('heading', { name: '准备客户端' })).toBeVisible()
+  await page.getByRole('button', { name: '网易账号', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '网易账号' })).toBeVisible()
+  await page.getByRole('button', { name: '退出本机登录' }).click()
+  await page.getByRole('button', { name: '退出', exact: true }).click()
+  await expect(page.getByRole('button', { name: '网易账号', exact: true })).toHaveCount(0)
+  expect(backend.actions).toEqual([
+    'components/local/fixture-5262/activate',
+    'components/retention',
+    'components/local/fixture-5262',
+    'components/local',
+    'account/logout',
+  ])
 })

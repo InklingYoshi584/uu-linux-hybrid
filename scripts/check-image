@@ -34,6 +34,11 @@ for n in {1..15}; do
 done
 "$runtime" exec "$cid" uu-linux-hybrid-health
 [[ $("$runtime" exec "$cid" readlink /proc/1/exe) == /usr/local/bin/uu-linux-hybrid-controld ]]
+if [[ -n ${GITHUB_SHA:-} ]]; then
+    "$runtime" exec "$cid" curl --noproxy '*' -fsS -H 'x-uu-linux-hybrid: 1' \
+        http://127.0.0.1:8787/api/settings |
+        python3 -c 'import json, os, sys; sys.exit(json.load(sys.stdin)["build"]["commit"] != os.environ["GITHUB_SHA"])'
+fi
 for file in compose*.yaml; do
     "$runtime" cp "$cid:/opt/uu-linux-hybrid/$file" "$tmp/$file"
     cmp "$file" "$tmp/$file"

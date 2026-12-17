@@ -71,7 +71,7 @@ impl Access {
 
 #[derive(Clone)]
 pub struct Service {
-    pub account_enabled: bool,
+    pub settings: &'static crate::config::Config,
     pub management_auth: bool,
     pub journal: Journal,
     pub shutting_down: watch::Receiver<bool>,
@@ -80,7 +80,6 @@ pub struct Service {
 #[derive(Serialize)]
 struct ServiceStatus {
     account_enabled: bool,
-    management_auth: bool,
     host_ingress: Option<bool>,
     host_disabled: bool,
     stopping: bool,
@@ -120,15 +119,37 @@ pub fn routes(service: Service) -> Router {
             }),
         )
         .route("/api/service", get(status))
+        .route("/api/settings", get(settings))
         .route("/api/events", get(events))
         .with_state(service)
 }
 
+// Explicit public fields only. Never serialize Config or the process environment.
+async fn settings(State(service): State<Service>) -> Json<serde_json::Value> {
+    let cfg = service.settings;
+    Json(serde_json::json!({
+        "listen": cfg.listen,
+        "management_auth": service.management_auth,
+        "credential_backend": cfg.credential_backend,
+        "ingress": cfg.ingress,
+        "components_dir": cfg.engine_dir.as_ref().unwrap_or(&cfg.components_dir).to_string_lossy(),
+        "wine_runtime_dir": cfg.wine_runtime_dir.to_string_lossy(),
+        "cache_dir": cfg.cache_dir.to_string_lossy(),
+        "install_temp_dir": cfg.install_temp_dir.to_string_lossy(),
+        "wine": cfg.wine.to_string_lossy(),
+        "wineserver": cfg.wineserver.to_string_lossy(),
+        "build": {
+            "commit": option_env!("UU_VERIFIED_COMMIT"),
+            "timestamp": env!("UU_BUILD_TIMESTAMP").parse::<u64>().ok(),
+            "target": env!("UU_BUILD_TARGET"),
+        },
+    }))
+}
+
 async fn status(State(service): State<Service>) -> Json<ServiceStatus> {
     Json(ServiceStatus {
-        account_enabled: service.account_enabled,
-        management_auth: service.management_auth,
-        host_disabled: std::env::var("UU_HOST_INGRESS").as_deref() == Ok("0"),
+        account_enabled: !service.settings.lan_test,
+        host_disabled: service.settings.ingress == crate::config::Ingress::Disabled,
         host_ingress: crate::host_link::check_authorization().ok(),
         stopping: *service.shutting_down.borrow(),
     })

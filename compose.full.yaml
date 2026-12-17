@@ -15,10 +15,8 @@ services:
     environment:
       UU_LISTEN: "127.0.0.1:${UU_CONTAINER_PORT:-8787}"
       UU_HOST_RELAY_SOCKET: /run/uu-linux-hybrid-host/control.sock
-      # 原生配置文件可关闭短信登录，显式设置下行时环境变量优先。
       # 独立密钥需同时启用下方同名挂载。
       # UU_CREDENTIAL_KEY_PATH: /run/secrets/uu-linux-hybrid-key
-      # UU_SMS_LOGIN: "0"
       # UU_WEB_PASSWORD_FILE: /etc/uu-linux-hybrid/admin-password
       # UU_WINE: /usr/bin/wine
       # UU_WINESERVER: /usr/bin/wineserver

@@ -92,11 +92,11 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 | `healthcheck` | 镜像内的 `uu-linux-hybrid-health` 只检查本地管理 API，未登录也能通过。推荐版使用运行时默认间隔，完整版每 15 秒检查，超时 3 秒，连续失败 3 次标记异常 |
 | `stop_grace_period` | 给下载取消、引擎退出和网络清理预留 30 秒 |
 
-完整版中可取消相应行的注释来覆盖短信登录、管理密码文件、Wine 和 wineserver。容器内的绝对路径须实际存在。环境变量优先于 [TOML 配置](configuration.md)。管理密码文件放在挂载的配置目录中，权限设为 `0600`。
+完整版中可取消相应行的注释来覆盖管理密码文件、Wine 和 wineserver。容器内的绝对路径须实际存在。环境变量优先于 [TOML 配置](configuration.md)。管理密码文件放在挂载的配置目录中，权限设为 `0600`。
 
 ## 数据与迁移
 
-- 完整版的 `config/config.toml` 可留空。容器默认启用短信登录，可写入 `sms_login = false` 后重启。镜像中的其他路径见 [Dockerfile](../Dockerfile)。
+- 完整版的 `config/config.toml` 可留空。镜像中的其他路径见 [Dockerfile](../Dockerfile)。
 - `data/components` 保存官方组件，`data/state/account.file.cred` 保存登录密文。缓存和临时 Wine 环境无需迁移。
 - 默认密钥为 `data/account.key`，首次启动自动创建，长度 32 字节，权限 `0600`。持有整个数据目录就能解密登录信息，请保护备份。已有密文时丢失密钥会阻止启动。
 

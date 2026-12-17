@@ -76,7 +76,6 @@ export type Activity = {
 }
 export type ServiceState = {
   account_enabled: boolean
-  management_auth: boolean
   host_disabled: boolean
   host_ingress: boolean | null
   stopping: boolean

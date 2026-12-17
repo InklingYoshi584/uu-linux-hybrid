@@ -237,12 +237,7 @@ pub fn routes(
     components: Components,
     run: crate::engine_run::EngineRun,
     journal: Journal,
-    sms_login: bool,
 ) -> Router {
-    if !sms_login {
-        return Router::new();
-    }
-
     let store = Store::for_user();
     let has_saved_account = store.as_ref().is_some_and(Store::exists);
     let has_components = components

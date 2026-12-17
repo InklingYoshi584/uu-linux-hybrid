@@ -71,7 +71,7 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
     }
     switch (path) {
       case 'events': return route.fulfill({ status: 204 })
-      case 'service': return route.fulfill({ json: { account_enabled: true, management_auth: false, host_ingress: true, host_disabled: false, stopping: false } })
+      case 'service': return route.fulfill({ json: { account_enabled: true, host_ingress: true, host_disabled: false, stopping: false } })
       case 'components/local':
         if (method === 'DELETE') {
           items = []
@@ -271,7 +271,7 @@ test('组件和账号查询失败时，概览仍能发现并停止已运行的�
 test('宿主授权异常时概览显示异常并可打开调试页', async ({ page }) => {
   await fixture(page)
   await page.route('**/api/service', route => route.fulfill({
-    json: { account_enabled: true, management_auth: false, host_ingress: null, stopping: false },
+    json: { account_enabled: true, host_ingress: null, stopping: false },
   }))
   await page.goto('/')
   await page.getByRole('link', { name: /流量接入.*接入权限异常/ }).click()
@@ -491,7 +491,7 @@ test('retained versions explain compatibility and can be rechecked before activa
     route.fulfill({ status: 422, body: '已保留下载的本地版本，当前兼容层暂不支持此版本。' }))
   await page.goto('/#components')
   const version = (build: number) => page.getByRole('article').filter({
-    has: page.getByRole('heading', { name: `构建 ${build}`, exact: true }),
+    has: page.getByRole('heading', { name: new RegExp(`^构建 ${build}( |$)`) }),
   })
   const unsupported = version(5264)
   const failed = version(5263)
@@ -523,4 +523,35 @@ test('retained versions explain compatibility and can be rechecked before activa
   await failed.getByRole('button', enable).click()
   await page.getByRole('button', enable).last().click()
   await expect(page.getByText('当前构建 5263')).toBeVisible()
+})
+
+test('设置页展示生效配置、复制路径与构建信息，手机可切换主题', async ({ page, context }) => {
+  await fixture(page, { build: null })
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  const commit = '1234567890abcdef'.repeat(2) + '76543210'
+  const path = '/home/user/' + 'long-directory-'.repeat(6) + '/components'
+  await page.route('**/api/settings', route => route.fulfill({ json: {
+    listen: '127.0.0.1:18888', management_auth: true, credential_backend: 'file', ingress: 'auto',
+    components_dir: path, wine: '/usr/bin/wine', wineserver: '/usr/bin/wineserver',
+    wine_runtime_dir: '/tmp/wine', cache_dir: '/tmp/cache', install_temp_dir: '/tmp/install',
+    build: { commit, timestamp: 1750000000, target: 'x86_64-unknown-linux-gnu' },
+  } }))
+  await page.goto('/')
+  await page.getByRole('link', { name: '设置', exact: true }).click()
+  await expect(page.getByText('127.0.0.1:18888')).toBeVisible()
+  await expect(page.getByRole('link', { name: commit.slice(0, 8) })).toHaveAttribute('href', new RegExp(commit + '$'))
+  await page.getByRole('button', { name: '复制客户端组件路径' }).click()
+  const clipboard = () => page.evaluate(() => navigator.clipboard.readText())
+  await expect.poll(clipboard).toBe(path)
+  await page.getByRole('button', { name: '复制构建信息' }).click()
+  await expect.poll(clipboard).toContain(commit)
+  expect(await clipboard()).not.toContain(path)
+  await page.screenshot({ path: 'test-results/settings-desktop.png', fullPage: true })
+  await page.setViewportSize({ width: 360, height: 800 })
+  await page.getByRole('button', { name: '深色', exact: true }).click()
+  await page.reload()
+  await expect(page.getByRole('button', { name: '深色', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByText(path)).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
+  await page.screenshot({ path: 'test-results/settings-mobile.png', fullPage: true })
 })

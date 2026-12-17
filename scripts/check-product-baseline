@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise HTTP contracts and SIGTERM during idle and detached updates in a throwaway profile."""
 
+import base64
 import http.client
 import json
 import os
@@ -28,13 +29,13 @@ def request(port, path, expected=200, *, method="GET", api_header=True, extra_he
         connection.close()
 
 
-def check(binary, root, *, broken=False, updating=False):
+def check(binary, root, *, broken=False, updating=False, lan=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith("UU_")}
     for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
         env[f"XDG_{kind}_HOME"] = str(root / kind.lower())
     config = root / "config/uu-linux-hybrid"
     config.mkdir(parents=True, exist_ok=True)
-    (config / "config.toml").write_text('listen = "127.0.0.1:1"\ncomponents_dir = "unused"\n')
+    (config / "config.toml").write_text('listen = "127.0.0.1:1"\ncomponents_dir = "unused"\nwine_runtime_dir = "runtime"\n')
     # The development sample layout should never affect first-run detection.
     sample = config.parent / "UU/5256"
     sample.mkdir(parents=True, exist_ok=True)
@@ -53,8 +54,12 @@ def check(binary, root, *, broken=False, updating=False):
         UU_INSTALL_TEMP_DIR=str(root / "install"),
         UU_CREDENTIAL_BACKEND="disabled",
         UU_HOST_INGRESS="0",
-        UU_SMS_LOGIN="1",
     )
+    if lan:
+        password = root / "password"
+        password.write_text("local-test-password")
+        password.chmod(0o600)
+        env.update(UU_LAN_TEST="1", UU_WEB_PASSWORD_FILE=str(password))
     marker = root / "download-started"
     if updating:
         # Stand in for curl before the first installer network request.
@@ -74,13 +79,37 @@ def check(binary, root, *, broken=False, updating=False):
                     log.seek(0)
                     raise RuntimeError(f"Backend exited during startup:\n{log.read().decode()}")
                 try:
-                    request(port, "/")
+                    request(port, "/", 401 if lan else 200)
                 except ConnectionRefusedError:
                     if time.monotonic() >= deadline:
                         raise RuntimeError("Backend did not open the test listener")
                     time.sleep(0.05)
                 else:
                     break
+            if lan:
+                auth = {"Authorization": "Basic " + base64.b64encode(b"admin:local-test-password").decode()}
+                assert not request(port, "/api/service", extra_headers=auth)["account_enabled"]
+                request(port, "/api/settings", 401)
+                settings = request(port, "/api/settings", extra_headers=auth)
+                assert settings["management_auth"] and "local-test-password" not in json.dumps(settings)
+                request(port, "/api/account/status", 404, extra_headers=auth)
+                request(port, "/api/acceleration", 404, extra_headers=auth)
+                return
+            request(port, "/api/settings", 403, api_header=False)
+            request(port, "/api/settings", 405, method="POST")
+            settings = request(port, "/api/settings")
+            assert set(settings) == {
+                "listen", "management_auth", "credential_backend", "ingress", "components_dir",
+                "wine_runtime_dir", "cache_dir", "install_temp_dir", "wine", "wineserver", "build",
+            }
+            assert settings["listen"] == env["UU_LISTEN"] and not settings["management_auth"]
+            assert settings["components_dir"] == str(components)
+            assert settings["wine_runtime_dir"] == str(config / "runtime")
+            assert settings["credential_backend"] == settings["ingress"] == "disabled"
+            build = settings["build"]
+            assert set(build) == {"commit", "timestamp", "target"}
+            assert build["target"] and isinstance(build["timestamp"], int)
+            assert request(port, "/api/service")["account_enabled"]
             request(port, "/api/components", 403, api_header=False)
             request(port, "/api/components", 403, extra_headers={"Origin": "https://example.invalid"})
             request(port, "/api/components", 403, extra_headers={"Host": "example.invalid"})
@@ -147,7 +176,8 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/uu-linux-hybrid-controld").resolve()
     with tempfile.TemporaryDirectory(prefix="uu-linux-hybrid-baseline-") as directory:
         root = Path(directory)
+        check(binary, root / "lan", lan=True)
         check(binary, root, broken=False)
         check(binary, root, broken=True)
         check(binary, root / "update", updating=True)
-    print("通过：空目录、损坏活动版本、API 访问保护、配置覆盖和空闲 SIGTERM")
+    print("通过：空目录、损坏活动版本、局域网限制、API 访问保护、配置覆盖和空闲 SIGTERM")

@@ -5,9 +5,17 @@ use std::{
     sync::OnceLock,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ingress {
+    Auto,
+    Required,
+    Disabled,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CredentialBackend {
     #[default]
@@ -20,7 +28,6 @@ pub enum CredentialBackend {
 #[serde(default, deny_unknown_fields)]
 struct FileConfig {
     listen: Option<SocketAddr>,
-    sms_login: Option<bool>,
     components_dir: Option<PathBuf>,
     wine_runtime_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
@@ -39,7 +46,6 @@ struct FileConfig {
 pub struct Config {
     pub listen: SocketAddr,
     pub lan_test: bool,
-    pub sms_login: bool,
     pub components_dir: PathBuf,
     pub wine_runtime_dir: PathBuf,
     pub cache_dir: PathBuf,
@@ -53,6 +59,7 @@ pub struct Config {
     pub credential_key_path: Option<PathBuf>,
     pub web_password_file: Option<PathBuf>,
     pub host_relay_socket: Option<PathBuf>,
+    pub ingress: Ingress,
     pub host_gid: Option<u32>,
 }
 
@@ -114,7 +121,7 @@ impl Config {
         };
 
         let lan_test = env::var("UU_LAN_TEST").as_deref() == Ok("1");
-        let mut listen = parse_env("UU_LISTEN")?
+        let listen = parse_env("UU_LISTEN")?
             .or(file.listen)
             .unwrap_or(SocketAddr::from((
                 if lan_test {
@@ -124,23 +131,9 @@ impl Config {
                 },
                 8787,
             )));
-        if let Some(port) = parse_env::<std::num::NonZeroU16>("UU_LOCAL_PORT")? {
-            listen.set_port(port.get());
-        }
         if listen.port() == 0 {
             return Err(io::Error::other("网页监听端口不能为 0"));
         }
-        let sms_login = !lan_test
-            && listen.ip().is_loopback()
-            && parse_env::<u8>("UU_SMS_LOGIN")?
-                .map(|value| match value {
-                    0 => Ok(false),
-                    1 => Ok(true),
-                    _ => Err(io::Error::other("UU_SMS_LOGIN 只接受 0 或 1")),
-                })
-                .transpose()?
-                .or(file.sms_login)
-                .unwrap_or_else(|| env::var("UU_SMS_LOGIN_DEFAULT").as_deref() == Ok("1"));
         let wine = executable("UU_WINE", file.wine).unwrap_or_else(|| "wine".into());
         let wineserver = executable("UU_WINESERVER", file.wineserver).unwrap_or_else(|| {
             if wine.is_absolute() {
@@ -149,21 +142,23 @@ impl Config {
                 "wineserver".into()
             }
         });
-        let wineserver = if wineserver.is_absolute() {
-            wineserver
-        } else {
-            env::var_os("PATH")
-                .and_then(|path| {
-                    use std::os::unix::fs::PermissionsExt;
-                    env::split_paths(&path)
-                        .map(|dir| cwd.join(dir).join(&wineserver))
-                        .find(|candidate| {
-                            candidate.metadata().is_ok_and(|info| {
-                                info.is_file() && info.permissions().mode() & 0o111 != 0
+        let resolve_command = |command: PathBuf| {
+            if command.is_absolute() {
+                command
+            } else {
+                env::var_os("PATH")
+                    .and_then(|path| {
+                        use std::os::unix::fs::PermissionsExt;
+                        env::split_paths(&path)
+                            .map(|dir| cwd.join(dir).join(&command))
+                            .find(|candidate| {
+                                candidate.metadata().is_ok_and(|info| {
+                                    info.is_file() && info.permissions().mode() & 0o111 != 0
+                                })
                             })
-                        })
-                })
-                .unwrap_or(wineserver)
+                    })
+                    .unwrap_or(command)
+            }
         };
         let cache_dir = required(
             path("UU_CACHE_DIR", file.cache_dir)
@@ -188,7 +183,6 @@ impl Config {
         Ok(Self {
             listen,
             lan_test: lan_test || !listen.ip().is_loopback(),
-            sms_login,
             components_dir: required(
                 path("UU_COMPONENTS_DIR", file.components_dir).or_else(|| {
                     xdg("XDG_DATA_HOME", ".local/share")
@@ -206,8 +200,8 @@ impl Config {
                 || env::temp_dir().join(format!("uu-linux-hybrid-{}", unsafe { libc::geteuid() })),
             ),
             cache_dir,
-            wine,
-            wineserver,
+            wine: resolve_command(wine),
+            wineserver: resolve_command(wineserver),
             engine_dir: path("UU_ENGINE_DIR", file.engine_dir),
             engine_build: parse_env("UU_ENGINE_BUILD")?.or(file.engine_build),
             credential_path: required(
@@ -220,6 +214,12 @@ impl Config {
             credential_backend,
             credential_key_path,
             web_password_file: path("UU_WEB_PASSWORD_FILE", file.web_password_file),
+            ingress: match env::var("UU_HOST_INGRESS").as_deref() {
+                Ok("0") => Ingress::Disabled,
+                Ok("1") => Ingress::Required,
+                Err(env::VarError::NotPresent) => Ingress::Auto,
+                _ => return Err(io::Error::other("UU_HOST_INGRESS 只接受 0 或 1")),
+            },
             host_gid: parse_env("UU_HOST_GID")?,
             host_relay_socket: path("UU_HOST_RELAY_SOCKET", file.host_relay_socket),
         })

@@ -520,11 +520,12 @@ impl Endpoint<'_> {
 }
 
 fn authorized_endpoint() -> io::Result<Option<Endpoint<'static>>> {
-    let mode = std::env::var("UU_HOST_INGRESS");
-    if mode.as_deref() == Ok("0") {
+    use crate::config::Ingress;
+    let settings = crate::config::get()?;
+    if settings.ingress == Ingress::Disabled {
         return Ok(None);
     }
-    let endpoint = match crate::config::get()?.host_relay_socket.as_deref() {
+    let endpoint = match settings.host_relay_socket.as_deref() {
         Some(path) => Endpoint {
             path,
             peer: unsafe { libc::geteuid() },
@@ -537,7 +538,7 @@ fn authorized_endpoint() -> io::Result<Option<Endpoint<'static>>> {
         },
     };
     Ok(endpoint
-        .available(mode.as_deref() == Ok("1"))?
+        .available(settings.ingress == Ingress::Required)?
         .then_some(endpoint))
 }
 

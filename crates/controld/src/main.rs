@@ -55,7 +55,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let access = web::Access::new(settings.lan_test, settings.web_password_file.as_deref())?;
     let components = components::Components::configured()?;
     let address = settings.listen;
-    let sms_login = settings.sms_login;
+    let local_access = !settings.lan_test;
     let listener = match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -117,18 +117,20 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     );
     let catalog = catalog::routes(components.clone());
     let run = engine_run::EngineRun::default();
-    if !sms_login {
+    let account = if local_access {
+        account::routes(components.clone(), run.clone(), journal.clone())
+    } else {
         startup.check(
             "account",
             Instant::now(),
             Step::new("登录会话", Outcome::Skipped, "本次启动未启用账号控制接口。"),
             vec![],
         );
-    }
-    let account = account::routes(components.clone(), run.clone(), journal.clone(), sms_login);
+        axum::Router::new()
+    };
     let (shutdown_flag, shutting_down) = tokio::sync::watch::channel(false);
     let app = web::routes(web::Service {
-        account_enabled: sms_login,
+        settings,
         management_auth: access.password_required(),
         journal: journal.clone(),
         shutting_down: shutting_down.clone(),
@@ -136,12 +138,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     .merge(diagnostics::routes(
         components.clone(),
         journal.clone(),
-        sms_login,
+        local_access,
     ))
     .merge(components::routes(
         components.clone(),
         journal.clone(),
-        !settings.lan_test,
+        local_access,
         run.clone(),
     ))
     .merge(catalog)

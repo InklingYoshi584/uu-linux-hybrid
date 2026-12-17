@@ -2,13 +2,15 @@
 
 以下命令均从源码仓库根目录执行。两种方式任选一种。宿主机网络授权的作用和范围见[辅助服务说明](container.md#安装和卸载的范围)。已有授权时无需重复安装。容器安装器会将调用 sudo 的用户加入 `uu-linux-hybrid` 组。原生安装时按下文手动加组。首次加入后请注销所有会话并重新登录。
 
+原生构建自动读取当前 Git 提交。镜像构建通过 `UU_BUILD_COMMIT` 传入完整提交号。源码包没有 Git 信息时显示「未知」，不影响使用。构建时间默认取编译时刻，支持 `SOURCE_DATE_EPOCH`。
+
 ## 只构建镜像
 
 准备[容器依赖](container.md#安装前)。构建工具运行在镜像内。用普通用户执行以下命令，导出到独立目录，避免覆盖源码。
 
 ```sh
 export UU_CONTAINER_IMAGE=localhost/uu-linux-hybrid:local
-podman build -t "$UU_CONTAINER_IMAGE" . &&
+podman build --build-arg UU_BUILD_COMMIT="$(git rev-parse HEAD 2>/dev/null || true)" -t "$UU_CONTAINER_IMAGE" . &&
 mkdir -m 700 -p .uu-linux-hybrid/install &&
 cd .uu-linux-hybrid/install &&
 cid=$(podman create "$UU_CONTAINER_IMAGE") &&
@@ -68,7 +70,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now uu-linux-hybrid.service
 ```
 
-打开 [本机控制页](http://127.0.0.1:8787/)。用户服务默认开启本机短信登录，可在 [原生配置](configuration.md) 中关闭。
+打开 [本机控制页](http://127.0.0.1:8787/)。监听地址和数据目录见 [原生配置](configuration.md)。
 
 ### 停止与卸载
 

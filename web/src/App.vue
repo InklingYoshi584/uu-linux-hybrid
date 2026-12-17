@@ -8,6 +8,7 @@ import AccountPage from './AccountPage.vue'
 import CatalogPage from './CatalogPage.vue'
 import ComponentsPanel from './ComponentsPanel.vue'
 import GamePage from './GamePage.vue'
+import SettingsPage from './SettingsPage.vue'
 import DiagnosticsPage from './DiagnosticsPage.vue'
 
 const navigation = [
@@ -173,19 +174,7 @@ async function logout() {
           <GamePage v-else-if="page === 'game' && installed" :key="gameId + '/' + components?.active_id" :id="gameId" :back="catalogHash" @login="openAccount" />
           <DiagnosticsPage v-else-if="page === 'debug'" :revision="revision" />
 
-          <template v-else-if="page === 'settings'">
-            <div class="page-heading"><h1>设置</h1><p>管理网页外观，查看当前服务权限。</p></div>
-            <section class="panel settings">
-              <div class="setting"><div><h2>网页主题</h2><p>主题偏好保存在此浏览器。</p></div>
-                <div class="segment" aria-label="网页主题">
-                  <button v-for="[value, label] in ([['system','跟随系统'], ['light','浅色'], ['dark','深色']] as const)" :key="value"
-                    :aria-pressed="appearance === value" @click="chooseTheme(value)">{{ label }}</button>
-                </div>
-              </div>
-              <div class="setting"><div><h2>网页管理认证</h2><p>与网易账号独立。通过服务配置设定管理密码。</p></div><span class="pill">{{ service?.management_auth ? '已启用' : '本机访问' }}</span></div>
-              <div class="setting"><div><h2>宿主机接入</h2><p>宿主辅助服务参与流量接入和网络回滚。</p></div><span class="pill">{{ hostStatus }}</span></div>
-            </section>
-          </template>
+          <SettingsPage v-else-if="page === 'settings'" :appearance="appearance" @theme="chooseTheme" />
 
           <template v-else-if="page === 'account'">
             <div class="page-heading"><h1>网易账号</h1><p>查看登录状态与本地会话。</p></div>

@@ -17,6 +17,7 @@ COPY packaging/ packaging/
 COPY crates/ crates/
 COPY engine/ engine/
 COPY --from=web /web/dist /web-dist
+ARG UU_BUILD_COMMIT
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     UU_WEB_DIST=/web-dist make build \
@@ -40,7 +41,6 @@ ENV HOME=/var/lib/uu-linux-hybrid \
     XDG_CONFIG_HOME=/etc \
     UU_LISTEN=127.0.0.1:8787 \
     UU_HOST_INGRESS=1 \
-    UU_SMS_LOGIN_DEFAULT=1 \
     UU_COMPONENTS_DIR=/var/lib/uu-linux-hybrid/components \
     UU_CREDENTIAL_BACKEND=file \
     UU_CREDENTIAL_PATH=/var/lib/uu-linux-hybrid/state/account.file.cred \

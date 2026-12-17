@@ -169,10 +169,6 @@ h3 { font-size: 14px; }
 .node-modal { width: min(680px, calc(100vw - 32px)); }
 .node-json { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 52dvh; overflow: auto; padding: 13px; background: #8d8cb41b; border-radius: 8px; }
 .actions { justify-content: flex-end; }
-.settings { padding: 0 20px; }
-.setting { padding: 19px 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.setting + .setting { border-top: 1px solid var(--line); }
-.setting p { margin-top: 3px; color: var(--muted); font-size: 13px; }
 .segment { display: inline-flex; padding: 3px; background: #807bb223; border-radius: 9px; gap: 3px; align-items: center; }
 .segment button { border: 0; color: inherit; padding: 6px 8px; background: transparent; border-radius: 6px; font-size: 13px; white-space: nowrap; }
 .segment button[aria-pressed="true"] { color: #fff; background: #4d48e5; }
@@ -239,9 +235,8 @@ details[open] summary svg { transform: rotate(180deg); }
   .status-card > svg { display: block; }
   .install-panel,.account-panel { align-items: flex-start; flex-wrap: wrap; padding: 15px; }
   .install-panel .n-button { width: 100%; }
-  .catalog-panel,.events-panel,.settings { padding: 12px; }
+  .catalog-panel,.events-panel { padding: 12px; }
   .catalog-search { flex-basis: 100%; }
-  .setting { align-items: flex-start; flex-direction: column; }
   .heading-actions { flex-wrap: wrap; }
   .event summary { flex-wrap: wrap; }
   .event time { margin-left: 0; }

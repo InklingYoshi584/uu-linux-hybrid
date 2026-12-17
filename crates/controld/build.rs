@@ -1,6 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    build_info();
     let directory = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     build_web(&directory);
     for name in ["compat", "https"] {
@@ -69,4 +70,56 @@ fn compile(directory: &std::path::Path, name: &str) {
         .status()
         .expect("i686-w64-mingw32-gcc is required");
     assert!(status.success(), "could not compile the x86 Windows loader");
+}
+
+fn build_info() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-env-changed=UU_BUILD_COMMIT");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let timestamp = env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        });
+    println!("cargo:rustc-env=UU_BUILD_TIMESTAMP={timestamp}");
+    println!(
+        "cargo:rustc-env=UU_BUILD_TARGET={}",
+        env::var("TARGET").unwrap()
+    );
+
+    let commit = env::var("UU_BUILD_COMMIT").ok().or_else(|| {
+        let git = |args: &[&str]| {
+            let output = Command::new("git").args(args).output().ok()?;
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        };
+        if !std::path::Path::new("../../.git").exists() {
+            return None;
+        }
+        for name in ["HEAD", "packed-refs"]
+            .into_iter()
+            .map(String::from)
+            .chain(git(&["symbolic-ref", "-q", "HEAD"]))
+        {
+            if let Some(path) = git(&["rev-parse", "--git-path", &name])
+                && std::path::Path::new(&path).exists()
+            {
+                println!("cargo:rerun-if-changed={path}");
+            }
+        }
+        git(&["rev-parse", "--verify", "HEAD"])
+    });
+    if let Some(hash) =
+        commit.filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        println!("cargo:rustc-env=UU_VERIFIED_COMMIT={hash}");
+    }
 }

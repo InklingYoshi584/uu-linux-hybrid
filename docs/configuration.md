@@ -4,10 +4,15 @@
 
 默认读取 `$XDG_CONFIG_HOME/uu-linux-hybrid/config.toml`，未设置 XDG 配置目录时使用 `~/.config`。用 `UU_CONFIG` 指定其他文件。环境变量覆盖 TOML，表中路径在 XDG 变量未设置时使用 Linux 用户目录默认值。TOML 中的数据相对路径以配置文件所在目录为基准，环境变量的相对路径以启动目录为基准。Wine 命令名可通过 PATH 查找。
 
+默认在本机开放手机号登录、会话恢复、加速和组件更新。非回环监听或开启局域网测试模式时，这些功能均不可用。远程管理建议通过 SSH 转发访问本机控制页。
+
+网页「设置」显示当前服务实际使用的配置。修改 TOML 后重启服务，修改 Compose 环境变量后重建容器。网页主题保存在浏览器中，可立即切换。「流量接入策略」展示启动配置，当前能否接入请看「诊断」。
+
+「关于」中的提交号和构建时间属于本项目控制端，网易组件版本请在「客户端组件」查看。反馈问题时可点「复制构建信息」，其中不包含本机目录和账号信息。
+
 | TOML 项 | 环境变量 | 默认 |
 | --- | --- | --- |
-| `listen` | `UU_LISTEN`，`UU_LOCAL_PORT` 可覆盖端口 | `127.0.0.1:8787` |
-| `sms_login` | `UU_SMS_LOGIN`，取值 `0` 或 `1` | 直接运行二进制时默认关闭，随附的 systemd 用户服务和容器默认开启。仅限回环监听 |
+| `listen` | `UU_LISTEN` | `127.0.0.1:8787` |
 | `components_dir` | `UU_COMPONENTS_DIR` | `$XDG_DATA_HOME/uu-linux-hybrid/components` |
 | `wine_runtime_dir` | `UU_WINE_RUNTIME_DIR` | `$XDG_DATA_HOME/uu-linux-hybrid/wine`，各引擎的运行 prefix 位于其下 |
 | `cache_dir` | `UU_CACHE_DIR` | `$XDG_CACHE_HOME/uu-linux-hybrid` |
@@ -18,7 +23,7 @@
 | `credential_backend` | `UU_CREDENTIAL_BACKEND` | `systemd`，也可用 `file` 或 `disabled` |
 | `credential_key_path` | `UU_CREDENTIAL_KEY_PATH` | `file` 后端需要独立密钥文件，由运行用户持有且仅该用户可访问。可用 `(umask 077; set -C; openssl rand 32 > /path/to/key)` 生成 |
 | `web_password_file` | `UU_WEB_PASSWORD_FILE` | 常规回环监听可选，非回环监听或局域网测试模式必填。文件由运行用户持有且仅该用户可访问 |
-| 仅环境变量 | `UU_LAN_TEST` | 默认关闭。设为 `1` 仅用于局域网测试，默认监听 `0.0.0.0:8787`。即使显式绑定回环地址，仍要求网页密码，并禁用短信登录和网页组件更新 |
+| 仅环境变量 | `UU_LAN_TEST` | 默认关闭。设为 `1` 仅用于局域网测试，默认监听 `0.0.0.0:8787`。即使显式绑定回环地址，仍要求网页密码，并禁用账号、加速和网页组件更新接口 |
 | 仅环境变量 | `UU_HOST_INGRESS` | 原生自动检测，`1` 要求宿主接入，`0` 仅使用隔离网络。容器默认 `1` |
 | 仅环境变量 | `UU_HOST_GID` | 直连宿主服务的容器指定宿主授权组 GID。原生默认按 `uu-linux-hybrid` 组名查询 |
 | `host_relay_socket` | `UU_HOST_RELAY_SOCKET` | 可选。rootless Podman 使用普通用户的 systemd 中继套接字 |

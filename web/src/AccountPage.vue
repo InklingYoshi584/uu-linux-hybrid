@@ -67,7 +67,7 @@ onUnmounted(() => clearTimeout(cooldown))
       <button type="button" :aria-pressed="wechat" :disabled="Boolean(pending)" @click="wechat = true">微信扫码</button>
     </div>
     <p v-if="wechat" class="muted">暂不支持微信扫码登录。</p>
-    <p v-else-if="!service?.account_enabled">当前服务未开启手机号登录。</p>
+    <p v-else-if="service && !service.account_enabled">局域网模式下无法登录。请关闭局域网测试并将监听地址设为 127.0.0.1。</p>
     <template v-else>
       <div class="login-agreement">
         <input id="uu-agreement" v-model="agreed" type="checkbox" :disabled="pending === 'send' || pending === 'login'" aria-labelledby="agreement-label agreement-link" />

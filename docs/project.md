@@ -25,7 +25,7 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 
 | 入口 | 职责 |
 | --- | --- |
-| `src/web.rs`、`web/` | 网页 API、概览、游戏详情与调试界面 |
+| `src/web.rs`、`web/` | 网页 API、概览、游戏详情、诊断与设置。只读 `GET /api/settings` 显式选取公开配置和构建信息 |
 | `src/account.rs`、`src/account/`、`src/credentials.rs`、`src/control.rs`、`src/control/` | 登录、凭据持久化、控制连接与节点协商 |
 | `src/config.rs`、`src/components.rs`、`src/components/` | 配置、官方组件下载、自检与版本启用 |
 | `src/catalog.rs`、`src/acceleration.rs` | 游戏目录、区服、节点配置与排序 |

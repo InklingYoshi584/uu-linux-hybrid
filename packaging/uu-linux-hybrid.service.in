@@ -4,7 +4,6 @@ Description=uu-linux-hybrid control service
 [Service]
 Type=exec
 ExecStart="@PREFIX@/bin/uu-linux-hybrid-controld"
-Environment=UU_SMS_LOGIN_DEFAULT=1
 TimeoutStopSec=30s
 
 [Install]

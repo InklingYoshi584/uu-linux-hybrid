@@ -3,7 +3,7 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { NButton, NInput, NSelect } from 'naive-ui'
 import { Activity as Trace, ChevronDown, RefreshCw } from 'lucide-vue-next'
 import { api, message } from './api'
-import { activity, installed, service } from './state'
+import { activity, hostStatus, installed, service } from './state'
 
 type Step = { name: string; outcome: string; detail: string; elapsed_ms?: number; count?: number }
 type Check = Step & { key: string; steps: Step[] }
@@ -72,7 +72,7 @@ onUnmounted(() => request?.abort())
 </script>
 
 <template>
-  <div class="page-heading heading-actions"><div><h1>诊断</h1><p>查看组件、宿主接入和最近操作的检测结果。</p></div>
+  <div class="page-heading heading-actions"><div><h1>诊断</h1><p>流量接入 · {{ activity?.host_connected ? '宿主机已接入' : hostStatus }}</p></div>
     <NButton type="primary" :loading="action === 'probe' || offlineBusy" :disabled="busy" @click="run('probe')"><template #icon><Trace :size="17" /></template>运行离线自检</NButton>
   </div>
   <p v-if="error" class="notice error" role="alert">{{ error }}</p>

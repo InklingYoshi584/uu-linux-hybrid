@@ -95,10 +95,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             |item| format!("构建 {}", item.build),
         ),
     ));
-    let environment_ready = diagnostics::environment(
-        &startup,
-        component.as_ref().map(|item| item.directory.as_path()),
-    );
+    let environment_ready = diagnostics::environment(&startup);
     drop(component);
     startup.check(
         "host_authorization",
@@ -108,18 +105,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     );
     let catalog_valid = catalog_result.outcome != Outcome::Failed;
     startup.check("catalog", Instant::now(), catalog_result, vec![]);
-    startup.check(
-        "steam_accelerated",
-        Instant::now(),
-        Step::new(
-            "Steam 社区加速链路",
-            Outcome::Skipped,
-            "网页当前没有可复用的 Steam 社区会话。",
-        ),
-        vec![],
-    );
     let catalog = catalog::routes(components.clone(), journal.clone(), settings, local_access);
-    let engine = std::sync::Arc::new(std::sync::Mutex::new(()));
     let run = engine_run::EngineRun::default();
     let account = if local_access {
         account::routes(components.clone(), run.clone(), journal.clone())
@@ -145,13 +131,12 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         settings,
         local_access,
         run.clone(),
-        engine.clone(),
     ))
     .merge(diagnostics::routes(
         components.clone(),
         journal.clone(),
         local_access,
-        engine,
+        run.clone(),
     ))
     .merge(components::routes(
         components.clone(),

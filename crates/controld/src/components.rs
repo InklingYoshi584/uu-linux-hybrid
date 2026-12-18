@@ -88,6 +88,7 @@ pub struct Components {
     override_dir: Option<PathBuf>,
     override_build: Option<i32>,
     selected: Arc<Mutex<Option<Arc<Component>>>>,
+    pub(crate) engine_gate: Arc<Mutex<()>>,
     update: Arc<Mutex<Update>>,
     shutting_down: Arc<AtomicBool>,
 }
@@ -151,6 +152,7 @@ impl Components {
             override_dir: settings.engine_dir.clone(),
             override_build: settings.engine_build,
             selected: Default::default(),
+            engine_gate: Default::default(),
             update: Default::default(),
             shutting_down: Default::default(),
         })
@@ -244,12 +246,6 @@ impl Components {
     fn refresh_checks(&self, op: &Operation) {
         let started = Instant::now();
         let current = self.current();
-        let source = current
-            .as_ref()
-            .ok()
-            .and_then(|c| c.as_ref())
-            .map(|c| c.directory.as_path());
-        crate::diagnostics::environment(op, source);
         op.check("catalog", started, catalog_check(&current), vec![]);
     }
 
@@ -625,10 +621,17 @@ async fn update(
                 UpdateMode::Check => "检查官方组件更新",
                 UpdateMode::Repair => "重新下载官方组件",
             };
+            let _guard = worker.engine_gate.try_lock().map_err(|_| {
+                (
+                    StatusCode::CONFLICT,
+                    "正在自检或重置 Wine，请稍后更新。".to_owned(),
+                )
+            })?;
             let op = journal.begin("网页", "组件", action);
             let result = worker.official_update(mode, &op);
 
             if result.as_ref().is_ok_and(|result| result.changed) {
+                journal.invalidate_engine();
                 worker.refresh_checks(&op);
             }
             match &result {
@@ -981,7 +984,7 @@ fn reclaim(parent: &Path, prefixes: &[&str]) -> io::Result<()> {
 pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
-    fn new(parent: &Path, name: &str) -> io::Result<Self> {
+    pub(crate) fn new(parent: &Path, name: &str) -> io::Result<Self> {
         let parent = trusted_dir(parent)?;
         let path = parent.join(format!(".{name}-{}", random_suffix()?));
         DirBuilder::new().mode(0o700).create(&path)?;
@@ -1016,6 +1019,7 @@ mod tests {
             override_dir: None,
             override_build: None,
             selected: Default::default(),
+            engine_gate: Default::default(),
             update: Default::default(),
             shutting_down: Default::default(),
         }

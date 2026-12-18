@@ -171,12 +171,12 @@ h3 { font-size: 14px; }
 .login-agreement input { width: 16px; height: 16px; margin: 2px 0; flex: none; }
 .login-agreement a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
 .heading-actions { justify-content: space-between; }
-.diagnostics-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; }
-.check-card { padding: 16px; }
-.check-card > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
-.check-card h2 { font-size: 14px; }
-.check-card > :not(:first-child) { margin-top: 9px; }
-.check-card p,.event p,.steps small { overflow-wrap: anywhere; }
+.diag-row { display:grid; align-items:center; gap:12px; width:100%; padding:13px 0; color:var(--ink); background:none; border:0; font:inherit; font-size:13px; text-align:left; cursor:pointer; }
+.diag-row:hover strong { color:var(--accent); }
+.diag-row[aria-expanded=true] svg { transform:rotate(180deg); }
+.diag-row .pill { justify-self:start; }
+.elapsed { color:var(--muted); text-align:right; font-variant-numeric:tabular-nums; }
+.diag-body { padding: 4px 12px 14px; overflow-wrap:anywhere; font-size:13px; }
 details summary { list-style: none; display: flex; align-items: center; gap: 6px; color: var(--ink); font-size: 13px; }
 details summary::-webkit-details-marker { display: none; }
 details[open] summary svg { transform: rotate(180deg); }
@@ -187,15 +187,10 @@ details[open] summary svg { transform: rotate(180deg); }
 .steps li .passed { color: var(--positive); }
 .events-panel { margin-top: 17px; }
 .event-filters { margin-bottom: 10px; }
-.event-filters .n-select { width: 152px; }
-.event { border-top: 1px solid var(--line); padding: 10px 0; }
-.event summary { gap: 10px; }
-.event time { color: var(--muted); margin-left: auto; }
-.event p { margin-top: 8px; }
+.event { border-top: 1px solid var(--line); }
 .mobile-toggle,.menu-scrim { display: none; }
 @media(max-width: 1060px) {
   .shell { grid-template-columns: 194px minmax(0,1fr); }
-  .diagnostics-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
 @media(max-width: 780px) {
   .shell { display: block; }
@@ -216,15 +211,12 @@ details[open] summary svg { transform: rotate(180deg); }
   .hero { min-height: 230px; }
   .hero-content { max-width: 88%; }
   .hero-graphic { opacity: .23; }
-  .game-grid,.diagnostics-grid { grid-template-columns: 1fr; }
+  .game-grid { grid-template-columns: 1fr; }
   .install-panel { align-items: flex-start; flex-wrap: wrap; padding: 15px; }
   .install-panel .n-button { width: 100%; }
   .catalog-panel,.events-panel { padding: 12px; }
   .catalog-search { flex-basis: 100%; }
   .heading-actions { flex-wrap: wrap; }
-  .event summary { flex-wrap: wrap; }
-  .event time { margin-left: 0; }
-  .event summary > svg { margin-left: auto; }
 }
 
 .install-panel { flex-wrap: wrap; }

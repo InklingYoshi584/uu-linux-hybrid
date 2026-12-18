@@ -11,12 +11,7 @@ use axum::{
     http::StatusCode,
     routing::{delete, get},
 };
-use std::{
-    fs, io,
-    os::unix::fs::MetadataExt,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 
 type Error = (StatusCode, String);
 
@@ -44,11 +39,10 @@ pub fn routes(
     settings: &'static Config,
     writable: bool,
     run: EngineRun,
-    engine: Arc<Mutex<()>>,
 ) -> Router {
     let root = &settings.cache_dir;
     let events = journal.clone();
-    let diagnostics = engine.clone();
+    let diagnostics = store.engine_gate.clone();
     Router::new()
         .route("/api/cache", get(move || async move {
             tokio::task::spawn_blocking(move || {
@@ -66,12 +60,14 @@ pub fn routes(
             clean(writable, journal, "清理游戏图片", move || images::clear(&root.join("images"))).await
         }))
         .route("/api/cache/wine", delete(move || async move {
+            let history = events.clone();
             clean(writable, events, "重置 Wine 环境", move || {
                 let _start = run.try_start().ok_or_else(|| io::Error::other("正在启动加速或管理组件。"))?;
                 if run.activity().is_some() { return Err(io::Error::other("请先停止当前加速会话。")); }
-                let _engine = engine.try_lock().map_err(|_| io::Error::other("正在自检，请稍后重试。"))?;
+                let _engine = store.engine_gate.try_lock().map_err(|_| io::Error::other("正在自检或更新组件，请稍后重试。"))?;
                 store.while_idle(|| {
                     let cache = trusted_dir(root)?;
+                    history.invalidate_engine();
                     wine::reset_cache(&cache.join("wine"))
                 })
             }).await

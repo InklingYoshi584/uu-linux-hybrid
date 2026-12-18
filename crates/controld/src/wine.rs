@@ -312,10 +312,6 @@ impl Client {
         stop_server(&self.root.join("prefix"))
     }
 
-    pub fn source(&self) -> &Path {
-        &self.source
-    }
-
     pub fn probe_engine(&self, engine: Engine) -> Probe {
         self.probe(engine, None)
     }

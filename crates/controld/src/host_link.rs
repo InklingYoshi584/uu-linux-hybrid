@@ -546,6 +546,30 @@ pub fn check_authorization() -> io::Result<bool> {
     Ok(authorized_endpoint()?.is_some())
 }
 
+pub fn probe_host() -> io::Result<bool> {
+    let Some(endpoint) = authorized_endpoint()? else {
+        return Ok(false);
+    };
+    let stream = std::os::unix::net::UnixStream::connect(endpoint.path)?;
+    ping(stream, endpoint.peer)?;
+    Ok(true)
+}
+
+fn ping(mut stream: std::os::unix::net::UnixStream, uid: u32) -> io::Result<()> {
+    if peer_uid(stream.as_raw_fd())? != uid {
+        return Err(io::Error::other("宿主机辅助服务身份无效"));
+    }
+    let timeout = Some(Duration::from_secs(3));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    stream.write_all(b"ping\n")?;
+    let mut reply = [0; 5];
+    if stream.read_exact(&mut reply).is_err() || &reply != b"pong\n" {
+        return Err(io::Error::other("hostd 未正确响应，请检查服务状态和版本。"));
+    }
+    Ok(())
+}
+
 pub struct HostHelper {
     child: Option<Child>,
     input: Option<Box<dyn Write + Send>>,
@@ -740,6 +764,25 @@ mod endpoint_tests {
             endpoint.available(false).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn diagnostic_ping_does_not_send_a_worker_pid() {
+        use std::os::unix::net::UnixStream;
+        for reply in [b"pong\n", b"oops\n"] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            let thread = thread::spawn(move || {
+                let mut request = [0; 5];
+                server.read_exact(&mut request).unwrap();
+                assert_eq!(&request, b"ping\n");
+                server.write_all(reply).unwrap();
+            });
+            assert_eq!(
+                ping(client, unsafe { libc::geteuid() }).is_ok(),
+                reply == b"pong\n"
+            );
+            thread.join().unwrap();
+        }
     }
 
     #[test]

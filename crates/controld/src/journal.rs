@@ -126,6 +126,14 @@ impl Journal {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
+    pub fn invalidate_engine(&self) {
+        self.0
+            .lock()
+            .unwrap()
+            .checks
+            .retain(|key, _| !matches!(*key, "tun2proxy" | "localproxy" | "route_bridge"));
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let history = self.0.lock().unwrap();
         Snapshot {
@@ -337,6 +345,26 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_reset_keeps_unrelated_checks_and_history() {
+        let journal = Journal::default();
+        let op = journal.begin("网页", "自检", "离线自检");
+        for key in ["tun2proxy", "route_bridge", "environment"] {
+            op.check(
+                key,
+                Instant::now(),
+                Step::new(key, Outcome::Passed, "ok"),
+                vec![],
+            );
+        }
+        op.finish(Outcome::Passed, "ok");
+        journal.invalidate_engine();
+        let snapshot = journal.snapshot();
+        assert_eq!(snapshot.checks.len(), 1);
+        assert_eq!(snapshot.checks[0].key, "environment");
+        assert_eq!(snapshot.operations[0].steps.len(), 3);
+    }
 
     #[test]
     fn a_passing_recheck_preserves_the_previous_failure() {

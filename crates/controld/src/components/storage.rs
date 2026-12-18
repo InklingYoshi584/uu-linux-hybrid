@@ -479,7 +479,11 @@ async fn change(
     tokio::task::spawn_blocking(move || {
         let _guard = start;
         let op = journal.begin("网页", "组件", label);
+        let previous = store.active_version().ok();
         let result = store.with_update_lock(|| store.apply(action));
+        if previous != store.active_version().ok() {
+            journal.invalidate_engine();
+        }
         {
             let mut state = lock(&store.update);
             state.local_task = None;

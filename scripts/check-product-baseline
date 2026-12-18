@@ -15,7 +15,7 @@ import time
 
 
 def request(port, path, expected=200, *, method="GET", api_header=True, extra_headers=None):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=20 if path == "/api/probe" else 2)
     headers = {"x-uu-linux-hybrid": "1"} if api_header else {}
     headers.update(extra_headers or {})
     try:
@@ -153,6 +153,15 @@ def check(binary, root, *, broken=False, updating=False, lan=False):
             account = request(port, "/api/account/status")
             assert not account["authenticated"] and not account["restoring"], account
             assert request(port, "/api/acceleration") is None
+            if not updating:
+                request(port, "/api/probe", 204, method="POST")
+                checks = {row["key"]: row for row in request(port, "/api/diagnostics")["checks"]}
+                assert checks["storage"]["outcome"] == "passed", checks["storage"]
+                assert checks["catalog"]["outcome"] == ("failed" if broken else "skipped")
+                for name in ("host_authorization", "credential", "tun2proxy"):
+                    assert checks[name]["outcome"] == "skipped", checks[name]
+                request(port, "/api/cache/wine", 204, method="DELETE")
+                assert "tun2proxy" not in {row["key"] for row in request(port, "/api/diagnostics")["checks"]}
             # Axum may answer before polling the graceful-shutdown future.
             # Wait for SIGTERM to be registered before sending it.
             deadline = time.monotonic() + 2
@@ -176,6 +185,7 @@ def check(binary, root, *, broken=False, updating=False, lan=False):
                 if not marker.exists():
                     response = update.getresponse()
                     raise RuntimeError(f"Update returned HTTP {response.status}: {response.read().decode()}")
+                request(port, "/api/probe", 409, method="POST")
                 request(port, "/api/cache/wine", 409, method="DELETE")
                 assert not list(cache.glob("*/.release-*"))
                 assert list((root / "install").glob("*/.release-*"))

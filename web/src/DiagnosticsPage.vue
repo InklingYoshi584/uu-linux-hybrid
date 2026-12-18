@@ -1,62 +1,82 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { NButton, NInput, NSelect } from 'naive-ui'
-import { Activity as Trace, ChevronDown, RefreshCw } from 'lucide-vue-next'
+import { NButton, NInput } from 'naive-ui'
+import { ChevronDown } from 'lucide-vue-next'
 import { api, message } from './api'
-import { activity, hostStatus, installed, service } from './state'
+import { account, activity, componentBusy, components, hostStatus, installed, service, sessionBusy } from './state'
+import { duration, formatRecord, labels, time, type Check, type OperationRecord } from './diagnostics'
+import OperationLog from './OperationLog.vue'
 
-type Step = { name: string; outcome: string; detail: string; elapsed_ms?: number; count?: number }
-type Check = Step & { key: string; steps: Step[] }
-type OperationRecord = { id: number; timestamp: number; category: string; name: string; outcome: string; summary: string; steps: Step[] }
 type Snapshot = { checks: Check[]; operations: OperationRecord[] }
 const props = defineProps<{ revision: number }>()
 const data = ref<Snapshot>({ checks: [], operations: [] })
 const error = ref('')
 const action = ref('')
-const offlineBusy = computed(() => data.value.operations.some(row => row.name === '离线自检' && row.outcome === 'running'))
-const busy = computed(() => Boolean(action.value) || offlineBusy.value)
-const outcome = ref('')
-const category = ref('')
 const domain = ref('')
-const outcomeOptions = [
-  { value: '', label: '全部结果' }, { value: 'failed', label: '失败' },
-  { value: 'passed', label: '通过' }, { value: 'running', label: '运行中' }, { value: 'skipped', label: '已跳过' },
+const offlineBusy = computed(() => data.value.operations.some(row => row.name === '离线自检' && row.outcome === 'running'))
+const busy = computed(() => Boolean(action.value) || offlineBusy.value || service.value?.stopping)
+const engineBusy = computed(() => busy.value || sessionBusy.value || componentBusy.value)
+const groups = [
+  ['environment', '系统环境'], ['storage', '数据目录'], ['catalog', '客户端组件'],
+  ['credential', '账号与凭据'], ['host_authorization', 'hostd'], ['tun', 'TUN'],
+  ['tun2proxy', 'Tun2Proxy'], ['route_bridge', '路由桥接'],
 ]
-const labels: Record<string, string> = Object.fromEntries(outcomeOptions.map(({value,label}) => [value,label]))
-const actions: Record<string, [string, string]> = {
-  tun2proxy: ['probe/tun2proxy', '检测路由引擎'],
-  route_bridge: ['diagnostics/route-bridge', '检测路由桥接'], steam_direct: ['diagnostics/steam-community', '检测直连'],
-  steam_accelerated: ['diagnostics/steam-accelerated', '检测当前会话'],
+const login = computed(() => account.value?.restoring ? '恢复中' : account.value?.authenticated ? '已登录'
+  : account.value ? '未登录' : '账号不可用')
+const checks = computed(() => groups.map(([key, name]): Check => {
+  let check = data.value.checks.find(item => item.key === key)
+  if (key === 'credential') {
+    const session = data.value.checks.find(item => item.key === 'account')
+    if (session && (!check || (session.checked_at ?? 0) > (check.checked_at ?? 0))) check = session
+  }
+  const row = check ? { ...check, name } : { key, name, outcome: 'unchecked', detail: '', steps: [] }
+  if (key === 'credential') row.detail = [login.value, row.detail].filter(Boolean).join(' · ')
+  if (!installed.value && ['tun2proxy','route_bridge'].includes(key)) {
+    return { key, name, outcome: 'skipped', detail: '请先启用客户端组件', steps: [] }
+  }
+  return row
+}))
+const tools = [
+  ['steam_direct','Steam 社区直连','diagnostics/steam-community'],
+  ['steam_accelerated','Steam 社区加速链路','diagnostics/steam-accelerated'],
+  ['route_check','当前会话域名检测','diagnostics/route-check'],
+]
+const tested = ref('')
+watch(() => activity.value?.id, () => { tested.value = '' })
+const feedback = ref('')
+let timer: number
+async function copy(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    feedback.value = '已复制，已省略自由文本和个人信息'
+  } catch { feedback.value = '无法访问剪贴板，请检查浏览器权限或使用 localhost' }
+  clearTimeout(timer)
+  timer = window.setTimeout(() => { feedback.value = '' }, 3000)
 }
-const checksList = [
-  ['environment', '本机环境与组件'], ['catalog', '本地游戏目录'],
-  ['account', '登录会话'], ['credential', '本地加密会话'], ['tun', '隔离 TUN'], ['host_authorization', '宿主机透明接入授权'],
-  ['tun2proxy', '路由引擎 · Tun2Proxy'], ['acceleration', '加速控制'],
-  ['route_bridge', '隔离路由桥接'], ['steam_direct', 'Steam 社区直连'], ['steam_accelerated', 'Steam 社区加速链路'], ['route_check', '当前会话域名检测'],
-]
-const componentIndependent = ['environment', 'catalog', 'account', 'credential', 'tun', 'host_authorization', 'steam_direct']
-const sessionChecks = ['acceleration', 'route_check', 'steam_accelerated']
-const checks = computed(() => checksList.filter(([key]) => installed.value ||
-  componentIndependent.includes(key) || (activity.value && sessionChecks.includes(key))).map(([key, name]) =>
-  data.value.checks.find(check => check.key === key) || { key, name, outcome: 'unchecked', detail: '', steps: [] }
-))
-const categories = computed(() => [{ value: '', label: '全部操作' }, ...[...new Set(data.value.operations.map(row => row.category))].map(value => ({ value, label: value }))])
-const records = computed(() => data.value.operations.filter(row =>
-  (!category.value || row.category === category.value) &&
-  (!outcome.value || row.outcome === outcome.value || row.steps.some(step => step.outcome === outcome.value))))
-const time = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium', hour12: false })
+const buildInfo = ref<{commit: string | null; target: string}>()
+void api<{ build: typeof buildInfo.value }>('settings').then(settings => { buildInfo.value = settings.build }).catch(() => {})
+async function copyChecks() {
+  const build = buildInfo.value
+  await copy(['uu-linux-hybrid', build?.commit, build?.target,
+    '组件 ' + (components.value?.build ?? '未启用'), login.value, ...checks.value.map(formatRecord)].filter(Boolean).join('\n'))
+}
+onUnmounted(() => clearTimeout(timer))
 let request: AbortController | undefined
 async function read() {
   request?.abort()
   const task = new AbortController()
   request = task
-  try { data.value = await api<Snapshot>('diagnostics', undefined, { signal: task.signal }) }
+  try {
+    const snapshot = await api<Snapshot>('diagnostics', undefined, { signal: task.signal })
+    if (!task.signal.aborted) data.value = snapshot
+  }
   catch (e) { if (!task.signal.aborted) error.value = message(e) }
   finally { if (request === task) request = undefined }
 }
 async function run(endpoint: string, body = {}) {
-  if (busy.value || service.value?.stopping) return
+  if (busy.value) return
   action.value = endpoint
+  tested.value = tools.find(tool => tool[2] === endpoint)?.[0] ?? ''
   error.value = ''
   const timeoutMs = endpoint === 'probe' ? 120_000 : endpoint.startsWith('probe/') ? 60_000 : undefined
   try { await api(endpoint, body, { timeoutMs }) } catch (e) { error.value = message(e) }
@@ -72,36 +92,71 @@ onUnmounted(() => request?.abort())
 </script>
 
 <template>
-  <div class="page-heading heading-actions"><div><h1>诊断</h1><p>流量接入 · {{ activity?.host_connected ? '宿主机已接入' : hostStatus }}</p></div>
-    <NButton type="primary" :loading="action === 'probe' || offlineBusy" :disabled="busy" @click="run('probe')"><template #icon><Trace :size="17" /></template>运行离线自检</NButton>
-  </div>
-  <p v-if="error" class="notice error" role="alert">{{ error }}</p>
-  <section class="diagnostics-grid" aria-label="检测项目">
-    <article v-for="check in checks" :key="check.key" class="panel check-card">
-      <header><h2>{{ check.name }}</h2><span class="pill" :class="check.outcome">{{ labels[check.outcome] || '未检测' }}</span></header>
-      <p v-if="check.detail" class="muted">{{ check.detail }}</p>
-      <details v-if="check.steps.length"><summary>检测步骤 <ChevronDown :size="15" /></summary>
-        <ul class="steps"><li v-for="(step,index) in check.steps" :key="index"><strong>{{ step.name }}</strong> <span :class="step.outcome">{{ labels[step.outcome] }}</span><small>{{ step.detail }}</small></li></ul>
-      </details>
-      <NButton v-if="actions[check.key]" size="small" :loading="action === actions[check.key][0]"
-        :disabled="!!action || (check.key === 'steam_accelerated' && !activity?.ready)" @click="run(actions[check.key][0])">{{ actions[check.key][1] }}</NButton>
-      <form v-if="check.key === 'route_check'" class="code-row" @submit.prevent="run('diagnostics/route-check', { host: domain })">
-        <NInput v-model:value="domain" placeholder="steamcommunity.com" :maxlength="253" :input-props="{ 'aria-label': '检测域名' }" />
-        <NButton size="small" attr-type="submit" :disabled="!activity?.ready || !domain.trim() || busy">检测域名</NButton>
-      </form>
-    </article>
-  </section>
-  <section class="panel events-panel">
-    <header class="list-heading"><h2>最近操作</h2><NButton text @click="read"><template #icon><RefreshCw :size="16" /></template>刷新</NButton></header>
-    <div class="filter-bar event-filters">
-      <NSelect v-model:value="category" :options="categories" aria-label="操作类型" />
-      <NSelect v-model:value="outcome" :options="outcomeOptions" aria-label="检测结果" />
+  <div class="page-heading heading-actions">
+    <div><h1>诊断</h1><p>流量接入 · {{ activity?.host_connected ? '宿主机已接入' : hostStatus }}</p></div>
+    <div class="actions">
+      <NButton @click="copyChecks">复制诊断信息</NButton>
+      <NButton type="primary" :loading="action === 'probe' || offlineBusy" :disabled="engineBusy" @click="run('probe')">运行离线自检</NButton>
     </div>
-    <details v-for="record in records" :key="record.id" class="event">
-      <summary><span class="pill" :class="record.outcome">{{ labels[record.outcome] }}</span><strong>{{ record.name }}</strong><time>{{ time.format(record.timestamp) }}</time><ChevronDown :size="16" /></summary>
-      <p v-if="record.summary" class="muted">{{ record.summary }}</p>
-      <ul class="steps"><li v-for="(step,index) in record.steps" :key="index"><strong>{{ step.name }}</strong> <span :class="step.outcome">{{ labels[step.outcome] }}</span><small>{{ step.detail }}</small></li></ul>
+  </div>
+  <p v-if="feedback" class="copy-result panel" role="status">{{ feedback }}</p>
+  <p v-if="error" class="notice error" role="alert">{{ error }}</p>
+  <p v-if="sessionBusy || componentBusy" class="muted">请在加速或组件操作结束后运行离线自检。</p>
+  <section class="panel checks" aria-label="检测项目">
+    <details v-for="row in checks" :key="row.key">
+      <summary class="diag-row">
+        <strong>{{ row.name }}</strong><span class="pill" :class="row.outcome">{{ labels[row.outcome] }}</span>
+        <span class="muted">{{ row.detail || (row.key === 'route_bridge' ? '单独检测本地 HTTP 和 UDP 收发' : '运行离线自检后查看结果') }}</span>
+        <span class="elapsed">{{ duration(row.elapsed_ms) }}</span><ChevronDown :size="15" />
+      </summary>
+      <div class="diag-body">
+        <time v-if="row.checked_at" class="muted">上次检查 {{ time.format(row.checked_at) }}</time>
+        <ul v-if="row.steps.length" class="steps">
+          <li v-for="(step,index) in row.steps" :key="index">
+            <span :class="step.outcome">{{ labels[step.outcome] }}</span> · {{ step.name }} <small>{{ step.detail }}</small>
+          </li>
+        </ul>
+        <NButton v-if="row.key === 'route_bridge'" size="small" :disabled="engineBusy || !installed"
+          :loading="action === 'diagnostics/route-bridge'" @click="run('diagnostics/route-bridge')">检测路由桥接</NButton>
+        <NButton v-else-if="row.key === 'tun2proxy'" size="small" :disabled="engineBusy || !installed"
+          :loading="action === 'probe/tun2proxy'" @click="run('probe/tun2proxy')">检测路由引擎</NButton>
+        <span v-else-if="!row.checked_at && !row.steps.length">尚无检测记录。</span>
+      </div>
     </details>
-    <p v-if="!records.length" class="empty">没有匹配的操作记录。</p>
   </section>
+  <details class="panel tools">
+    <summary><strong>网络测试</strong><ChevronDown :size="15" /></summary>
+    <form v-for="[key,title,endpoint] in tools" :key="key"
+      @submit.prevent="run(endpoint, key === 'route_check' ? { host:domain.trim() } : {})">
+      <span>{{ title }}</span>
+      <NInput v-if="key === 'route_check'" v-model:value="domain" placeholder="steamcommunity.com"
+        :maxlength="253" :input-props="{ 'aria-label': '检测域名' }" />
+      <NButton size="small" attr-type="submit" :loading="action === endpoint"
+        :disabled="busy || (key === 'steam_direct' ? sessionBusy : !activity?.ready || activity.stopping || (key === 'route_check' && !domain.trim()))">
+        {{ key === 'steam_direct' ? '检测直连' : key === 'route_check' ? '检测域名' : '检测当前会话' }}
+      </NButton>
+      <small v-if="tested === key && !action && !error">{{ data.checks.find(row => row.key === key)?.detail }}</small>
+    </form>
+  </details>
+  <OperationLog :operations="data.operations" @refresh="read" @copy="copy" />
 </template>
+
+<style scoped>
+.checks,.tools { padding:0 18px; }
+.checks details + details,.tools form { border-top:1px solid var(--line); }
+.diag-row { grid-template-columns:126px 70px 1fr 76px 16px; overflow-wrap:anywhere; }
+.diag-body time { display:block; margin-bottom:8px; }
+.tools { margin-top:16px; }
+.tools summary { padding:14px 0; justify-content:space-between; }
+.tools form { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:12px 0; }
+.tools form span { margin-right:auto; }
+.tools .n-input { max-width:240px; }
+.tools small { width:100%; overflow-wrap:anywhere; }
+.copy-result { position:fixed; z-index:20; bottom:24px; left:50%; transform:translateX(-50%); padding:12px; }
+@media(max-width:760px) {
+  .heading-actions { flex-wrap:wrap; }
+  .diag-row { grid-template-columns:1fr auto auto 16px; gap:6px; }
+  .diag-row .muted { grid-row:2; grid-column:1 / -1; }
+  .checks,.tools { padding:0 12px; }
+}
+</style>

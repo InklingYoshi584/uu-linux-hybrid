@@ -111,8 +111,9 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 
 - **远程打不开网页**　在自己的电脑运行 `ssh -N -L 8787:127.0.0.1:8787 用户名@服务器地址`，再访问 [控制页](http://127.0.0.1:8787/)。转发只提供管理访问，加速作用于服务器上的应用。
 - **卸载后 `groups` 找不到组名**　用 `id -G` 查看当前会话的组号，用 `id -G "$(id -un)"` 查看账号现在的组号。如果旧组号只在前者出现，且 `getent group 941` 查不到记录（将 941 换成提示的组号），保存工作并注销所有会话后重新登录即可。无需重新建组。
+- **hostd 未响应**　在「诊断」运行离线自检。启动时只检查套接字权限，手动自检还会请求一次 `ping` 应答。若权限正常但没有应答，检查服务日志，并确认宿主机上的 hostd 与镜像已同步更新。
 - **接入权限异常**　检查 `systemctl status uu-linux-hybrid-hostd.socket` 和 `systemctl --user status uu-linux-hybrid-hostd-relay.socket`。用 `getent group uu-linux-hybrid` 核对成员，用 `id -Gn` 和 `systemd-run --user --quiet --wait --pipe --collect id -Gn` 分别检查终端和用户服务的实际组。新加组后请注销所有会话再登录。启用 linger 时用户管理器可能持续运行，可重启系统。
-- **已加速但浏览器无变化**　先看「诊断」顶部的「流量接入」是否显示「宿主机已接入」。测试 Steam 时，在调试页的「Steam 社区加速链路」点「检测当前会话」。「检测直连」只用于对照。若会话检测通过，再检查浏览器的加密 DNS、缓存和 IPv6 直连。
+- **已加速但浏览器无变化**　先看「诊断」顶部的「流量接入」是否显示「宿主机已接入」。测试 Steam 时，展开「诊断 → 网络测试」，在「Steam 社区加速链路」点「检测当前会话」。停止加速后可用「检测直连」对照。若会话检测通过，再检查浏览器的加密 DNS、缓存和 IPv6 直连。
 - **网易返回 419**　请先在官方客户端核对实名状态。
 - **无法创建网络命名空间**　用 `sudo journalctl -k -g userns_create` 查看内核日志。仅在确认是 AppArmor 拒绝创建用户命名空间时，才考虑在现有 `security_opt` 列表末尾加一行 `- apparmor=unconfined` 并重建容器排查。这会降低容器隔离，排查后删除该行并再次重建。
 

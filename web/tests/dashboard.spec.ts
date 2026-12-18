@@ -654,3 +654,62 @@ test('缓存清理独立确认，活动会话只能清理图片', async ({ page 
   await expect(page.getByText('1.0 GiB')).toBeVisible()
   await expect(page.getByRole('button', { name: '停止加速' })).toBeEnabled()
 })
+
+test('诊断按页展开、筛选和脱敏复制，手机布局无横向溢出', async ({ page, context }) => {
+  await fixture(page)
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  const privateText = 'test.invalid /home/private 192.0.2.1 token=secret'
+  const step = { name: '网络引擎', outcome: 'failed', detail: privateText, elapsed_ms: 24, count: 3 }
+  const operations = Array.from({ length: 45 }, (_, id) => ({
+    id, name: '启动加速', category: '加速', timestamp: Date.now() - id * 1000,
+    summary: '启动返回 30017 ' + privateText, outcome: id === 0 ? 'failed' : 'passed',
+    elapsed_ms: 1700, steps: [step],
+  }))
+  await page.route('**/api/settings', route => route.fulfill({ json: {
+    build: { commit: 'abcdef1', target: 'x86_64-linux' }, listen: privateText,
+  } }))
+  await page.route('**/api/diagnostics', route => route.fulfill({ json: {
+    checks: [
+      { key: 'environment', name: '系统环境', outcome: 'passed', detail: '10 项可用', elapsed_ms: 1, steps: [] },
+      { key: 'host_authorization', name: 'hostd', outcome: 'failed', detail: 'Socket 权限不足', elapsed_ms: 2, steps: [step] },
+    ], operations,
+  } }))
+  await page.goto('/#debug')
+  const rows = page.locator('.event')
+  await expect(rows).toHaveCount(20)
+  await expect(rows.locator('li')).toHaveCount(0)
+  await page.getByText('hostd', { exact: true }).click()
+  await page.getByRole('button', { name: '复制诊断信息' }).click()
+  const clipboard = () => page.evaluate(() => navigator.clipboard.readText())
+  await expect.poll(clipboard).toContain('abcdef1')
+  expect(await clipboard()).not.toMatch(/private|secret|test.invalid|192\.0/)
+  await page.getByRole('button', { name: '复制日志（45）' }).click()
+  await expect.poll(async () => (await clipboard()).split('启动加速').length - 1).toBe(45)
+  await page.locator('.pagination').getByText('3', { exact: true }).click()
+  await expect(rows).toHaveCount(5)
+  await page.getByLabel('操作结果').click()
+  await page.locator('.n-base-select-option').getByText('失败').click()
+  await expect(rows).toHaveCount(1)
+  await expect(page.getByRole('button', { name: '复制日志（1）' })).toBeEnabled()
+  await rows.first().locator('button').click()
+  await expect(rows.locator('li')).toContainText('×3')
+  await page.evaluate(() => navigator.clipboard.writeText(''))
+  await page.getByRole('button', { name: '复制此条' }).click()
+  await expect.poll(clipboard).toContain('30017')
+  expect(await clipboard()).not.toMatch(/private|secret|test.invalid|192\.0/)
+  await page.getByText('网络测试', { exact: true }).click()
+  for (const width of [1280, 375]) {
+    await page.setViewportSize({ width, height: 840 })
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    await page.screenshot({ path: 'test-results/diagnostics-' + width + '.png', fullPage: true })
+  }
+})
+
+test('活动会话禁用引擎自检和直连对照，保留会话检测', async ({ page }) => {
+  await fixture(page, { active: session, account: { ...signedOut, authenticated:true } })
+  await page.goto('/#debug')
+  await expect(page.getByRole('button', { name: '运行离线自检' })).toBeDisabled()
+  await page.getByText('网络测试', { exact: true }).click()
+  await expect(page.getByRole('button', { name: '检测直连' })).toBeDisabled()
+  await expect(page.getByRole('button', { name: '检测当前会话' })).toBeEnabled()
+})

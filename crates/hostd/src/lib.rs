@@ -293,9 +293,11 @@ pub fn helper(in_fixture: bool) -> io::Result<()> {
     }
     request_timeout(5)?;
     let uid = peer_uid(libc::STDIN_FILENO)?;
-    let pid = read_command(&mut io::stdin().lock())?
-        .parse::<u32>()
-        .map_err(io::Error::other)?;
+    let command = read_command(&mut io::stdin().lock())?;
+    if command == "ping" {
+        return writeln!(io::stdout().lock(), "pong");
+    }
+    let pid = command.parse::<u32>().map_err(io::Error::other)?;
     // Wine can take several seconds to initialise while the veth is still inactive.
     request_timeout(60)?;
     let state = if in_fixture {

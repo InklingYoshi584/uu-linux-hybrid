@@ -1,11 +1,4 @@
-use std::{
-    io,
-    os::unix::fs::PermissionsExt,
-    path::Path,
-    process::Command,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::{io, os::unix::fs::PermissionsExt, process::Command, sync::Arc, time::Instant};
 
 use axum::{
     Json, Router,
@@ -13,7 +6,6 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use tokio::sync::{Semaphore, TryAcquireError};
 use uu_linux_hybrid::acceleration::Engine;
 
 use crate::{
@@ -28,17 +20,16 @@ type ApiError = (StatusCode, &'static str);
 #[derive(Clone)]
 struct Diagnostics {
     components: Components,
-    engine: Arc<Mutex<()>>,
     journal: Journal,
-    direct_check: Arc<Semaphore>,
     account_enabled: bool,
+    run: crate::engine_run::EngineRun,
 }
 
 pub fn routes<S: Clone + Send + Sync + 'static>(
     components: Components,
     journal: Journal,
     account_enabled: bool,
-    engine: Arc<Mutex<()>>,
+    run: crate::engine_run::EngineRun,
 ) -> Router<S> {
     Router::new()
         .route("/api/probe", post(probe_all))
@@ -48,10 +39,9 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         .route("/api/diagnostics/route-bridge", post(route_bridge))
         .with_state(Diagnostics {
             components,
-            engine,
             journal,
-            direct_check: Arc::new(Semaphore::new(1)),
             account_enabled,
+            run,
         })
 }
 
@@ -60,6 +50,43 @@ async fn snapshot(State(state): State<Diagnostics>) -> Json<crate::journal::Snap
     let step = catalog_check(&state.components.current());
     state.journal.refresh_check("catalog", step, started);
     Json(state.journal.snapshot())
+}
+
+fn idle(state: &Diagnostics) -> Result<tokio::sync::OwnedMutexGuard<()>, ApiError> {
+    state
+        .run
+        .try_start()
+        .filter(|_| state.run.activity().is_none())
+        .ok_or((StatusCode::CONFLICT, "正在加速或执行其他操作，请稍后重试。"))
+}
+
+fn begin_check<'a>(
+    state: &'a Diagnostics,
+    title: &'static str,
+) -> Result<
+    (
+        tokio::sync::OwnedMutexGuard<()>,
+        std::sync::MutexGuard<'a, ()>,
+        Operation,
+    ),
+    ApiError,
+> {
+    let op = state.journal.begin("网页", "自检", title);
+    let guards = idle(state).and_then(|start| {
+        state
+            .components
+            .engine_gate
+            .try_lock()
+            .map(|engine| (start, engine))
+            .map_err(|_| (StatusCode::CONFLICT, "引擎正忙或正在更新组件，请稍后重试。"))
+    });
+    match guards {
+        Ok((start, engine)) => Ok((start, engine, op)),
+        Err(error) => {
+            op.finish(Outcome::Failed, error.1);
+            Err(error)
+        }
+    }
 }
 
 async fn probe_all(State(state): State<Diagnostics>) -> Result<StatusCode, ApiError> {
@@ -84,27 +111,19 @@ async fn probe(
     check_environment: bool,
 ) -> Result<StatusCode, ApiError> {
     tokio::task::spawn_blocking(move || {
-        let op = state.journal.begin("网页", "自检", "离线自检");
-        let Ok(_busy) = state.engine.try_lock() else {
-            let reason = "网络引擎正忙，请在当前操作结束后重试。";
-            op.finish(Outcome::Failed, reason);
-            return Err((StatusCode::CONFLICT, reason));
-        };
-
-        let client = Client::from_store(&state.components).map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "组件或 Wine 运行目录不可用。",
-            )
-        })?;
-        let installed = state
-            .components
-            .current()
-            .is_ok_and(|current| current.is_some());
+        let (_start, _engine, op) = begin_check(&state, "离线自检")?;
+        let current = state.components.current();
+        let installed = matches!(current, Ok(Some(_)));
         let mut failed = 0;
         let mut skipped = 0;
         if check_environment {
-            failed += usize::from(!environment(&op, installed.then_some(client.source())));
+            failed += usize::from(!environment(&op));
+            let started = Instant::now();
+            let catalog = catalog_check(&current);
+            failed += usize::from(catalog.outcome == Outcome::Failed);
+            skipped += usize::from(catalog.outcome == Outcome::Skipped);
+            op.check("catalog", started, catalog, vec![]);
+            failed += usize::from(!storage(&op));
             let started = Instant::now();
             let result = match tun::diagnose(OfflineCheck::Tun) {
                 Ok(()) => Step::new(
@@ -122,7 +141,15 @@ async fn probe(
             skipped += usize::from(credential.outcome == Outcome::Skipped);
             op.check("credential", started, credential, vec![]);
             let started = Instant::now();
-            let authorization = host_authorization();
+            let authorization = match crate::host_link::probe_host() {
+                Ok(true) => Step::new(
+                    "hostd",
+                    Outcome::Passed,
+                    "Socket 身份检查通过，服务已响应。",
+                ),
+                Ok(false) => Step::new("hostd", Outcome::Skipped, "隔离模式，未接入宿主网络。"),
+                Err(e) => Step::new("hostd", Outcome::Failed, e.to_string()),
+            };
             failed += usize::from(authorization.outcome == Outcome::Failed);
             skipped += usize::from(authorization.outcome == Outcome::Skipped);
             op.check("host_authorization", started, authorization, vec![]);
@@ -139,11 +166,17 @@ async fn probe(
                 );
                 continue;
             }
-            let report = client.probe_engine(engine);
+            let report = match Client::from_store(&state.components) {
+                Ok(client) => client.probe_engine(engine),
+                Err(detail) => Probe {
+                    detail,
+                    ..Probe::default()
+                },
+            };
             failed += usize::from(!report.passed());
             engine_check(&op, started, engine, report);
         }
-        let total = engines.len() + if check_environment { 4 } else { 0 };
+        let total = engines.len() + if check_environment { 6 } else { 0 };
         op.finish(
             outcome(failed == 0),
             format!(
@@ -160,13 +193,8 @@ async fn probe(
 async fn route_bridge(State(state): State<Diagnostics>) -> Result<StatusCode, ApiError> {
     tokio::task::spawn_blocking(move || {
         const TITLE: &str = "隔离路由桥接";
-        let op = state.journal.begin("网页", "自检", TITLE);
+        let (_start, _engine, op) = begin_check(&state, TITLE)?;
         let started = Instant::now();
-        let Ok(_client) = state.engine.try_lock() else {
-            let reason = "网络引擎正忙，请在当前操作结束后重试。";
-            op.finish(Outcome::Failed, reason);
-            return Err((StatusCode::CONFLICT, reason));
-        };
         let result = match tun::diagnose(OfflineCheck::Bridge) {
             Ok(()) => Step::new(
                 TITLE,
@@ -184,8 +212,21 @@ async fn route_bridge(State(state): State<Diagnostics>) -> Result<StatusCode, Ap
 }
 
 pub fn catalog_check(component: &io::Result<Option<Arc<crate::components::Component>>>) -> Step {
-    const NAME: &str = "本地游戏目录";
+    const NAME: &str = "客户端组件";
     match component {
+        Ok(Some(item))
+            if item.catalog.is_some()
+                && crate::components::X86_FILES
+                    .iter()
+                    .copied()
+                    .chain(["cache.data"])
+                    .any(|file| {
+                        !item.directory.join(file).is_file()
+                            || std::fs::File::open(item.directory.join(file)).is_err()
+                    }) =>
+        {
+            Step::new(NAME, Outcome::Failed, "DLL 或游戏目录不可读，请检查组件。")
+        }
         Ok(Some(item)) => match &item.catalog {
             Some(catalog) => Step::new(
                 NAME,
@@ -237,8 +278,8 @@ pub(crate) fn host_authorization() -> Step {
     match crate::host_link::check_authorization() {
         Ok(true) => Step::new(
             NAME,
-            Outcome::Passed,
-            "本地套接字权限检查通过，启动加速时核对对端身份。",
+            Outcome::Skipped,
+            "Socket 权限正常，运行离线自检确认服务响应。",
         ),
         Ok(false) => Step::new(
             NAME,
@@ -249,7 +290,7 @@ pub(crate) fn host_authorization() -> Step {
     }
 }
 
-pub fn environment(op: &Operation, source: Option<&Path>) -> bool {
+pub fn environment(op: &Operation) -> bool {
     let started = Instant::now();
     let mut steps = [
         "unshare",
@@ -278,30 +319,53 @@ pub fn environment(op: &Operation, source: Option<&Path>) -> bool {
             steps.push(Step::new(label, outcome(command_available(&name)), name));
         }
     }
-    if let Some(source) = source {
-        for module in crate::components::X86_FILES
-            .iter()
-            .copied()
-            .chain(["cache.data"])
-        {
-            let (status, detail) =
-                match std::fs::File::open(source.join(module)).and_then(|file| file.metadata()) {
-                    Ok(metadata) if metadata.is_file() => (Outcome::Passed, "文件可读取".into()),
-                    Ok(_) => (Outcome::Failed, "需要普通文件".into()),
-                    Err(error) => (Outcome::Failed, error.to_string()),
-                };
-            steps.push(Step::new(module, status, detail));
+    summarize(op, "environment", "系统环境", started, steps)
+}
+
+fn storage(op: &Operation) -> bool {
+    let started = Instant::now();
+    let mut steps = Vec::new();
+    match crate::config::get() {
+        Ok(config) => {
+            for (label, dir) in [
+                ("组件目录", &config.components_dir),
+                ("状态目录", &config.state_dir),
+                ("缓存目录", &config.cache_dir),
+                ("安装临时目录", &config.install_temp_dir),
+            ] {
+                let result =
+                    crate::components::Scratch::new(dir, "diagnostic").and_then(|scratch| {
+                        std::fs::read_dir(dir)?;
+                        std::fs::File::create_new(scratch.0.join("probe"))?;
+                        Ok(())
+                    });
+                steps.push(match result {
+                    Ok(()) => Step::new(label, Outcome::Passed, "可读写"),
+                    Err(e) => Step::new(label, Outcome::Failed, e.to_string()),
+                });
+            }
         }
+        Err(e) => steps.push(Step::new("目录配置", Outcome::Failed, e.to_string())),
     }
+    summarize(op, "storage", "数据目录", started, steps)
+}
+
+fn summarize(
+    op: &Operation,
+    key: &'static str,
+    name: &'static str,
+    started: Instant,
+    steps: Vec<Step>,
+) -> bool {
     let failed = steps
         .iter()
         .filter(|step| step.outcome == Outcome::Failed)
         .count();
     op.check(
-        "environment",
+        key,
         started,
         Step::new(
-            "本机环境与组件",
+            name,
             outcome(failed == 0),
             format!("{} 项可用，{failed} 项缺失或不可读。", steps.len() - failed),
         ),
@@ -434,15 +498,9 @@ fn outcome(passed: bool) -> Outcome {
 }
 
 async fn steam(State(state): State<Diagnostics>) -> Result<StatusCode, ApiError> {
-    let permit = state
-        .direct_check
-        .try_acquire_owned()
-        .map_err(|error| match error {
-            TryAcquireError::NoPermits => (StatusCode::CONFLICT, "直连检测正在运行。"),
-            TryAcquireError::Closed => (StatusCode::SERVICE_UNAVAILABLE, "直连检测当前不可用。"),
-        })?;
+    let start = idle(&state)?;
     tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+        let _start = start;
         let op = state.journal.begin("网页", "自检", "Steam 社区直连");
         let started = Instant::now();
         let result = steam_direct();

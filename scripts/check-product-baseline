@@ -153,6 +153,7 @@ def check(binary, root, *, broken=False, updating=False, lan=False):
             account = request(port, "/api/account/status")
             assert not account["authenticated"] and not account["restoring"], account
             assert request(port, "/api/acceleration") is None
+            assert request(port, "/api/acceleration/metrics") is None
             if not updating:
                 request(port, "/api/probe", 204, method="POST")
                 checks = {row["key"]: row for row in request(port, "/api/diagnostics")["checks"]}

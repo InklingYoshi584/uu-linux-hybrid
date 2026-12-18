@@ -116,3 +116,11 @@ export function gameQuery<T>(query: () => Promise<T>) {
   gameQueries = next.catch(() => {})
   return next
 }
+
+type Traffic = { up: number; down: number; tx: number; rx: number }
+export type SessionMetrics = {
+  id: number
+  elapsed_ms: number
+  totals: Traffic
+  history: (Traffic & { ms: number })[]
+}

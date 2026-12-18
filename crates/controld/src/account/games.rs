@@ -92,6 +92,10 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/api/games/{gid}/nodes/{index}", get(game_node))
         .route("/api/games/{gid}/start", post(start_game))
         .route("/api/acceleration", get(activity))
+        .route(
+            "/api/acceleration/metrics",
+            get(|Extension(run): Extension<EngineRun>| async move { Json(run.metrics()) }),
+        )
         .route("/api/acceleration/stop", post(stop_game))
         .route("/api/diagnostics/steam-accelerated", post(verify_steam))
         .route("/api/diagnostics/route-check", post(verify_route))

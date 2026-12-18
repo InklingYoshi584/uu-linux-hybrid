@@ -25,6 +25,7 @@ use crate::{
 pub(crate) struct Tun {
     pub(crate) name: String,
     packets: File,
+    meter: crate::metrics::Meter,
 }
 
 impl Tun {
@@ -44,7 +45,11 @@ impl Tun {
             .to_str()
             .map_err(io::Error::other)?
             .to_owned();
-        Ok(Self { name, packets })
+        Ok(Self {
+            name,
+            packets,
+            meter: crate::metrics::Meter::new(),
+        })
     }
 
     pub(crate) fn receive(&mut self, packet: &mut [u8]) -> io::Result<usize> {
@@ -67,6 +72,8 @@ impl Tun {
                 "TUN 未写入完整 IP 包",
             ));
         }
+        self.meter.totals.down += packet.len() as u64;
+        self.meter.totals.rx += 1;
         Ok(())
     }
 }
@@ -465,8 +472,12 @@ fn exchange(
             }
             if let Some(commands) = &commands {
                 if engine_ready && session.is_some() && !announced && !stopping {
+                    tun.meter = crate::metrics::Meter::new();
                     println!("session_ready");
                     announced = true;
+                }
+                if announced {
+                    tun.meter.tick();
                 }
                 match commands.try_recv() {
                     Ok(RouteCommand::Counters) => println!("packets={submitted} {injected}"),
@@ -639,6 +650,8 @@ fn exchange(
                 let size = tun.receive(&mut packet)?;
                 if let Some(peer) = session {
                     bridge.send_to(&packet[..size], peer)?;
+                    tun.meter.totals.up += size as u64;
+                    tun.meter.totals.tx += 1;
                     submitted += 1;
                 }
             }

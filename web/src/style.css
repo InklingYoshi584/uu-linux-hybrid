@@ -238,3 +238,10 @@ details[open] summary svg { transform: rotate(180deg); }
 .component-files { padding: 0; }
 .component-files li { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
 .component-files li span { white-space: nowrap; }
+
+.hero:has(.monitor) .hero-content { max-width:43%; }
+@media(max-width:900px) {
+  .hero:has(.monitor) { flex-direction:column; align-items:stretch; gap:24px; }
+  .hero:has(.monitor) .hero-content { max-width:100%; }
+  .hero .monitor { width:100%; }
+}

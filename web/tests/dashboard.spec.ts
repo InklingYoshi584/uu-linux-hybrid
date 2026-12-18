@@ -713,3 +713,34 @@ test('活动会话禁用引擎自检和直连对照，保留会话检测', async
   await expect(page.getByRole('button', { name: '检测直连' })).toBeDisabled()
   await expect(page.getByRole('button', { name: '检测当前会话' })).toBeEnabled()
 })
+
+test('会话监控显示历史，切换包速率并在停止后释放', async ({ page }) => {
+  await fixture(page, { active: session, account: { ...signedOut, authenticated: true } })
+  const history = Array.from({ length: 300 }, (_, i) => ({
+    ms: (i + 1) * 1000, up: 2000 + Math.sin(i / 8) * 900, down: 6000 + Math.sin(i / 12) * 2200, tx: 12, rx: 45,
+  }))
+  let id = session.id + 1
+  await page.route('**/api/acceleration/metrics', route => route.fulfill({ json: {
+    id, elapsed_ms: 300000, totals: { down: 1048576, up: 524288 }, history,
+  } }))
+  await page.goto('/')
+  const monitor = page.getByLabel('会话流量')
+  await expect(monitor).toContainText('连接中断')
+  await expect(monitor).not.toContainText('1.0 MiB')
+  id = session.id
+  await expect(monitor).toContainText('00:05:00')
+  await page.reload()
+  await expect(monitor).toContainText('1.0 MiB')
+  for (const width of [1320, 375]) {
+    await page.setViewportSize({ width, height: 840 })
+    if (width === 375) await page.getByRole('button', { name: '切换深色主题' }).click()
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    await page.locator('.hero').screenshot({ path: 'test-results/metrics-' + width + '.png' })
+  }
+  await monitor.getByText('包速率').click()
+  await expect(monitor).toContainText('45 PPS')
+  await monitor.locator('svg').hover()
+  await expect(monitor).toContainText('00:02:30')
+  await page.locator('.hero').getByText('停止加速').click()
+  await expect(monitor).toHaveCount(0)
+})

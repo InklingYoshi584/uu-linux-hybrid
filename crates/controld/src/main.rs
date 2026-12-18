@@ -13,6 +13,7 @@ mod host_link;
 mod https_fixture;
 mod images;
 mod journal;
+mod metrics;
 mod recent;
 mod steam_probe;
 mod tun;

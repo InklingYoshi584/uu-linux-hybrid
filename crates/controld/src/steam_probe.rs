@@ -403,6 +403,7 @@ pub struct Namespace {
     host: Option<crate::host_link::HostHelper>,
     live_route: bool,
     network: Option<std::path::PathBuf>,
+    pub metrics: Option<std::os::unix::net::UnixDatagram>,
     worker_failure: Option<&'static str>,
 }
 
@@ -476,6 +477,11 @@ impl Namespace {
             }
         }
         component.configure_worker(&mut command);
+        let metrics = if matches!(mode, Mode::Route) {
+            crate::metrics::attach(&mut command)
+        } else {
+            None
+        };
         let mut worker = command
             .env("UU_TUN_PARENT_NETNS", original)
             .stdin(Stdio::piped())
@@ -491,6 +497,7 @@ impl Namespace {
             host: None,
             live_route: !matches!(mode, Mode::HostFixture(_)),
             network: None,
+            metrics,
             worker_failure: None,
         };
         let input = session.input.as_mut().unwrap();
@@ -984,6 +991,7 @@ mod tests {
             host: None,
             live_route: false,
             network: None,
+            metrics: None,
             worker_failure: None,
         };
         let error = session.wait_ready(&AtomicBool::new(false)).unwrap_err();
@@ -1020,6 +1028,7 @@ mod tests {
                 host: None,
                 live_route: false,
                 network: None,
+                metrics: None,
                 worker_failure: None,
             };
             if read_during_probe {

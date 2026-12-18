@@ -26,6 +26,7 @@ pub struct EngineRun {
 struct Slot {
     shutting_down: bool,
     last_id: u64,
+    metrics: Option<crate::metrics::Metrics>,
     active: Option<Activity>,
     checks: Option<SyncSender<CheckRequest>>,
 }
@@ -112,6 +113,10 @@ impl EngineRun {
         })
     }
 
+    pub fn metrics(&self) -> Option<crate::metrics::Snapshot> {
+        let slot = self.slot.lock().unwrap();
+        Some(slot.metrics.as_ref()?.snapshot(slot.active.as_ref()?.id))
+    }
     pub fn activity(&self) -> Option<Activity> {
         self.slot.lock().unwrap().active.clone()
     }
@@ -272,6 +277,11 @@ impl Guard {
             )],
         );
         while !self.cancel_flag().load(Ordering::Acquire) && session.running()? {
+            if let Some(rx) = &session.metrics
+                && let Some(m) = self.run.slot.lock().unwrap().metrics.as_mut()
+            {
+                m.drain(rx);
+            }
             if let Ok(check) = self.checks.recv_timeout(Duration::from_millis(120))
                 && !check.reply.is_closed()
             {
@@ -300,7 +310,9 @@ impl Guard {
         }
         active.ready = true;
         active.host_connected = host_connected;
-        Some(active.gid.clone())
+        let gid = active.gid.clone();
+        slot.metrics = Some(crate::metrics::Metrics::new());
+        Some(gid)
     }
 
     pub fn cancel_flag(&self) -> &AtomicBool {
@@ -312,6 +324,7 @@ impl Drop for Guard {
     fn drop(&mut self) {
         let mut slot = self.run.slot.lock().unwrap();
         slot.active = None;
+        slot.metrics = None;
         slot.checks = None;
     }
 }
@@ -354,9 +367,12 @@ mod tests {
         let guard = run
             .begin("a".into(), "First".into(), "Node".into(), 0, 1, 5264)
             .unwrap();
+        assert!(run.metrics().is_none());
         assert_eq!(guard.mark_ready(true).as_deref(), Some("a"));
         assert!(guard.mark_ready(true).is_none());
+        assert!(run.metrics().is_some());
         drop(guard);
+        assert!(run.metrics().is_none());
         let cancelled = run
             .begin("b".into(), "Next".into(), "Node".into(), 0, 1, 5264)
             .unwrap();

@@ -9,6 +9,7 @@ import AccountMenu from './AccountMenu.vue'
 import CatalogPage from './CatalogPage.vue'
 import ComponentsPanel from './ComponentsPanel.vue'
 import GamePage from './GamePage.vue'
+import OverviewMonitor from './OverviewMonitor.vue'
 import RecentGames from './RecentGames.vue'
 import SettingsPage from './SettingsPage.vue'
 import DiagnosticsPage from './DiagnosticsPage.vue'
@@ -173,7 +174,8 @@ onUnmounted(() => {
                 <NButton v-if="activity" color="#4e4786" :disabled="!canStopAcceleration" @click="stop">停止加速</NButton>
                 <NButton v-else tag="a" :href="catalogHash" type="primary">浏览游戏 <ArrowRight :size="17" /></NButton>
               </div>
-              <div class="hero-graphic" aria-hidden="true">
+              <OverviewMonitor v-if="activity?.ready" :key="activity.id" :id="activity.id" />
+              <div v-else class="hero-graphic" aria-hidden="true">
                 <i></i><i></i><i></i><span><ActivityIcon :size="65" :stroke-width="1.2" /></span>
               </div>
             </section>

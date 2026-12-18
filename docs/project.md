@@ -30,6 +30,7 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 | `src/config.rs`、`src/components.rs`、`src/components/` | 配置、官方组件下载、自检与版本启用 |
 | `src/catalog.rs`、`src/acceleration.rs` | 游戏目录、区服、节点配置与排序 |
 | `src/recent.rs`、`src/images.rs`、`src/cache.rs` | 最近加速、按需下载目录图片、统计和清理缓存 |
+| `src/metrics.rs`、`web/src/OverviewMonitor.vue` | 会话流量采样、内存历史与概览趋势图 |
 | `src/engine_run.rs`、`src/wine.rs`、`engine/` | 引擎生命周期、跨进程参数和 Windows DLL 加载 |
 | [`src/wine/abi.rs`](../crates/controld/src/wine/abi.rs) | 检查 PE 接口和路由 ABI 指纹，识别已知样本 |
 | `src/tun.rs`、`src/host_dns.rs`、`src/host_link.rs` | 隔离工作进程的流量交接、DNS 网关和辅助服务连接 |
@@ -47,6 +48,8 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 | 组件可用，账号会话有效 | 已登录 | 上述客户端功能，以及节点选择和加速控制 |
 
 启动、加速和停止期间允许更新，禁止手动切换、删除副本或调整保留数量。正在加速的引擎继续使用原副本。组件损坏或账号接口异常时，已有会话仍能停止。宿主接入状态独立显示，隔离会话不代表宿主流量已接入。
+
+概览按会话 ID 读取 `GET /api/acceleration/metrics`。路由就绪后，工作进程统计成功提交到桥接和回注 TUN 的 IP 字节与包数，每秒经独立的非阻塞 Unix 数据报套接字发送累计值。统计包括经过该路径的诊断流量，不含外层隧道开销。控制端用单调时钟计算速率，保存最近五分钟至多 300 个样本。网页隐藏时暂停请求，后台继续采样。停止完成或引擎退出后释放历史，不落盘。
 
 顶栏提供 [账号菜单](../web/src/AccountMenu.vue)。会员类型来自现有会话，未知时隐藏。官网在新标签页打开，用户自行登录。
 

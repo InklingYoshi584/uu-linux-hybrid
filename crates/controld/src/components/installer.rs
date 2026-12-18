@@ -66,6 +66,7 @@ impl Release {
         let staging = Scratch::new(work, "install")?;
         let prefix = staging.0.join("prefix");
         let mut command = Command::new("timeout");
+        crate::wine::configure_environment(&mut command, &prefix, &settings.wineserver);
         command
             .args([
                 "-k",
@@ -94,13 +95,7 @@ impl Release {
             .arg(&settings.wine)
             .arg(&settings.wineserver)
             .arg(&package)
-            .env("WINESERVER", &settings.wineserver)
-            .env("WINEPREFIX", &prefix)
-            .env("WINEARCH", "win32")
             .env("WINEDLLOVERRIDES", "mscoree,mshtml=;winemenubuilder.exe=d")
-            .env("WINEDEBUG", "-all")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

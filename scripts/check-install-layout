@@ -23,11 +23,12 @@ def check(root, prefix, overrides=None):
     groups = overrides.get("SYSUSERS_DIR", f"{prefix}/lib/sysusers.d")
     host = f"{prefix}/libexec/uu-linux-hybrid-hostd"
     control = f"{prefix}/bin/uu-linux-hybrid-controld"
+    helper = f"{prefix}/bin/uu-linux-hybrid-helper"
     socket = f"{system}/uu-linux-hybrid-hostd.socket"
     service = f"{system}/uu-linux-hybrid-hostd@.service"
     unit = f"{user}/uu-linux-hybrid.service"
     host_files = {host, socket, service, f"{groups}/uu-linux-hybrid.conf"}
-    control_files = {control, unit}
+    control_files = {control, helper, unit}
 
     def staged(path):
         return root / path.lstrip("/")
@@ -56,13 +57,18 @@ def check(root, prefix, overrides=None):
         for path in keep:
             assert staged(path).read_text() == "preserve"
         for path in expected:
-            mode = 0o755 if path in (host, control) else 0o644
+            mode = 0o755 if path in (host, control, helper) else 0o644
             assert staged(path).stat().st_mode & 0o777 == mode, path
 
     run("install-host", host_files)
     run("uninstall-host", set())
     run("install", host_files | control_files)
     run("install", host_files | control_files)
+    assert staged(helper).read_bytes() == Path("packaging/native-helper").read_bytes()
+    assert "Environment=UU_HOST_INGRESS=1" in staged(unit).read_text()
+    assert "SocketGroup=uu-linux-hybrid" in staged(socket).read_text()
+    assert "SocketMode=0660" in staged(socket).read_text()
+    assert "Accept=yes" in staged(socket).read_text()
     assert f'ExecStart="{control}"' in staged(unit).read_text()
     assert f'ExecStart="{host}" serve' in staged(service).read_text()
     assert f'ExecStopPost="{host}" cleanup' in staged(service).read_text()

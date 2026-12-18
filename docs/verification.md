@@ -33,6 +33,17 @@ PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 
 准备网页依赖后执行 `make build` 和 `scripts/check-install-layout`。脚本在临时根目录比对手动安装、发行版和自定义前缀的文件、权限及单元路径，测试仅安装宿主程序、重复安装及卸载。它会拦截构建、服务管理和系统用户管理命令，检查卸载后保留的用户数据和自定义单元配置。
 
+### Arch 包验收
+
+按[构建两个 Arch 包](manual-install.md#构建两个-arch-包)生成同一版本的源码包与二进制包。比较包内 `usr/` 的文件名、模式和摘要，尤其是两个守护程序。包内不得出现网易组件。用隔离系统测试以下路径。
+
+1. 首装时确认 sysusers 创建专属组，安装程序没有添加成员或启用服务。按[原生授权步骤](manual-install.md#arch-linux-本地包)启动，确认网页发行版本和宿主接入配置。
+   用普通用户检查 helper 的 status、拒绝确认、sudo 失败重试、重复安装和卸载。分别验证用户管理器刷新组权限前后、单元部分停用和其他用户仍在授权组时的行为。
+2. 运行网页离线自检，查看 `systemctl show uu-linux-hybrid-hostd.socket -p NAccepted` 的增量和网页授权结果。用空前缀验证安装和本地路由桥接。
+3. 停止用户服务，重装或升级软件包，检查两个单元的启用状态、已选组件和游戏目录。正常卸载后检查套接字、二进制和单元均已移除，用户数据仍在。对另一包重复安装检查。
+
+在真实 Arch 桌面验收时，确认注销后组权限、登录恢复、Steam 实际流量和停止后 DNS 与路由回滚。隔离容器的 socket 自检只验证授权通信。
+
 ## GHCR 发布
 
 [镜像工作流](../.github/workflows/image.yml) 复用根目录 Dockerfile。提交前用 `actionlint .github/workflows/image.yml` 检查语法。在 Linux amd64 上可运行以下离线冒烟检查，构建步骤仍需下载依赖。
@@ -83,7 +94,7 @@ Docker 单独验证。先用 `UU_HOST_GID=1234 docker compose -f compose.docker.
 
 | 参数 | 核对内容 |
 | --- | --- |
-| `--check-engine-mode 8` | 检查 PE、路由 ABI 指纹、加载及冷态调用。模式 4、5 仅用于已知进程样本 |
+| `--check-engine-mode 8` | 检查 PE、路由 ABI 指纹、冷态调用和隔离回环 UDP 实时捕获。模式 4、5 仅用于已知进程样本 |
 | `--check-engine-start 8` | 使用夹具检查引擎启动，按目标选择 5 或 8 |
 | `--check-route-bridge` | 本地 HTTP、UDP 经官方 DLL 和 Linux TUN 往返 |
 | `--check-https-engine` | x64 Wine 下的 HTTPS helper 配置、证书校验与停止 |
@@ -92,7 +103,7 @@ Docker 单独验证。先用 `UU_HOST_GID=1234 docker compose -f compose.docker.
 
 日志仅在内存中保留最近 80 次操作，每页 20 条。「复制日志」覆盖筛选后的所有页。「复制诊断信息」和日志复制保留固定项目名、结果、耗时及可识别的状态码，忽略自由文本。截图或补充原始错误时另行检查隐私。
 
-展开「Tun2Proxy」运行「检测路由引擎」，核对必需导入导出数量及 ABI 检测结果。冷态通过不代表启动通过。已验证组合及预期结果见[兼容层基准](research.md#wine-兼容层基准)。
+展开「Tun2Proxy」运行「检测路由引擎」，核对必需导入导出数量及 ABI 检测结果。「回环 UDP 实时捕获」应显示 Wine 默认路径或 WoW64 高地址复制。手动检测会重新探测，不使用进程缓存。冷态通过不代表启动通过。已验证组合及预期结果见[兼容层基准](research.md#wine-兼容层基准)。
 
 检查概览监控时，先验证空闲收发为零，采样中断显示缺口。固定长度 IPv4 UDP 回显在无其他流量、无分片和 IP 选项时，每包应计入负载长度加 28 字节。关闭网页再打开应保留本次历史，停止后 `/api/acceleration/metrics` 返回 `null`。真实会话可复用一次 Steam 社区检测，确认收发计数增加，避免循环请求。
 

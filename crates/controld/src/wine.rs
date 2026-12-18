@@ -1,4 +1,5 @@
 mod abi;
+pub(crate) mod capture;
 pub(crate) use abi::{engine_build, inspect};
 
 use std::{
@@ -93,6 +94,8 @@ pub struct Probe {
     pub stop_export: bool,
     pub cold_stop: bool,
     pub pcap_read: bool,
+    pub capture: Option<String>,
+    pub capture_failed: bool,
     pub clean_exit: bool,
     pub detail: String,
 }
@@ -104,6 +107,7 @@ impl Probe {
             && self.stop_export
             && self.cold_stop
             && self.pcap_read
+            && !self.capture_failed
             && self.clean_exit
     }
 }
@@ -190,6 +194,7 @@ fn lock_runtime(root: &Path, exclusive: bool) -> io::Result<File> {
 }
 
 pub(crate) fn reset_cache(root: &Path) -> io::Result<()> {
+    capture::reset();
     if !root.try_exists()? {
         return Ok(());
     }
@@ -209,6 +214,7 @@ pub(crate) fn reset_cache(root: &Path) -> io::Result<()> {
             [
                 "compat.exe",
                 "compat.out",
+                "libuu-pcap.so",
                 "fixture.pcap",
                 "https.exe",
                 "uu-linux-hybrid-wintun.dll",
@@ -261,6 +267,7 @@ fn stop_server(prefix: &std::path::Path) -> io::Result<()> {
             .arg(server)
             .arg(operation)
             .env("WINEPREFIX", prefix)
+            .env_remove("WINEARCH")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -313,6 +320,9 @@ impl Client {
     }
 
     pub fn probe_engine(&self, engine: Engine) -> Probe {
+        if engine == Engine::Tun2Proxy {
+            capture::reset();
+        }
         self.probe(engine, None)
     }
 
@@ -392,15 +402,16 @@ impl Client {
         let loader = directory.join("https.exe");
         fs::write(&loader, HTTPS_LOADER)?;
         let settings = crate::config::get()?;
-        let child = Command::new(&settings.wine)
-            .env("WINESERVER", &settings.wineserver)
+        let mut command = Command::new(&settings.wine);
+        configure_environment(
+            &mut command,
+            &directory.join("prefix"),
+            &settings.wineserver,
+        );
+        let child = command
             .arg(loader)
             .current_dir(&directory)
-            .env("WINEPREFIX", directory.join("prefix"))
             .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
-            .env("WINEDEBUG", "-all")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -442,9 +453,12 @@ impl Client {
             "--",
         ]);
         let settings = crate::config::get().map_err(|error| error.to_string())?;
-        command
-            .arg(&settings.wine)
-            .env("WINESERVER", &settings.wineserver);
+        command.arg(&settings.wine);
+        configure_environment(
+            &mut command,
+            &self.root.join("prefix"),
+            &settings.wineserver,
+        );
         configure_compat(&mut command, &self.root, &loader, engine);
         if start_fixture {
             command.arg("start_fixture");
@@ -508,8 +522,11 @@ impl Client {
         stop_server(&prefix).map_err(|error| error.to_string())?;
         let settings = crate::config::get().map_err(|error| error.to_string())?;
         let mut command = Command::new(&settings.wine);
-        command.env("WINESERVER", &settings.wineserver);
+        configure_environment(&mut command, &prefix, &settings.wineserver);
         configure_compat(&mut command, &directory, &loader, engine);
+        if grant.is_some() {
+            capture::configure_engine(&mut command, &directory).map_err(|e| e.to_string())?;
+        }
         let log = OpenOptions::new()
             .read(true)
             .write(true)
@@ -630,7 +647,9 @@ impl Client {
             }
         };
 
-        Ok(Probe {
+        let mut report = Probe {
+            capture: None,
+            capture_failed: false,
             compatibility: Some(compatibility),
             dll_loaded,
             start_export,
@@ -639,7 +658,17 @@ impl Client {
             pcap_read,
             clean_exit: output.status.success(),
             detail,
-        })
+        };
+        if engine == Engine::Tun2Proxy && report.passed() {
+            let result = capture::detect(cancelled.unwrap_or(&AtomicBool::new(false)));
+            report.capture_failed = result.is_err();
+            let message = result
+                .map(|mode| mode.description().to_owned())
+                .unwrap_or_else(|e| e.to_string());
+            report.detail.push_str(&message);
+            report.capture = Some(message);
+        }
+        Ok(report)
     }
 }
 
@@ -701,16 +730,23 @@ fn write_route_grant(output: &mut impl Write, grant: &RouteGrant) -> io::Result<
     Ok(())
 }
 
+// Let the installed Wine select the prefix architecture, including pure WoW64.
+pub(crate) fn configure_environment(command: &mut Command, prefix: &Path, server: &Path) {
+    command
+        .env_remove("WINEARCH")
+        .env("WINESERVER", server)
+        .env("WINEPREFIX", prefix)
+        .env("WINEDEBUG", "-all")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY");
+}
+
 fn configure_compat(command: &mut Command, directory: &Path, loader: &Path, engine: Engine) {
     command
         .arg(loader)
         .arg(engine.module_name())
         .current_dir(directory)
-        .env("WINEPREFIX", directory.join("prefix"))
-        .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
-        .env("WINEDEBUG", "-all")
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY");
+        .env("WINEDLLOVERRIDES", "mscoree,mshtml=");
 }
 
 #[cfg(test)]

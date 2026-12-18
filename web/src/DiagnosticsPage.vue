@@ -53,11 +53,11 @@ async function copy(text: string) {
   clearTimeout(timer)
   timer = window.setTimeout(() => { feedback.value = '' }, 3000)
 }
-const buildInfo = ref<{commit: string | null; target: string}>()
+const buildInfo = ref<{version: string | null; commit: string | null; target: string}>()
 void api<{ build: typeof buildInfo.value }>('settings').then(settings => { buildInfo.value = settings.build }).catch(() => {})
 async function copyChecks() {
   const build = buildInfo.value
-  await copy(['uu-linux-hybrid', build?.commit, build?.target,
+  await copy(['uu-linux-hybrid', build?.version, build?.commit, build?.target,
     '组件 ' + (components.value?.build ?? '未启用'), login.value, ...checks.value.map(formatRecord)].filter(Boolean).join('\n'))
 }
 onUnmounted(() => clearTimeout(timer))

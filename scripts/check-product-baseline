@@ -109,7 +109,7 @@ def check(binary, root, *, broken=False, updating=False, lan=False):
             assert settings["cache_dir"] == str(config / "cache")
             assert settings["credential_backend"] == settings["ingress"] == "disabled"
             build = settings["build"]
-            assert set(build) == {"commit", "timestamp", "target"}
+            assert set(build) == {"version", "commit", "timestamp", "target"}
             assert build["target"] and isinstance(build["timestamp"], int)
             request(port, "/api/cache", 403, api_header=False)
             request(port, "/api/cache/wine", 403, api_header=False, method="DELETE")

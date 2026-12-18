@@ -628,6 +628,10 @@ fn exchange(
                         bridge.send_to(&[u8::from(ok)], peer)?;
                     }
                     b"S" if session.is_none() => session = Some(peer),
+                    b"X" if node.is_some() && !stopping => {
+                        println!("{}", crate::steam_probe::CAPTURE_FAILED);
+                        return Err(io::Error::other("Wine 实时 DNS 捕获失败"));
+                    }
                     b"R" if node.is_some() => engine_ready = true,
                     [b'F', reply @ ..] if node.is_some() => tun.inject(reply)?,
                     [first, ..]

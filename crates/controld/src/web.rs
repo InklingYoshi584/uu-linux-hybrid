@@ -139,6 +139,7 @@ async fn settings(State(service): State<Service>) -> Json<serde_json::Value> {
         "wine": cfg.wine.to_string_lossy(),
         "wineserver": cfg.wineserver.to_string_lossy(),
         "build": {
+            "version": option_env!("UU_RELEASE_VERSION"),
             "commit": option_env!("UU_VERIFIED_COMMIT"),
             "timestamp": env!("UU_BUILD_TIMESTAMP").parse::<u64>().ok(),
             "target": env!("UU_BUILD_TARGET"),

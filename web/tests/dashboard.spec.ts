@@ -537,7 +537,7 @@ test('设置页展示生效配置、复制路径与构建信息，手机可切�
     listen: '127.0.0.1:18888', management_auth: true, credential_backend: 'file', ingress: 'auto',
     components_dir: path, wine: '/usr/bin/wine', wineserver: '/usr/bin/wineserver',
     state_dir: '/tmp/state', cache_dir: '/tmp/cache', install_temp_dir: '/tmp/install',
-    build: { commit, timestamp: 1750000000, target: 'x86_64-unknown-linux-gnu' },
+    build: { version: '20261218.1', commit, timestamp: 1750000000, target: 'x86_64-unknown-linux-gnu' },
   } }))
   await page.goto('/')
   await page.getByRole('link', { name: '设置', exact: true }).click()
@@ -548,6 +548,8 @@ test('设置页展示生效配置、复制路径与构建信息，手机可切�
   await expect.poll(clipboard).toBe(path)
   await page.getByRole('button', { name: '复制构建信息' }).click()
   await expect.poll(clipboard).toContain(commit)
+  await expect(page.getByText('20261218.1')).toBeVisible()
+  await expect.poll(clipboard).toContain('20261218.1')
   expect(await clipboard()).not.toContain(path)
   await page.screenshot({ path: 'test-results/settings-desktop.png', fullPage: true })
   await page.setViewportSize({ width: 360, height: 800 })

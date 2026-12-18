@@ -1,0 +1,11 @@
+pkgname=@NAME@
+pkgver=@VERSION@
+pkgrel=@RELEASE@
+pkgdesc='Unofficial Linux client for NetEase UU using Rust and Wine'
+arch=(x86_64)
+url='https://github.com/Scarecrow928/uu-linux-hybrid'
+license=(MIT)
+options=(!debug !lto)
+depends=(bash sudo shadow glibc libgcc systemd wine libpcap 7zip bind ca-certificates curl iproute2 nftables openssl slirp4netns util-linux)
+source=("$url/releases/download/v$pkgver/@FILE@")
+sha256sums=('@SHA256@')

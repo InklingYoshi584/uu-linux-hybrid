@@ -1,0 +1,6 @@
+provides=("uu-linux-hybrid=$pkgver")
+conflicts=(uu-linux-hybrid)
+
+package() {
+    cp -a "$srcdir/usr" "$pkgdir/"
+}

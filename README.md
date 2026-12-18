@@ -215,7 +215,7 @@ services:
 ### Dependencies
 
 - 编译用 GNU Make、Rust、Node.js 24、npm、C 编译器、Perl 和 MinGW-w64（`i686-w64-mingw32-gcc`）。
-- 运行需要支持 32 位程序的 Wine、32 位 libpcap、systemd、TUN、iproute2 和 nftables 等。[完整依赖](docs/manual-install.md#原生安装)
+- 运行需要支持 32 位程序的 Wine、与 Wine 匹配的 libpcap、systemd、TUN、iproute2 和 nftables 等。[完整依赖](docs/manual-install.md#原生安装)
 
 ### Build
 
@@ -233,22 +233,15 @@ sudo make install
 
 ### Run
 
-首次安装先给当前用户授权，启用 hostd。
+手动安装后，先让 systemd 读取新配置，再用普通用户运行 helper。
 
 ```bash
 sudo systemd-sysusers /usr/local/lib/sysusers.d/uu-linux-hybrid.conf
-sudo usermod -aG uu-linux-hybrid "$(id -un)"
 sudo systemctl daemon-reload
-sudo systemctl enable --now uu-linux-hybrid-hostd.socket
-```
-
-注销再登录，用普通用户启动控制端。
-
-```bash
 systemctl --user daemon-reload
-systemctl --user enable --now uu-linux-hybrid.service
+uu-linux-hybrid-helper install
 ```
 
-打开 [管理面板](http://127.0.0.1:8787) 即可。
+按提示注销再登录，打开 [管理面板](http://127.0.0.1:8787)。忘了开过哪些服务，运行 `uu-linux-hybrid-helper status`。卸载前用 `uu-linux-hybrid-helper uninstall` 停用服务并退出授权组。
 
 [手动构建安装](docs/manual-install.md) · [原生配置](docs/configuration.md) · [项目架构](docs/project.md)

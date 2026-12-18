@@ -1,0 +1,24 @@
+#!/bin/bash
+# Run as a normal Arch user in a directory containing the versioned source tarball.
+set -euo pipefail
+version=${1:?expected YYYYMMDD.N}
+[[ $version =~ ^[0-9]{8}\.[1-9][0-9]*$ ]] || exit 2
+templates=$(dirname "$(realpath "$0")")
+base=uu-linux-hybrid
+release=3
+export SRCDEST=$PWD PKGDEST=$PWD PKGEXT=.pkg.tar.zst
+build_package() {
+    local name=$1 file=$2 template=$3 hash
+    hash=$(sha256sum "$file")
+    mkdir -p "$name"
+    sed -e "s/@RELEASE@/$release/" -e "s/@NAME@/$name/" -e "s/@VERSION@/$version/" \
+        -e "s/@FILE@/$file/" -e "s/@SHA256@/${hash%% *}/" \
+        "$templates/PKGBUILD.in" "$templates/$template.in" > "$name/PKGBUILD"
+    (
+        cd "$name"
+        makepkg --printsrcinfo > .SRCINFO
+        makepkg --cleanbuild --clean --force
+    )
+}
+build_package "$base" "$base-$version.tar.gz" source
+build_package "$base-bin" "$base-$version-$release-x86_64.pkg.tar.zst" bin

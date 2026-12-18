@@ -38,7 +38,7 @@ podman-compose up -d
 
 ## 原生安装
 
-在 x86_64 Linux 上准备 GNU Make、Rust、Node.js 24、npm、C 编译工具、Perl 和 `i686-w64-mingw32-gcc`。Vite 在构建时打包网页，Rust 嵌入静态资源和 Wine 加载器。运行时需要支持 32 位 Windows 程序的 Wine、32 位 libpcap、curl、7z、timeout、带 legacy provider 的 OpenSSL、iproute2、nftables、dig、slirp4netns、TUN 和用户、网络、挂载命名空间。依赖包名见 [Dockerfile](../Dockerfile)。
+在 x86_64 Linux 上准备 GNU Make、Rust、Node.js 24、npm、C 编译工具、Perl 和 `i686-w64-mingw32-gcc`。Vite 在构建时打包网页，Rust 嵌入静态资源和 Wine 加载器。运行时需要支持 32 位 Windows 程序的 Wine、与 Wine 匹配的 libpcap、curl、7z、timeout、带 legacy provider 的 OpenSSL、iproute2、nftables、dig、slirp4netns、TUN 和用户、网络、挂载命名空间。Arch 官方 Wine 使用纯 WoW64，安装 x86_64 的 libpcap 即可。Debian 13 的传统 Wine 需要启用 i386 并安装 `wine32:i386` 和 `libpcap0.8t64:i386`。系统可以同时安装 wine64。程序自行设置独立的 Wine 前缀，由 Wine 选择架构。
 
 ### 构建并复制文件
 
@@ -54,41 +54,53 @@ sudo make install
 
 ### 授权与启动
 
-安装完成后，创建专属组，授权运行 Steam 的用户并启用系统套接字。
+手动安装后先创建专属组并刷新单元。Arch 软件包由 pacman 完成这一步。
 
 ```sh
 sudo systemd-sysusers /usr/local/lib/sysusers.d/uu-linux-hybrid.conf
-sudo usermod -aG uu-linux-hybrid "$(id -un)"
 sudo systemctl daemon-reload
-sudo systemctl enable --now uu-linux-hybrid-hostd.socket
-```
-
-重新登录后，以普通用户启动控制端。只安装 hostd 时跳过这一步。
-
-```sh
 systemctl --user daemon-reload
-systemctl --user enable --now uu-linux-hybrid.service
+uu-linux-hybrid-helper install
 ```
+
+[原生 helper](../packaging/native-helper) 需要 Bash、sudo、shadow、util-linux 和 systemd。请用运行 Steam 的普通用户执行。它会列出需要执行的命令，输入 y 后才按需调用 sudo。已经配置好的项目会跳过，失败后可以直接重试。
+
+首次加入 `uu-linux-hybrid` 组后，注销全部会话并重新登录，控制端将自动启动。运行 `uu-linux-hybrid-helper status` 查看账号授权、用户管理器的实际组权限和两个单元的状态。如果启用了 linger，用户管理器可能一直未重启，可保存工作后重启电脑。
+
+只安装 hostd 时没有原生 helper。创建组并刷新系统单元后，手动执行 `sudo usermod -aG uu-linux-hybrid "$(id -un)"` 和 `sudo systemctl enable --now uu-linux-hybrid-hostd.socket`。
 
 打开 [本机控制页](http://127.0.0.1:8787/)。监听地址和数据目录见 [原生配置](configuration.md)。
 
 ### 停止与卸载
 
-先停止加速。仅安装 hostd 时跳过用户服务命令，使用 `sudo make uninstall-host`。升级前也应先停止正在使用的服务，等待网络回滚。
+先运行 `uu-linux-hybrid-helper uninstall`。它会停止并禁用当前用户的控制端，撤销当前用户的组授权。还有其他授权用户时会保留系统套接字，此时请保留共享安装。旧会话的组权限在注销后失效。
 
-```sh
-systemctl --user disable --now uu-linux-hybrid.service
-sudo systemctl disable --now uu-linux-hybrid-hostd.socket
-sudo systemctl stop 'uu-linux-hybrid-hostd@*.service'
-```
-
-确认上述命令成功后，从源码根目录执行卸载。配置、组件、账号数据、系统组与成员关系都会保留。
+手动安装且无人使用时，从源码根目录执行以下命令。系统组、配置、组件和账号数据会保留。
 
 ```sh
 sudo make uninstall
 sudo systemctl daemon-reload
 systemctl --user daemon-reload
 ```
+
+只安装 hostd 时，确认无人使用后执行 `sudo systemctl disable --now uu-linux-hybrid-hostd.socket`、`sudo gpasswd -d "$(id -un)" uu-linux-hybrid` 和 `sudo make uninstall-host`，再刷新系统单元。
+
+## Arch Linux 本地包
+
+两个包二选一。`uu-linux-hybrid` 从源码构建，`uu-linux-hybrid-bin` 使用预编译程序。尚未发布到 AUR。已有容器安装的 hostd 时，先停止加速并按[容器卸载说明](container.md#安装和卸载的范围)移除旧服务，避免 /etc 下的同名单元覆盖包内配置。
+
+在软件包所在目录运行以下命令。源码包的文件名去掉 `-bin`。
+
+```sh
+sudo pacman -U ./uu-linux-hybrid-bin-[0-9]*-x86_64.pkg.tar.zst
+uu-linux-hybrid-helper install
+```
+
+按提示注销再登录，到 [本机控制页](http://127.0.0.1:8787/) 运行离线自检。检查授权用 `uu-linux-hybrid-helper status`。
+
+升级前停止加速，执行 `systemctl --user stop uu-linux-hybrid.service`。升级后再次运行 `uu-linux-hybrid-helper install` 即可补齐未启动的服务。
+
+卸载时先运行 `uu-linux-hybrid-helper uninstall`。确认没有其他授权用户后，用 `sudo pacman -R uu-linux-hybrid-bin` 或 `sudo pacman -R uu-linux-hybrid` 删除软件包。
 
 ## 发行版打包
 
@@ -100,10 +112,29 @@ make DESTDIR="${pkgdir:?请指定包暂存目录}" PREFIX=/usr install
 
 | 相对于 PREFIX 的路径 | 安装内容 |
 | --- | --- |
-| `bin/` | `uu-linux-hybrid-controld` |
+| `bin/` | `uu-linux-hybrid-controld`、`uu-linux-hybrid-helper` |
 | `lib/systemd/user/` | `uu-linux-hybrid.service` |
 | `libexec/` | `uu-linux-hybrid-hostd` |
 | `lib/systemd/system/` | `uu-linux-hybrid-hostd.socket` 和 `uu-linux-hybrid-hostd@.service` |
 | `lib/sysusers.d/` | `uu-linux-hybrid.conf` |
 
 `install-host` 安装表中后三项。可用 `SYSTEM_UNIT_DIR`、`USER_UNIT_DIR`、`SYSUSERS_DIR` 指定目标系统的绝对搜索路径。单元中的运行路径只使用 `PREFIX`。设置非默认 Cargo 输出路径时可指定 `RELEASE_DIR`。卸载时沿用安装时的前缀和目录选项。
+
+### 构建两个 Arch 包
+
+在装有 base-devel 的 Arch x86_64 环境中以普通用户操作。先安装 [运行依赖](../packaging/arch/PKGBUILD.in) 和 [构建依赖](../packaging/arch/source.in)。按 UTC 日期和当天序号填版本号。以下命令只打包 HEAD，在独立目录中执行 makepkg，不安装或发布。
+
+```sh
+version=20261218.1
+out=$(mktemp -d)
+git archive --prefix="uu-linux-hybrid-$version/" --format=tar.gz \
+  -o "$out/uu-linux-hybrid-$version.tar.gz" HEAD \
+  Cargo.lock Cargo.toml LICENSE Makefile web crates engine packaging
+script="$PWD/packaging/arch/build"
+(cd "$out" && "$script" "$version")
+ls -l "$out"
+```
+
+脚本先构建源码包，再将该包的 `usr/` 用作 `-bin` 的载荷。两个目录各自只需向 AUR 提交 `PKGBUILD` 与 `.SRCINFO`。它们引用 GitHub Release `v版本号` 下的源码归档和源码包生成的 `.pkg.tar.zst`。发布前须上传构建时计算过 SHA-256 的原文件，重新打包后要重新生成校验值。本地测试直接使用生成的包即可。
+
+Arch 构建链接系统 OpenSSL，沿用网页锁文件指定的 npm 镜像。设置页和诊断信息中的发行版本来自编译时的 `UU_RELEASE_VERSION`，与网易组件构建号独立。

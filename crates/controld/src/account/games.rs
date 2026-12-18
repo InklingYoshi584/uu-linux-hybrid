@@ -455,6 +455,9 @@ async fn start_game(
     let revision = input.revision;
     let (_start, (grant, session), op) = tokio::task::spawn_blocking(move || {
         let result = (|| {
+            let capture = crate::wine::capture::preflight()
+                .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?;
+            tracing::info!("{}", capture.description());
             let mut state = lock_game(&control_state)?;
             require_game(&state, &control_game)?;
             let profile = state
@@ -471,7 +474,9 @@ async fn start_game(
                         &profile,
                         node_index,
                         |grant| {
-                            crate::steam_probe::Namespace::prepare_route(grant, None, &component)
+                            crate::steam_probe::Namespace::prepare_route(
+                                grant, None, &component, capture,
+                            )
                         },
                         crate::steam_probe::Namespace::connect_node,
                     )

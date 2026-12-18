@@ -4,7 +4,26 @@ fn main() {
     build_info();
     let directory = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     build_web(&directory);
-    for name in ["compat", "https"] {
+    println!("cargo:rerun-if-changed=../../engine/pcap_compat.c");
+    assert!(
+        Command::new("cc")
+            .args([
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Os",
+                "-shared",
+                "-fPIC",
+                "../../engine/pcap_compat.c",
+                "-ldl",
+                "-o"
+            ])
+            .arg(directory.join("libuu-pcap.so"))
+            .status()
+            .expect("cc is required")
+            .success()
+    );
+    for name in ["compat", "https", "capture"] {
         compile(&directory, name);
     }
     println!("cargo:rerun-if-changed=../../engine/wintun.c");
@@ -67,6 +86,7 @@ fn compile(directory: &std::path::Path, name: &str) {
         .args(["-Wall", "-Wextra", "-Werror", "-Os", "-municode", "-o"])
         .arg(directory.join(format!("{name}.exe")))
         .arg(source)
+        .arg("-lws2_32")
         .status()
         .expect("i686-w64-mingw32-gcc is required");
     assert!(status.success(), "could not compile the x86 Windows loader");

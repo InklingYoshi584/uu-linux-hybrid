@@ -14,6 +14,7 @@ web/test-results/
 web/playwright-report/
 !packaging/
 !packaging/helper
+!packaging/native-helper
 !packaging/container-entrypoint
 !packaging/sysusers.d/
 !packaging/sysusers.d/uu-linux-hybrid.conf

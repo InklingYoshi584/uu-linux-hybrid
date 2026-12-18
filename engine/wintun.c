@@ -20,6 +20,9 @@ typedef struct {
     BYTE data[];
 } Packet;
 
+static volatile LONG capture_failed;
+static BOOL notify_host(char event);
+
 EXPORT void WINAPI UURouteLog(const char *message) {
     const char *event = strstr(message, " [APP] ");
     if (event == NULL) event = strstr(message, " [ERR] ");
@@ -87,6 +90,9 @@ EXPORT void WINAPI UURouteLog(const char *message) {
     };
     for (unsigned i = 0; i < ARRAYSIZE(labels); ++i) {
         if (strncmp(event, labels[i].prefix, strlen(labels[i].prefix)) == 0) {
+            if (strcmp(labels[i].label, "dns_capture=failed") == 0 &&
+                !InterlockedExchange(&capture_failed, 1))
+                notify_host('X');
             puts(labels[i].label);
             fflush(stdout);
             return;
@@ -120,13 +126,17 @@ static SOCKET connect_host(void) {
     return INVALID_SOCKET;
 }
 
-EXPORT BOOL WINAPI UURouteReady(void) {
+static BOOL notify_host(char event) {
     SOCKET host = connect_host();
     if (host == INVALID_SOCKET) return FALSE;
-    BOOL sent = send(host, "R", 1, 0) == 1;
+    BOOL sent = send(host, &event, 1, 0) == 1;
     closesocket(host);
     WSACleanup();
     return sent;
+}
+
+EXPORT BOOL WINAPI UURouteReady(void) {
+    return notify_host(InterlockedCompareExchange(&capture_failed, 0, 0) ? 'X' : 'R');
 }
 
 EXPORT int __cdecl UUSendCapturePacket(void *capture, const BYTE *frame, int length) {

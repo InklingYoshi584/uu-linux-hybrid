@@ -27,7 +27,7 @@
 - 项目通过 GHCR 滚动发布 latest。只维护现行配置、接口和数据格式，删除淘汰的入口与文档，不新增旧名称别名、迁移分支或历史默认值。已安装的组件、凭据、密钥和系统服务属于用户，清理源码不意味着可以删除用户数据。
 - 面向单用户 Linux 桌面。Vue 3、TypeScript 和 Naive UI 由 Vite 打包，Rust 嵌入资源并提供 REST 与 SSE。运行时无需 Node.js、数据库或独立网页服务。网络能力留在宿主辅助服务，不能为省事把整个容器设为 privileged。
 - 修改配置时按 [原生配置](docs/configuration.md) 核对 `crates/controld/src/config.rs`、Dockerfile、Compose 覆盖文件和镜像入口 packaging/container-entrypoint。README 中的两个 YAML 示例须分别与 `compose.yaml`、`compose.full.yaml` 保持一致。镜像内导出文件须可独立使用，分别验证推荐和完整配置，不得隐式触发源码构建。禁止在仓库中保存真实环境变量转储。
-- 发行版安装布局要支持 `PREFIX` 和 `DESTDIR`，共享现有控制端与辅助服务。普通卸载保留用户配置、组件和账号。优先在真实 Arch 桌面验证安装、升级、卸载、网络回滚，再发布二进制 AUR 包。后续再考虑源码包、deb、rpm 和自动发布。
+- 发行版安装布局要支持 `PREFIX` 和 `DESTDIR`，共享现有控制端与辅助服务。普通卸载保留用户配置、组件和账号。优先在真实 Arch 桌面验证安装、升级、卸载、网络回滚，再发布 AUR 源码包与二进制包。两者由 `packaging/arch/build` 一起生成，先看[打包说明](docs/manual-install.md#构建两个-arch-包)。
 - [验证入口](docs/verification.md) 按风险区分离线测试、隔离环境与真实联测。交接时注明运行中的镜像和宿主辅助程序是否都已更新。已提交源码、已构建镜像和已部署服务是三个不同状态。
 - README 面向初次使用者。运维步骤归入 [容器部署](docs/container.md) 和原生配置。研究记录按当前样本和可复核结论组织，删去被新证据推翻的猜测。已完成的阶段清单、调试流水和临时建议不保留为独立文档。
 

@@ -6,6 +6,7 @@ SYSUSERS_DIR ?= $(PREFIX)/lib/sysusers.d
 RELEASE_DIR ?= $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)/release
 
 control := uu-linux-hybrid-controld
+helper := uu-linux-hybrid-helper
 host := uu-linux-hybrid-hostd
 socket := $(host).socket
 service := $(host)@.service
@@ -29,6 +30,7 @@ install:
 	test -x "$(RELEASE_DIR)/$(control)"
 	$(MAKE) install-host
 	install -Dm755 "$(RELEASE_DIR)/$(control)" "$(DESTDIR)$(PREFIX)/bin/$(control)"
+	install -Dm755 packaging/native-helper "$(DESTDIR)$(PREFIX)/bin/$(helper)"
 	$(call install_unit,$(user_service),$(USER_UNIT_DIR))
 
 install-host: check-layout
@@ -46,7 +48,7 @@ define install_unit
 endef
 
 uninstall: uninstall-host
-	rm -f -- "$(DESTDIR)$(PREFIX)/bin/$(control)" "$(DESTDIR)$(USER_UNIT_DIR)/$(user_service)"
+	rm -f -- "$(DESTDIR)$(PREFIX)/bin/$(helper)" "$(DESTDIR)$(PREFIX)/bin/$(control)" "$(DESTDIR)$(USER_UNIT_DIR)/$(user_service)"
 
 uninstall-host: check-layout
 	rm -f -- "$(DESTDIR)$(PREFIX)/libexec/$(host)" "$(DESTDIR)$(SYSUSERS_DIR)/$(group)" \

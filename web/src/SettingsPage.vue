@@ -22,7 +22,7 @@ type Settings = Record<typeof paths[number][0], string> & {
   management_auth: boolean
   credential_backend: keyof typeof credentials
   ingress: keyof typeof ingress
-  build: { commit: string | null; timestamp: number | null; target: string }
+  build: { version: string | null; commit: string | null; timestamp: number | null; target: string }
 }
 const settings = ref<Settings>()
 const error = ref('')
@@ -46,7 +46,7 @@ async function copy(key: string, text: string) {
 }
 function copyBuild() {
   const info = build.value
-  if (info) void copy('build', ['uu-linux-hybrid', info.commit || '未知提交', date.value, info.target].join(' · '))
+  if (info) void copy('build', ['uu-linux-hybrid', info.version, info.commit || '未知提交', date.value, info.target].filter(Boolean).join(' · '))
 }
 onMounted(load)
 </script>
@@ -92,6 +92,7 @@ onMounted(load)
       <header><h2>关于</h2><a :href="repo" target="_blank" rel="noopener">GitHub <ExternalLink :size="14" /></a></header>
       <p class="muted">uu-linux-hybrid · Linux 控制端</p>
       <dl>
+        <div v-if="build.version"><dt>发行版本</dt><dd>{{ build.version }}</dd></div>
         <div><dt>构建提交</dt><dd><a v-if="build.commit" :href="repo + '/commit/' + build.commit" target="_blank" rel="noopener">{{ build.commit.slice(0, 8) }} <ExternalLink :size="13" /></a><span v-else>未知</span></dd></div>
         <div><dt>构建时间</dt><dd>{{ date }}</dd></div>
         <div><dt>目标平台</dt><dd>{{ build.target }}</dd></div>

@@ -481,6 +481,13 @@ fn engine_check(op: &Operation, started: Instant, engine: Engine, report: Probe)
             }
         }),
     );
+    if let Some(detail) = report.capture {
+        steps.push(Step::new(
+            "回环 UDP 实时捕获",
+            outcome(!report.capture_failed),
+            detail,
+        ));
+    }
     op.check(
         key,
         started,

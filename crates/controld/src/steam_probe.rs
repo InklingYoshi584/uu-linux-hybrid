@@ -23,6 +23,8 @@ use crate::{
 pub const HOST: &str = "steamcommunity.com";
 pub const UPLINK: &str = "uuuplink";
 pub const GAME: &str = "59531699e3a8b26643f1c001";
+pub(crate) const CAPTURE_FAILED: &str = "session_error dns_capture";
+const CAPTURE_FAILED_REASON: &str = "Wine 实时 DNS 捕获失败，已中止加速。请在诊断页运行离线自检。";
 pub(crate) const NODE_CONTROL_ENDED: &str = "session_error node_control";
 pub(crate) const NODE_CONTROL_START_FAILED: &str = "node_control_start_failed";
 pub(crate) const NODE_CONTROL_START_REJECTED: &str = "node_control_start_rejected ";
@@ -46,13 +48,14 @@ pub fn run(client: Client) -> Result<()> {
             }
         }
     }
+    let capture = crate::wine::capture::preflight()?;
     let (component, mut control, profile) = fetch_profile(GAME)?;
     let index = route_candidate(&profile)?;
     let (grant, mut session) = control
         .authorize_route_with(
             &profile,
             index,
-            |grant| Namespace::prepare_route(grant, Some(client), &component),
+            |grant| Namespace::prepare_route(grant, Some(client), &component, capture),
             Namespace::connect_node,
         )?
         .ok_or("联测期间节点配置已变更")?;
@@ -412,9 +415,10 @@ impl Namespace {
         grant: &RouteGrant,
         client: Option<Client>,
         component: &Component,
+        capture: crate::wine::capture::Mode,
     ) -> io::Result<Self> {
         let mode = client.map_or(Mode::Route, Mode::Probe);
-        let mut session = Self::prepare(grant, mode, component)
+        let mut session = Self::prepare(grant, mode, component, Some(capture))
             .map_err(|error| io::Error::other(error.to_string()))?;
         writeln!(session.input.as_mut().unwrap(), "prepare_node")?;
         if session.event(&AtomicBool::new(false), Duration::from_secs(5))? != "node_prepared" {
@@ -443,12 +447,17 @@ impl Namespace {
         fixture_parent: Option<&std::ffi::OsStr>,
         component: &Component,
     ) -> Result<Self> {
-        let mut session = Self::prepare(grant, mode, component)?;
+        let mut session = Self::prepare(grant, mode, component, None)?;
         session.enable_route(mode, fixture_parent)?;
         Ok(session)
     }
 
-    fn prepare(grant: &RouteGrant, mode: Mode<'_>, component: &Component) -> Result<Self> {
+    fn prepare(
+        grant: &RouteGrant,
+        mode: Mode<'_>,
+        component: &Component,
+        capture: Option<crate::wine::capture::Mode>,
+    ) -> Result<Self> {
         let original = fs::read_link("/proc/self/ns/net")?;
         let mut command = Command::new("unshare");
         if matches!(mode, Mode::Probe(Client::Chromium) | Mode::HostFixture(_)) {
@@ -475,6 +484,9 @@ impl Namespace {
             Mode::HostFixture(targets) => {
                 command.arg("--host-web-namespace").args(targets);
             }
+        }
+        if let Some(capture) = capture {
+            crate::wine::capture::prepare_worker(&mut command, capture);
         }
         component.configure_worker(&mut command);
         let metrics = if matches!(mode, Mode::Route) {
@@ -761,11 +773,16 @@ impl Namespace {
                 return Err(io::Error::other("隔离路由引擎已退出"));
             }
             let line = line.trim_end();
-            if line == NODE_CONTROL_ENDED {
-                self.worker_failure = Some(NODE_CONTROL_ENDED_REASON);
-                return Err(io::Error::other(NODE_CONTROL_ENDED_REASON));
-            }
-            return Ok(line.to_owned());
+            let reason = match line {
+                NODE_CONTROL_ENDED => NODE_CONTROL_ENDED_REASON,
+                CAPTURE_FAILED => {
+                    crate::wine::capture::reset();
+                    CAPTURE_FAILED_REASON
+                }
+                _ => return Ok(line.to_owned()),
+            };
+            self.worker_failure = Some(reason);
+            return Err(io::Error::other(reason));
         }
     }
 
@@ -1004,47 +1021,49 @@ mod tests {
     }
 
     #[test]
-    fn preserves_node_disconnect_during_poll_and_after_worker_exit() {
-        for read_during_probe in [false, true] {
-            let mut worker = Command::new("/bin/sh")
-                .args([
-                    "-c",
-                    "printf '%s\\n' \"$@\"; exit 1",
-                    "fixture",
-                    "session_ready",
-                    NODE_CONTROL_ENDED,
-                    "stop_result=0",
-                ])
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut session = Namespace {
-                component_build: 5263,
-                _component_lease: None,
-                input: None,
-                output: BufReader::new(worker.stdout.take().unwrap()),
-                worker,
-                uplink: None,
-                host: None,
-                live_route: false,
-                network: None,
-                metrics: None,
-                worker_failure: None,
-            };
-            if read_during_probe {
-                let cancel = AtomicBool::new(false);
-                let timeout = Duration::from_secs(2);
-                assert_eq!(session.event(&cancel, timeout).unwrap(), "session_ready");
-                assert_eq!(
-                    session.event(&cancel, timeout).unwrap_err().to_string(),
-                    NODE_CONTROL_ENDED_REASON
-                );
+    fn preserves_session_failure_during_poll_and_after_worker_exit() {
+        for (event, reason) in [
+            (NODE_CONTROL_ENDED, NODE_CONTROL_ENDED_REASON),
+            (CAPTURE_FAILED, CAPTURE_FAILED_REASON),
+        ] {
+            for read_during_probe in [false, true] {
+                let mut worker = Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "printf '%s\\n' \"$@\"; exit 1",
+                        "fixture",
+                        "session_ready",
+                        event,
+                        "stop_result=0",
+                    ])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut session = Namespace {
+                    component_build: 5263,
+                    _component_lease: None,
+                    input: None,
+                    output: BufReader::new(worker.stdout.take().unwrap()),
+                    worker,
+                    uplink: None,
+                    host: None,
+                    live_route: false,
+                    network: None,
+                    metrics: None,
+                    worker_failure: None,
+                };
+                if read_during_probe {
+                    let cancel = AtomicBool::new(false);
+                    let timeout = Duration::from_secs(2);
+                    assert_eq!(session.event(&cancel, timeout).unwrap(), "session_ready");
+                    assert_eq!(
+                        session.event(&cancel, timeout).unwrap_err().to_string(),
+                        reason
+                    );
+                }
+                assert!(!session.worker.wait().unwrap().success());
+                assert_eq!(session.running().unwrap_err().to_string(), reason);
             }
-            assert!(!session.worker.wait().unwrap().success());
-            assert_eq!(
-                session.running().unwrap_err().to_string(),
-                NODE_CONTROL_ENDED_REASON
-            );
         }
     }
 }

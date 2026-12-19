@@ -1,11 +1,9 @@
 [Unit]
 Description=uu-linux-hybrid control service
+ConditionGroup=uu-linux-hybrid
 
 [Service]
 Type=exec
 Environment=UU_HOST_INGRESS=1
 ExecStart="@PREFIX@/bin/uu-linux-hybrid-controld"
 TimeoutStopSec=30s
-
-[Install]
-WantedBy=default.target

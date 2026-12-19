@@ -1,0 +1,36 @@
+#!/bin/bash
+# Run before package files disappear. Never read or change users' home directories.
+set -euo pipefail
+group=uu-linux-hybrid
+socket=$group-hostd.socket
+exec 9</usr/local
+flock -n 9 || { echo '授权操作进行中，请稍后重试。' >&2; exit 1; }
+if [[ -e /etc/systemd/system/$socket || -e /usr/local/lib/$group/hostd.state ]]; then
+    echo '发现独立安装的 hostd，保留其服务和授权。'
+    exit 0
+fi
+if [[ -d /run/systemd/system ]]; then
+    systemctl stop "$socket"
+    # Include lingering user managers. Contact each bus as its owner.
+    for bus in /run/user/[0-9]*/bus; do
+        [[ -S $bus ]] || continue
+        runtime=${bus%/bus}
+        uid=${runtime##*/}
+        [[ $uid =~ ^[0-9]+$ ]] || continue
+        userctl=(setpriv --reuid="$uid" --regid="$(id -g "$uid")" --clear-groups
+                 env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" systemctl --user)
+        fragment=$("${userctl[@]}" show "$group.service" -p FragmentPath --value)
+        if [[ $fragment == /usr/lib/systemd/user/$group.service ]]; then
+            "${userctl[@]}" stop "$group.service"
+        fi
+    done
+    systemctl stop "$group-hostd@*.service"
+    failed=$(systemctl list-units --failed --no-legend "$group-hostd@*.service")
+    [[ -z $failed ]] || { echo '请检查 hostd 网络回滚失败记录。' >&2; exit 1; }
+fi
+systemctl disable "$socket"
+members=$(awk -F: '$1=="uu-linux-hybrid" {print $4}' /etc/group)
+IFS=, read -ra users <<< "$members"
+for user in "${users[@]}"; do
+    gpasswd -d "$user" "$group"
+done

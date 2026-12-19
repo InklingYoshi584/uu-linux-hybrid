@@ -324,6 +324,17 @@ impl Components {
         Ok(())
     }
 
+    pub(crate) fn purge(&self) -> io::Result<()> {
+        self.with_update_lock(|| {
+            self.apply(Action::Delete(None))?;
+            let path = self.root.join("retention");
+            if path.is_file() {
+                fs::remove_file(path)?;
+            }
+            Ok(())
+        })
+    }
+
     fn apply(&self, action: Action) -> io::Result<()> {
         let versions = trusted_dir(&self.root.join("versions"))?;
         match action {

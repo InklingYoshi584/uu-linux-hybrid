@@ -35,6 +35,8 @@ PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 
 ### Arch 包验收
 
+普通用户构建后运行 `scripts/check-native-purge`，检查预览、符号链接、自定义目录、未知文件和重复清理。Arch 的卸载钩子以 hostd 文件的 Remove 事件为准，使用 PreTransaction 和 AbortOnFail。分别测同名升级、同事务双向换包与实际删除，只有最后一种应撤销授权。卸载时在独立环境建立活跃的 hostd 租约，核对 DNS、策略路由、网卡和 nftables 表清单恢复，用户进程退出。
+
 按[构建两个 Arch 包](manual-install.md#构建两个-arch-包)生成同一版本的源码包与二进制包。比较包内 `usr/` 的文件名、模式和摘要，尤其是两个守护程序。包内不得出现网易组件。用隔离系统测试以下路径。
 
 1. 首装时确认 sysusers 创建专属组，安装程序没有添加成员或启用服务。按[原生授权步骤](manual-install.md#arch-linux-本地包)启动，确认网页发行版本和宿主接入配置。

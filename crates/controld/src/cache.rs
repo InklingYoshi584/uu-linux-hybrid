@@ -15,7 +15,7 @@ use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 
 type Error = (StatusCode, String);
 
-fn usage(root: &Path) -> io::Result<u64> {
+pub(crate) fn usage(root: &Path) -> io::Result<u64> {
     let meta = match root.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         result => result?,

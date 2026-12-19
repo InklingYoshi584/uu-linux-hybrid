@@ -28,7 +28,7 @@ def check(root, prefix, overrides=None):
     service = f"{system}/uu-linux-hybrid-hostd@.service"
     unit = f"{user}/uu-linux-hybrid.service"
     host_files = {host, socket, service, f"{groups}/uu-linux-hybrid.conf"}
-    control_files = {control, helper, unit}
+    control_files = {control, helper, unit, f"{user}/default.target.wants/uu-linux-hybrid.service"}
 
     def staged(path):
         return root / path.lstrip("/")
@@ -65,6 +65,8 @@ def check(root, prefix, overrides=None):
     run("install", host_files | control_files)
     run("install", host_files | control_files)
     assert staged(helper).read_bytes() == Path("packaging/native-helper").read_bytes()
+    assert "ConditionGroup=uu-linux-hybrid" in staged(unit).read_text()
+    assert staged(f"{user}/default.target.wants/uu-linux-hybrid.service").resolve() == staged(unit)
     assert "Environment=UU_HOST_INGRESS=1" in staged(unit).read_text()
     assert "SocketGroup=uu-linux-hybrid" in staged(socket).read_text()
     assert "SocketMode=0660" in staged(socket).read_text()

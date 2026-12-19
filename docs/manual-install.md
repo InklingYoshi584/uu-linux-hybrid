@@ -1,6 +1,6 @@
 # 手动构建安装
 
-以下命令均从源码仓库根目录执行。两种方式任选一种。宿主机网络授权的作用和范围见[辅助服务说明](container.md#安装和卸载的范围)。已有授权时无需重复安装。容器安装器会将调用 sudo 的用户加入 `uu-linux-hybrid` 组。原生安装时按下文手动加组。首次加入后请注销所有会话并重新登录。
+以下命令均从源码仓库根目录执行。两种方式任选一种。宿主机网络授权的作用和范围见[辅助服务说明](container.md#安装和卸载的范围)。已有授权时无需重复安装。容器安装器会将调用 sudo 的用户加入 `uu-linux-hybrid` 组。原生安装用下文的 helper 授权。首次加入后请注销所有会话并重新登录。
 
 原生构建自动读取当前 Git 提交。镜像构建通过 `UU_BUILD_COMMIT` 传入完整提交号。源码包没有 Git 信息时显示「未知」，不影响使用。构建时间默认取编译时刻，支持 `SOURCE_DATE_EPOCH`。
 
@@ -65,7 +65,7 @@ uu-linux-hybrid-helper install
 
 [原生 helper](../packaging/native-helper) 需要 Bash、sudo、shadow、util-linux 和 systemd。请用运行 Steam 的普通用户执行。它会列出需要执行的命令，输入 y 后才按需调用 sudo。已经配置好的项目会跳过，失败后可以直接重试。
 
-首次加入 `uu-linux-hybrid` 组后，注销全部会话并重新登录，控制端将自动启动。运行 `uu-linux-hybrid-helper status` 查看账号授权、用户管理器的实际组权限和两个单元的状态。如果启用了 linger，用户管理器可能一直未重启，可保存工作后重启电脑。
+用户服务由软件包的 `default.target.wants` 链接拉起，`ConditionGroup` 只允许授权组成员启动。无需单独 enable。首次加入 `uu-linux-hybrid` 组后，注销全部会话并重新登录，控制端将自动启动。运行 `uu-linux-hybrid-helper status` 查看账号授权、用户管理器的实际组权限和两个单元的状态。如果启用了 linger，用户管理器可能一直未重启，可保存工作后重启电脑。
 
 只安装 hostd 时没有原生 helper。创建组并刷新系统单元后，手动执行 `sudo usermod -aG uu-linux-hybrid "$(id -un)"` 和 `sudo systemctl enable --now uu-linux-hybrid-hostd.socket`。
 
@@ -73,7 +73,9 @@ uu-linux-hybrid-helper install
 
 ### 停止与卸载
 
-先运行 `uu-linux-hybrid-helper uninstall`。它会停止并禁用当前用户的控制端，撤销当前用户的组授权。还有其他授权用户时会保留系统套接字，此时请保留共享安装。旧会话的组权限在注销后失效。
+手动安装先运行 `uu-linux-hybrid-helper uninstall`。它会停止当前用户的控制端，撤销当前用户的组授权。还有其他授权用户时会保留系统套接字，此时请保留共享安装。旧会话的组权限在注销后失效。
+
+如需删除个人数据，在移除程序前用普通用户运行 `uu-linux-hybrid-helper purge`，核对路径和占用后确认。它同时撤销授权，清除默认 XDG 位置的托管组件、图片、整个项目 Wine 前缀、最近游戏、登录凭据和配置文件。外部密钥、未知组件文件及部分锁文件会保留。自定义目录请手动处理。
 
 手动安装且无人使用时，从源码根目录执行以下命令。系统组、配置、组件和账号数据会保留。
 
@@ -100,7 +102,7 @@ uu-linux-hybrid-helper install
 
 升级前停止加速，执行 `systemctl --user stop uu-linux-hybrid.service`。升级后再次运行 `uu-linux-hybrid-helper install` 即可补齐未启动的服务。
 
-卸载时先运行 `uu-linux-hybrid-helper uninstall`。确认没有其他授权用户后，用 `sudo pacman -R uu-linux-hybrid-bin` 或 `sudo pacman -R uu-linux-hybrid` 删除软件包。
+直接用 `sudo pacman -Rns uu-linux-hybrid-bin` 或 `sudo pacman -Rns uu-linux-hybrid` 卸载。卸载会停止本机所有使用该包的会话、回滚网络、禁用系统套接字并移除专属组的本地成员。保留系统组和个人数据。仅取消当前用户授权时使用 `uu-linux-hybrid-helper uninstall`。清除个人数据见[停止与卸载](#停止与卸载)。
 
 ## 发行版打包
 
@@ -113,7 +115,7 @@ make DESTDIR="${pkgdir:?请指定包暂存目录}" PREFIX=/usr install
 | 相对于 PREFIX 的路径 | 安装内容 |
 | --- | --- |
 | `bin/` | `uu-linux-hybrid-controld`、`uu-linux-hybrid-helper` |
-| `lib/systemd/user/` | `uu-linux-hybrid.service` |
+| `lib/systemd/user/` | `uu-linux-hybrid.service` 和 `default.target.wants/` 下的相对链接 |
 | `libexec/` | `uu-linux-hybrid-hostd` |
 | `lib/systemd/system/` | `uu-linux-hybrid-hostd.socket` 和 `uu-linux-hybrid-hostd@.service` |
 | `lib/sysusers.d/` | `uu-linux-hybrid.conf` |
@@ -125,7 +127,7 @@ make DESTDIR="${pkgdir:?请指定包暂存目录}" PREFIX=/usr install
 在装有 base-devel 的 Arch x86_64 环境中以普通用户操作。先安装 [运行依赖](../packaging/arch/PKGBUILD.in) 和 [构建依赖](../packaging/arch/source.in)。按 UTC 日期和当天序号填版本号。以下命令只打包 HEAD，在独立目录中执行 makepkg，不安装或发布。
 
 ```sh
-version=20261218.1
+version=20261219.1
 out=$(mktemp -d)
 git archive --prefix="uu-linux-hybrid-$version/" --format=tar.gz \
   -o "$out/uu-linux-hybrid-$version.tar.gz" HEAD \

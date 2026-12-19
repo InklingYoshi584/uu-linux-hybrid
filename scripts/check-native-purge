@@ -1,0 +1,26 @@
+#!/bin/bash
+# Use only synthetic data, no service or sudo.
+set -euo pipefail
+control=${1:-target/debug/uu-linux-hybrid-controld}
+root=$(mktemp -d)
+trap 'find "$root" -depth -delete' EXIT
+run() { env -i HOME="$root" PATH="$PATH" "$control" "$@"; }
+state=$root/.local/state/uu-linux-hybrid
+config=$root/.config/uu-linux-hybrid/config.toml
+mkdir -p "$state" "$(dirname "$config")"
+touch "$state"/{recent.json,account.cred,unknown} "$config"
+run --preview-purge
+test -f "$state/account.cred"
+ln -s unknown "$state/account.file.cred"
+if run --purge; then exit 1; fi
+unlink "$state/account.file.cred"
+echo 'cache_dir = "/custom"' >"$config"
+if run --purge; then exit 1; fi
+test -f "$state/account.cred"
+truncate -s 0 "$config"
+run --purge
+run --purge
+test -f "$state/unknown"
+test ! -e "$state/account.cred"
+test ! -e "$state/recent.json"
+test ! -e "$config"

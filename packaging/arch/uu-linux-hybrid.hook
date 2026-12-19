@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Remove
+Type = Path
+Target = usr/libexec/uu-linux-hybrid-hostd
+
+[Action]
+Description = Stop UU Linux Hybrid and restore host networking
+When = PreTransaction
+Exec = /usr/libexec/uu-linux-hybrid-remove
+AbortOnFail

@@ -70,18 +70,21 @@ pub fn get() -> io::Result<&'static Config> {
         .map_err(|reason| io::Error::other(reason.clone()))
 }
 
+pub(crate) fn xdg(key: &str, suffix: &str) -> Option<PathBuf> {
+    env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(suffix))
+        })
+}
+
 impl Config {
     fn load() -> io::Result<Self> {
         let cwd = env::current_dir()?;
-        let home = env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute());
-        let xdg = |key: &str, suffix: &str| {
-            env::var_os(key)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .or_else(|| home.as_ref().map(|home| home.join(suffix)))
-        };
         let explicit = env::var_os("UU_CONFIG").map(|p| cwd.join(p));
         let config = explicit.clone().or_else(|| {
             xdg("XDG_CONFIG_HOME", ".config").map(|path| path.join("uu-linux-hybrid/config.toml"))

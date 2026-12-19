@@ -8,6 +8,9 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn run(command: &OsStr, mut args: impl Iterator<Item = OsString>) -> Result {
     match (command.to_str(), args.next(), args.next()) {
+        (Some("--preview-purge" | "--purge"), None, None) => {
+            Ok(crate::purge::run(command == "--purge")?)
+        }
         (Some("--install-components"), Some(directory), None) => {
             let result = crate::components::Components::configured()?
                 .install_local(std::path::Path::new(&directory))?;

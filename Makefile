@@ -32,6 +32,8 @@ install:
 	install -Dm755 "$(RELEASE_DIR)/$(control)" "$(DESTDIR)$(PREFIX)/bin/$(control)"
 	install -Dm755 packaging/native-helper "$(DESTDIR)$(PREFIX)/bin/$(helper)"
 	$(call install_unit,$(user_service),$(USER_UNIT_DIR))
+	install -d "$(DESTDIR)$(USER_UNIT_DIR)/default.target.wants"
+	ln -sfn ../$(user_service) "$(DESTDIR)$(USER_UNIT_DIR)/default.target.wants/$(user_service)"
 
 install-host: check-layout
 	test -x "$(RELEASE_DIR)/$(host)"
@@ -48,6 +50,7 @@ define install_unit
 endef
 
 uninstall: uninstall-host
+	rm -f -- "$(DESTDIR)$(USER_UNIT_DIR)/default.target.wants/$(user_service)"
 	rm -f -- "$(DESTDIR)$(PREFIX)/bin/$(helper)" "$(DESTDIR)$(PREFIX)/bin/$(control)" "$(DESTDIR)$(USER_UNIT_DIR)/$(user_service)"
 
 uninstall-host: check-layout

@@ -5,7 +5,7 @@ version=${1:?expected YYYYMMDD.N}
 [[ $version =~ ^[0-9]{8}\.[1-9][0-9]*$ ]] || exit 2
 templates=$(dirname "$(realpath "$0")")
 base=uu-linux-hybrid
-release=3
+release=1
 export SRCDEST=$PWD PKGDEST=$PWD PKGEXT=.pkg.tar.zst
 build_package() {
     local name=$1 file=$2 template=$3 hash

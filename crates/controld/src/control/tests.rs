@@ -174,7 +174,7 @@ fn queries_two_games_on_one_restored_stream() {
                     "server": {"sid": "test-server", "name": "Test server"},
                     "array": [
                         {"type": "proxy", "ip": "192.0.2.10"},
-                        {"type": "tun2proxy", "ip": "192.0.2.11", "port": 42000, "id": "test-route-node"},
+                        {"type": "tun2proxy", "ip": "192.0.2.11", "sni_ip": "192.0.2.21", "port": 42000, "id": "test-route-node"},
                         {"type": "rproxy", "ip": "192.0.2.12"},
                     ],
                 }),
@@ -377,6 +377,7 @@ fn queries_two_games_on_one_restored_stream() {
     let mut grant = control.route_grant(&profile, 1, FIRST_GAME).unwrap();
     assert_eq!(grant.username, "test-channel@10000000000");
     assert_eq!(grant.disable_update_hosts, "one.example_!two.example");
+    assert_eq!(grant.sni.default_ip, Some("192.0.2.21".parse().unwrap()));
     assert_eq!(grant.tun_dns_mask, Some(11));
     assert!(grant.node_session.is_none());
     assert!(grant.node_login.is_none());

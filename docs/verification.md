@@ -111,6 +111,12 @@ Docker 单独验证。先用 `UU_HOST_GID=1234 docker compose -f compose.docker.
 | `--check-route-bridge` | 本地 HTTP、UDP 经官方 DLL 和 Linux TUN 往返 |
 | `--check-https-engine` | x64 Wine 下的 HTTPS helper 配置、证书校验与停止 |
 
+改动 SNI 配置或 Wine 启动参数时，指定本机组件目录后运行下面的测试。它需要可用的 Wine、`dig`、用户命名空间和 TUN，在断网环境用真实 DLL 检查显式中继和默认中继两类域名。测试单独创建临时 Wine 缓存，无需登录。
+
+```sh
+cargo test --locked --offline --bin uu-linux-hybrid-controld tun::sni_tests::sni_dns_mapping -- --ignored --exact
+```
+
 网页「诊断」的离线自检不访问官方节点。启用宿主接入时，手动自检会经现有套接字向 hostd 发送 `ping`，收到 `pong` 后退出，不创建网络租约。路由桥接需单独展开执行。切换组件或重置 Wine 后，确认引擎和桥接旧结果失效、操作日志仍保留。
 
 日志仅在内存中保留最近 80 次操作，每页 20 条。「复制日志」覆盖筛选后的所有页。「复制诊断信息」和日志复制保留固定项目名、结果、耗时及可识别的状态码，忽略自由文本。截图或补充原始错误时另行检查隐私。
@@ -139,7 +145,7 @@ Docker 单独验证。先用 `UU_HOST_GID=1234 docker compose -f compose.docker.
 - 控制连接可按需选 `--check-login-connection`、`--check-login-hello`、`--check-login-heartbeat` 或 `--check-login-guest`，分别验证连接、握手、心跳或访客初始化。均无需发码。
 - `--check-steam-route` 在独立网络中验证路由。追加 `chromium` 可用无头浏览器，需版本匹配的 Chromium 和 ChromeDriver。
 - `--check-steam-host-ingress` 在嵌套网络中验收系统 DNS、预先启动的 Chromium 和停止回滚。其他游戏可用 `--check-game-host-ingress <游戏ID> <域名或路径> [更多目标...]`。
-- 真实桌面还要从网页启动，核对实际浏览器和 Steam。检查目标分流、证书有效的 HTTPS 响应、本次 TUN 回包和无关域名解析。仅有 HTTP 200 不足以证明流量进入引擎。停止后对比解析配置、路由、临时网卡和防火墙规则。
+- 真实桌面还要从网页启动，核对实际浏览器和 Steam。选择「Steam 商店」时分别检查 `store.steampowered.com` 和 `steamcommunity.com`。检查目标分流、证书有效的 HTTPS 响应、本次 TUN 回包和无关域名解析。仅有 HTTP 200 不足以证明流量进入引擎。停止后对比解析配置、路由、临时网卡和防火墙规则。
 
 ## 安装验收与交接
 

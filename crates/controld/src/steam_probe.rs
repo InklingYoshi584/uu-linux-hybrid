@@ -62,12 +62,12 @@ pub fn run(client: Client) -> Result<()> {
     println!("已取得 Steam 智能匹配的路由节点授权。");
     println!(
         "官方路由引擎收到 {} 字节的域名规则。",
-        grant.sni_hosts.len()
+        grant.sni.hosts.len()
     );
-    let [offset, ext, update] = grant.sni_ports;
+    let sni = &grant.sni;
     println!(
-        "节点数据端口 {}，NetAsk 端口 {}，SNI 端口偏移 {offset}，扩展端口 {ext}，更新端口 {update}。",
-        grant.port, grant.netask_port
+        "节点数据端口 {}，NetAsk 端口 {}，SNI 端口偏移 {}，扩展端口 {}，更新端口 {}。",
+        grant.port, grant.netask_port, sni.port_offset, sni.extension_port, sni.update_port
     );
     session.finish_route(&grant, Some(client))?;
     drop(session.input.take());

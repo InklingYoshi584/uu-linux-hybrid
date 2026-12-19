@@ -73,7 +73,10 @@ pub fn start_engine_gateway(rules: &str, resolve_hosts: &str) -> io::Result<()> 
             let active = Arc::clone(&active);
             active.fetch_add(1, Ordering::Relaxed);
             thread::spawn(move || {
-                let _ = serve_engine_query(&listener, &packet, source, question, &host);
+                let output =
+                    crate::tun::route_dns(&host).and_then(|child| child.wait_with_output());
+                let reply = engine_reply(question, &packet, output);
+                let _ = listener.send_to(&reply, source);
                 active.fetch_sub(1, Ordering::Relaxed);
             });
         }
@@ -81,30 +84,58 @@ pub fn start_engine_gateway(rules: &str, resolve_hosts: &str) -> io::Result<()> 
     Ok(())
 }
 
-fn serve_engine_query(
-    listener: &UdpSocket,
-    packet: &[u8],
-    source: std::net::SocketAddr,
+// An empty reply tells hostd to use its original resolver immediately.
+// Never forward partial stdout from a failed lookup as an engine mapping.
+fn engine_reply(
     question: Question,
-    host: &str,
-) -> io::Result<()> {
-    let output = crate::tun::route_dns(host)?.wait_with_output()?;
+    packet: &[u8],
+    output: io::Result<std::process::Output>,
+) -> Vec<u8> {
+    let Ok(output) = output else {
+        return question.reply(packet, &[]);
+    };
+    if !output.status.success() {
+        return question.reply(packet, &[]);
+    }
     let answers = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| line.trim().parse::<Ipv4Addr>().ok())
         .take(32)
         .collect::<Vec<_>>();
-    if !output.status.success() || answers.is_empty() {
-        return Err(io::Error::other("引擎未返回该域名的 DNS 映射"));
-    }
-    listener.send_to(&question.reply(packet, &answers), source)?;
-
-    Ok(())
+    question.reply(packet, &answers)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_lookups_always_answer_hostd() {
+        use std::{
+            os::unix::process::ExitStatusExt,
+            process::{ExitStatus, Output},
+        };
+        let packet = b"\x01\x02\x01\0\0\x01\0\0\0\0\0\0\x04test\x07example\0\0\x01\0\x01";
+        let q = Question::parse(packet).unwrap();
+        let output = |status, stdout: &[u8]| {
+            Ok(Output {
+                status: ExitStatus::from_raw(status << 8),
+                stdout: stdout.into(),
+                stderr: vec![],
+            })
+        };
+        for result in [
+            Err(io::ErrorKind::NotFound.into()),
+            output(9, b"192.0.2.9"),
+            output(0, b""),
+        ] {
+            assert_eq!(engine_reply(q, packet, result), q.reply(packet, &[]));
+        }
+        assert_eq!(
+            engine_reply(q, packet, output(0, b"192.0.2.9\n")),
+            q.reply(packet, &[Ipv4Addr::new(192, 0, 2, 9)])
+        );
+    }
 
     #[test]
     fn accepts_unescaped_dots_in_official_ascii_domain_patterns() {

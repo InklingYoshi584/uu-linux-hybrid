@@ -690,8 +690,11 @@ fn write_route_grant(output: &mut impl Write, grant: &RouteGrant) -> io::Result<
         ];
         xor_key = &session.xor_key;
     }
+    let sni = &grant.sni;
+    let default_ip = sni.default_ip.map(|ip| ip.to_string()).unwrap_or_default();
     let rules = [
-        grant.sni_hosts.as_str(),
+        sni.hosts.as_str(),
+        &default_ip,
         grant.resolve_hosts.as_str(),
         grant.disable_update_hosts.as_str(),
         grant.acl_rules.as_str(),
@@ -715,7 +718,11 @@ fn write_route_grant(output: &mut impl Write, grant: &RouteGrant) -> io::Result<
     }
     output.write_all(&grant.port.to_le_bytes())?;
     output.write_all(&grant.netask_port.to_le_bytes())?;
-    for port in grant.sni_ports {
+    for port in [
+        sni.port_offset,
+        i32::from(sni.extension_port),
+        i32::from(sni.update_port),
+    ] {
         output.write_all(&port.to_le_bytes())?;
     }
     output.write_all(&[grant.tun_dns_mask.unwrap_or(u8::MAX)])?;
@@ -759,7 +766,7 @@ mod tests {
         let mut grant: RouteGrant = serde_json::from_value(serde_json::json!({
             "node": "192.0.2.1", "port": 42000, "netask_port": 42001,
             "username": "fixture", "password": "fixture", "game": "fixture",
-            "sni_hosts": "", "sni_ports": [0, 0, 0]
+            "sni": uu_linux_hybrid::acceleration::SniConfig::default()
         }))
         .unwrap();
         let mut wire = Vec::new();
@@ -767,6 +774,8 @@ mod tests {
         assert_eq!(&wire[17..27], &[0; 10]);
         assert!(wire.ends_with(&[0, 0]));
 
+        grant.sni.hosts = "lab.example".into();
+        grant.sni.default_ip = Some("192.0.2.21".parse().unwrap());
         grant.acl_rules = "whitelist,198.51.100.9/32:443".into();
         grant.node_session = Some(RouteNodeSession {
             id: 4242.try_into().unwrap(),
@@ -781,6 +790,8 @@ mod tests {
         wire.clear();
         write_route_grant(&mut wire, &grant).unwrap();
         assert_eq!(&wire[17..27], &[0x92, 0x10, 0, 0, 1, 5, 1, 1, 0, 1]);
+        let rules = b"\x0b\x00lab.example\x0a\x00192.0.2.21\x00\x00\x00\x00";
+        assert!(wire.windows(rules.len()).any(|chunk| chunk == rules));
         assert!(wire.ends_with(b"\x1d\x00whitelist,198.51.100.9/32:443\x0b\x00fixture-key"));
     }
 }

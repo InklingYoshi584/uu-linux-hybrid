@@ -55,6 +55,7 @@ WORD(ROUTE_PORT, 0x34, 4, ROUTE_SIZE);
 WORD(ROUTE_SESSION_ID, 0x70, 4, ROUTE_SIZE);
 WORD(ROUTE_DOMAIN_HOOK, 0x74, 4, ROUTE_SIZE);
 WORD(ROUTE_SNI_HOSTS, 0x12c, 24, ROUTE_SIZE);
+WORD(ROUTE_SNI_IP, 0x144, 24, ROUTE_SIZE);
 WORD(ROUTE_SNI_PORTS, 0x15c, 12, ROUTE_SIZE);
 WORD(ROUTE_NETASK_PORT, 0x168, 4, ROUTE_SIZE);
 WORD(ROUTE_RESOLVE_HOSTS, 0x16c, 24, ROUTE_SIZE);
@@ -169,7 +170,9 @@ static BOOL read_start_grant(uint32_t *config, assign_string assign) {
         assign(&config[offsets[i] / 4], text);
     }
     SecureZeroMemory(text, sizeof(text));
-    const unsigned rule_offsets[] = { ROUTE_SNI_HOSTS, ROUTE_RESOLVE_HOSTS, ROUTE_DISABLE_HOSTS, ROUTE_ACL };
+    const unsigned rule_offsets[] = {
+        ROUTE_SNI_HOSTS, ROUTE_SNI_IP, ROUTE_RESOLVE_HOSTS, ROUTE_DISABLE_HOSTS, ROUTE_ACL
+    };
     for (unsigned i = 0; i < ARRAYSIZE(rule_offsets); ++i) {
         uint16_t size;
         if (fread(&size, sizeof(size), 1, stdin) != 1 || size > 32768) return FALSE;

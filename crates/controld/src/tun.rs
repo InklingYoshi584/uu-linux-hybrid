@@ -332,7 +332,7 @@ fn run_bridge(
         if !grant.resolve_hosts.is_empty() {
             crate::host_link::configure_engine_resolver()?;
         }
-        crate::host_dns::start_engine_gateway(&grant.sni_hosts, &grant.resolve_hosts)?;
+        crate::host_dns::start_engine_gateway(&grant.sni.hosts, &grant.resolve_hosts)?;
     }
     let bridge = UdpSocket::bind("127.0.0.1:0")?;
     let mut process =
@@ -711,11 +711,10 @@ fn check_curl(output: Output, steam: bool) -> io::Result<Option<u16>> {
 }
 
 pub(crate) fn configure_uplink(grant: &RouteGrant) -> io::Result<()> {
-    let relays = route_sni_relays(&grant.sni_hosts);
-    let [offset, extension, update] = grant.sni_ports;
-    let sni_ports: BTreeSet<u16> = [443 + offset, extension, update]
+    let sni = &grant.sni;
+    let sni_ports: BTreeSet<u16> = u16::try_from(443 + sni.port_offset)
         .into_iter()
-        .filter_map(|port| u16::try_from(port).ok())
+        .chain([sni.extension_port, sni.update_port])
         .filter(|&port| port != 0 && port != 443)
         .collect();
     let node_ports = BTreeSet::from([grant.port, grant.netask_port]);
@@ -733,7 +732,7 @@ pub(crate) fn configure_uplink(grant: &RouteGrant) -> io::Result<()> {
     );
     let mut route_ips = BTreeSet::from([grant.node]);
     if !sni_ports.is_empty() {
-        route_ips.extend(relays.iter().copied());
+        route_ips.extend(sni.relays());
         rules.push_str(&format!(
             "oifname \"{UPLINK}\" ip daddr {{ {} }} tcp dport {{ {} }} accept\n",
             nft_set(&route_ips),
@@ -770,29 +769,6 @@ fn configure_route(tun: &Tun) -> io::Result<()> {
     let sysctl = format!("/proc/sys/net/ipv4/conf/{}", tun.name);
     fs::write(format!("{sysctl}/accept_local"), "1")?;
     fs::write(format!("{sysctl}/rp_filter"), "0")
-}
-
-fn route_sni_relays(rules: &str) -> BTreeSet<Ipv4Addr> {
-    rules
-        .split('_')
-        .filter_map(|rule| rule.split_once(' ').map(|(_, targets)| targets))
-        .flat_map(|targets| targets.trim().split(','))
-        .filter_map(|target| target.split(':').next()?.trim().parse::<Ipv4Addr>().ok())
-        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
-        .collect()
-}
-
-#[cfg(test)]
-#[test]
-fn route_uplink_reads_relays_for_multiple_game_domain_rules() {
-    let rules =
-        "!first.example 192.0.2.89:1,192.0.2.90_++other.example 192.0.2.91_ignored localhost";
-    let expected = BTreeSet::from([
-        Ipv4Addr::new(192, 0, 2, 89),
-        Ipv4Addr::new(192, 0, 2, 90),
-        Ipv4Addr::new(192, 0, 2, 91),
-    ]);
-    assert_eq!(route_sni_relays(rules), expected);
 }
 
 fn nft_set<T: ToString>(values: &BTreeSet<T>) -> String {
@@ -1030,3 +1006,6 @@ fn ip(args: &[&str]) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod sni_tests;

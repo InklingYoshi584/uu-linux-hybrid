@@ -10,7 +10,7 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::acceleration::{Profile, Zone, ZoneReply};
+use crate::acceleration::{Profile, SniConfig, Zone, ZoneReply};
 
 pub use route_node::{NodeControl, NodeRejection, PendingNodeConnection, connect_node_control};
 use transport::Session;
@@ -241,7 +241,7 @@ pub struct RouteGrant {
     pub username: String,
     pub password: String,
     pub game: String,
-    pub sni_hosts: String,
+    pub sni: SniConfig,
     #[serde(default)]
     pub resolve_hosts: String,
     #[serde(default)]
@@ -250,7 +250,6 @@ pub struct RouteGrant {
     pub acl_rules: String,
     #[serde(default)]
     pub tun_dns_mask: Option<u8>,
-    pub sni_ports: [i32; 3],
     #[serde(default)]
     pub node_session: Option<RouteNodeSession>,
     #[serde(default)]
@@ -532,12 +531,11 @@ impl GameControl {
             username: format!("{channel}@{}", self.login_id),
             password: String::new(),
             game: gid.to_owned(),
-            sni_hosts: profile.route_sni_hosts(),
+            sni: profile.route_sni(index)?,
             resolve_hosts: profile.route_resolve_hosts(),
             disable_update_hosts: profile.route_disable_update_hosts(),
             acl_rules: String::new(),
             tun_dns_mask: profile.tun_dns_mask(),
-            sni_ports: profile.route_sni_ports()?,
             node_session: None,
             node_login: None,
         })

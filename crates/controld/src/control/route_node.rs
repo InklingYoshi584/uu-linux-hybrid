@@ -566,7 +566,7 @@ mod tests {
             "node": "127.0.0.1", "port": endpoint.port(), "netask_port": 42001,
             "username": "fixture-account@10000000000", "password": "fixture-authorization-password",
             "game": "fixture-game",
-            "sni_hosts": "", "sni_ports": [0, 0, 0],
+            "sni":crate::acceleration::SniConfig::default(),
             "node_login": {
                 "game_name": "Fixture Game", "zone_id": "fixture-zone", "zone_name": "Fixture Zone",
                 "server_id": "fixture-server", "server_name": "Fixture Server",

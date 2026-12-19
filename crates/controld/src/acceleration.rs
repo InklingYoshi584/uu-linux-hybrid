@@ -1,3 +1,6 @@
+mod sni;
+pub use sni::SniConfig;
+
 use std::{cmp::Ordering, io};
 
 use serde::{Deserialize, Serialize};
@@ -486,42 +489,6 @@ impl Profile {
     pub fn tun_dns_mask(&self) -> Option<u8> {
         let value = self.fields.get("game")?.get("tun_dns_cheat")?.as_i64()?;
         i32::try_from(value).ok().map(|value| (value & 0x0f) as u8)
-    }
-
-    pub(crate) fn route_sni_hosts(&self) -> String {
-        let hosts = |key| self.domain_rules(key).collect::<Vec<_>>().join("_");
-        let mut rules = hosts("tun2proxy_sni_host2");
-        let cdn = hosts("cdn_sni_host2");
-        // The 5256 callback skips the '!' form and strips a leading '#' before appending.
-        if !cdn.is_empty() && !cdn.starts_with('!') {
-            if !rules.is_empty() {
-                rules.push('_');
-            }
-            rules.push_str(cdn.strip_prefix('#').unwrap_or(&cdn));
-        }
-        rules
-    }
-
-    pub(crate) fn route_sni_ports(&self) -> io::Result<[i32; 3]> {
-        let mut ports = [0; 3];
-        for (index, key) in [
-            "sni_port_map",
-            "sni_ext_port_map",
-            "update_sni_ext_port_map",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if let Some(value) = self.fields.get(key) {
-                let min = if index == 0 { -65_535 } else { 0 };
-                ports[index] = value
-                    .as_i64()
-                    .filter(|port| (min..=65_535).contains(port))
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "域名规则端口无效"))?
-                    as i32;
-            }
-        }
-        Ok(ports)
     }
 
     pub(crate) fn from_reply(

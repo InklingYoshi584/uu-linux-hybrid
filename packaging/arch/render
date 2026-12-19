@@ -1,0 +1,19 @@
+#!/bin/bash
+# Generate AUR metadata from actual upstream archives. Run in the output directory.
+set -euo pipefail
+version=${1:?expected YYYYMMDD.N}
+kind=${2:?expected source or bin}
+[[ $version =~ ^[0-9]{8}\.[1-9][0-9]*$ ]]
+templates=$(dirname "$(realpath "$0")")
+name=uu-linux-hybrid
+case "$kind" in
+    source) file=$name-$version.tar.gz; url="archive/refs/tags/v$version.tar.gz" ;;
+    bin) file=$name-$version-arch-x86_64.tar.gz; url="releases/download/v$version/$file"; name+=-bin ;;
+    *) exit 2 ;;
+esac
+hash=$(sha256sum "$file")
+mkdir -p "$name"
+sed -e "s/@NAME@/$name/" -e "s/@VERSION@/$version/" -e "s|@URL@|$url|" \
+    -e "s/@FILE@/$file/" -e "s/@SHA256@/${hash%% *}/" \
+    "$templates/PKGBUILD.in" "$templates/$kind.in" > "$name/PKGBUILD"
+(cd "$name" && makepkg --printsrcinfo >.SRCINFO)

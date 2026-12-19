@@ -1,0 +1,57 @@
+#!/bin/bash
+# Build only the committed tree. Keep local files and previous builds out of Docker.
+set -euo pipefail
+platform=$1
+version=$2
+[[ $version =~ ^[0-9]{8}\.[1-9][0-9]*$ ]]
+UU_BUILD_COMMIT=$(git rev-parse HEAD)
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "$UU_BUILD_COMMIT")
+export UU_BUILD_COMMIT SOURCE_DATE_EPOCH UU_RELEASE_VERSION=$version
+tmp=$(mktemp -d)
+trap 'find "$tmp" -depth -delete' EXIT
+base=uu-linux-hybrid-$version
+git archive --format=tar.gz --prefix="$base/" "$UU_BUILD_COMMIT" >"$tmp/$base.tar.gz"
+run=(docker run --rm -v "$tmp:/work" -e UU_RELEASE_VERSION -e UU_BUILD_COMMIT -e SOURCE_DATE_EPOCH)
+# Variable references inside the shell programs below are expanded in the container.
+# shellcheck disable=SC2016
+case "$platform" in
+    arch)
+        file=$base-arch-x86_64.tar.gz
+        "${run[@]}" archlinux:base-devel bash -ec '
+            pacman -Syu --needed --noconfirm wine libpcap 7zip bind curl iproute2 nftables slirp4netns openssl systemd rust mingw-w64-gcc npm nodejs sudo
+            useradd -m builder
+            cd /home/builder
+            base=uu-linux-hybrid-$UU_RELEASE_VERSION
+            cp "/work/$base.tar.gz" .
+            tar -xzf "$base.tar.gz" "$base/packaging/arch"
+            runuser -u builder -- "$base/packaging/arch/build" "$UU_RELEASE_VERSION"
+            cp "$base-arch-x86_64.tar.gz" /work/
+        ' ;;
+    deb)
+        file=uu-linux-hybrid_${version}-1_amd64.deb
+        "${run[@]}" -w /src node:24-trixie-slim bash -ec '
+            tar -xzf /work/*.tar.gz --strip-components=1
+            npm --prefix web ci
+            npm --prefix web run build
+            tar -cf /work/web.tar web/dist
+        '
+        "${run[@]}" -w /src -e UU_WEB_DIST=web/dist rust:1.100-trixie bash -ec '
+            tar -xzf /work/*.tar.gz --strip-components=1
+            tar -xf /work/web.tar
+            apt-get update
+            apt-get install -y --no-install-recommends gcc-mingw-w64-i686
+            cargo test --workspace --locked
+            make build
+            scripts/check-install-layout
+            packaging/deb/build "$UU_RELEASE_VERSION" /work
+        '
+        "${run[@]}" debian:trixie-slim bash -ec '
+            dpkg --add-architecture i386
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /work/*.deb
+            getent group uu-linux-hybrid
+            dpkg --purge uu-linux-hybrid
+        ' ;;
+    *) exit 2 ;;
+esac
+install -Dm644 "$tmp/$file" "target/native/$file"

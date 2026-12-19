@@ -1,0 +1,56 @@
+#!/bin/bash
+# Run on the maintainer's Arch workstation. SSH stays on this machine.
+set -euo pipefail
+(( $# <= 1 )) || { echo "用法：$0 [vYYYYMMDD.N]" >&2; exit 2; }
+repo=Scarecrow928/uu-linux-hybrid
+base=uu-linux-hybrid
+url=https://github.com/$repo
+tag=${1:-$(gh release view --repo "$repo" --json tagName --jq .tagName)}
+[[ $tag =~ ^v[0-9]{8}\.[1-9][0-9]*$ ]] || { echo '需要 vYYYYMMDD.N'; exit 1; }
+version=${tag#v}
+templates=$(dirname "$(realpath "$0")")/../packaging/arch
+tmp=$(mktemp -d)
+trap 'find "$tmp" -depth -delete' EXIT
+cd "$tmp"
+arch=$base-$version-arch-x86_64.tar.gz
+src=$base-$version.tar.gz
+curl -fsSL "$url/archive/refs/tags/$tag.tar.gz" -o "$src"
+for file in SHA256SUMS "$arch"; do
+    curl -fsSL "$url/releases/download/$tag/$file" -o "$file"
+done
+digest=$(sha256sum "$arch")
+grep -Fxq "$digest" SHA256SUMS || { echo 'Arch 归档校验失败'; exit 1; }
+# makepkg evaluates PKGBUILD. Only run the locally reviewed templates.
+for file in render PKGBUILD.in source.in bin.in; do
+    tar -xOf "$src" "$base-$version/packaging/arch/$file" | cmp - "$templates/$file" ||
+        { echo "打包模板有变化，请检出并检查 $tag 后重试。"; exit 1; }
+done
+pending=()
+for kind in source bin; do
+    name=$base
+    if [[ $kind == bin ]]; then name+=-bin; fi
+    git -c init.defaultBranch=master clone "ssh://aur@aur.archlinux.org/$name.git" "$name"
+    [[ ! -L $name/.SRCINFO && ! -L $name/PKGBUILD ]] || { echo "$name 包含异常链接"; exit 1; }
+    if [[ -f $name/.SRCINFO ]]; then
+        old=$(awk '$1=="pkgver" {print $3;exit}' "$name/.SRCINFO")
+        [[ -n $old ]] || { echo "$name 缺少 pkgver"; exit 1; }
+        comparison=$(vercmp "$version" "$old")
+        case "$comparison" in
+            -1) echo "$name 已有更高版本 $old"; exit 1 ;;
+            0) echo "$name 已是 $version"; continue ;;
+            1) ;;
+            *) echo "$name 版本比较失败"; exit 1 ;;
+        esac
+    fi
+    "$templates/render" "$version" "$kind"
+    git -C "$name" add PKGBUILD .SRCINFO
+    git -C "$name" --no-pager diff --cached
+    pending+=("$name")
+done
+(( ${#pending[@]} )) || exit 0
+read -r -p "发布 ${pending[*]} $tag 到 AUR？[y/N] " answer
+[[ $answer == [yY] ]] || exit 0
+for name in "${pending[@]}"; do
+    git -C "$name" commit -m "Update to $version"
+    git -C "$name" push origin HEAD:master
+done

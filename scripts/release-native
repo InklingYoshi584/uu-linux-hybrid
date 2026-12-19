@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+version=$1
+[[ $version =~ ^[0-9]{8}\.[1-9][0-9]*$ ]]
+tag=v$version
+cd target/native
+deb=uu-linux-hybrid_${version}-1_amd64.deb
+arch=uu-linux-hybrid-$version-arch-x86_64.tar.gz
+test "$(dpkg-deb -f "$deb" Package)" = uu-linux-hybrid
+test "$(dpkg-deb -f "$deb" Version)" = "$version-1"
+test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+tar -tzf "$arch" usr/bin/uu-linux-hybrid-controld >/dev/null
+sha256sum "$arch" "$deb" >SHA256SUMS
+# An existing tag may point to another commit. API errors must also stop publication.
+refs=$(gh api "repos/{owner}/{repo}/git/matching-refs/tags/$tag" --jq '.[].ref')
+releases=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' --jq '.[].tag_name')
+if grep -Fxq "refs/tags/$tag" <<<"$refs" || grep -Fxq "$tag" <<<"$releases"; then
+    echo "Release $tag 已存在，请检查标签和草稿。" >&2
+    exit 1
+fi
+gh release create "$tag" --draft --target "$GITHUB_SHA" --title "$tag" --generate-notes "$arch" "$deb" SHA256SUMS
+verify=$(mktemp -d)
+trap 'find "$verify" -depth -delete' EXIT
+gh release download "$tag" --dir "$verify"
+cmp SHA256SUMS "$verify/SHA256SUMS"
+(cd "$verify" && sha256sum -c SHA256SUMS)
+gh release edit "$tag" --draft=false --latest

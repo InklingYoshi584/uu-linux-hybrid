@@ -42,9 +42,19 @@ PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 1. 首装时确认 sysusers 创建专属组，安装程序没有添加成员或启用服务。按[原生授权步骤](manual-install.md#arch-linux-本地包)启动，确认网页发行版本和宿主接入配置。
    用普通用户检查 helper 的 status、拒绝确认、sudo 失败重试、重复安装和卸载。分别验证用户管理器刷新组权限前后、单元部分停用和其他用户仍在授权组时的行为。
 2. 运行网页离线自检，查看 `systemctl show uu-linux-hybrid-hostd.socket -p NAccepted` 的增量和网页授权结果。用空前缀验证安装和本地路由桥接。
-3. 停止用户服务，重装或升级软件包，检查两个单元的启用状态、已选组件和游戏目录。正常卸载后检查套接字、二进制和单元均已移除，用户数据仍在。对另一包重复安装检查。
+3. 停止用户服务，重装或升级软件包，检查系统套接字、用户服务按组自启、已选组件和游戏目录。正常卸载后检查套接字、二进制和单元均已移除，用户数据仍在。对另一包重复安装检查。
 
 在真实 Arch 桌面验收时，确认注销后组权限、登录恢复、Steam 实际流量和停止后 DNS 与路由回滚。隔离容器的 socket 自检只验证授权通信。
+
+### Debian 13 包验收
+
+在启用 systemd 的隔离 amd64 环境中启用 i386，用 APT 安装本地包。检查 sysusers 创建专属组，普通用户首次执行 helper 后重新登录，验证按组启动、重复安装、版本升级和离线引擎自检。保持已有授权，检查升级不会触发移除逻辑。
+
+只在授权的测试环境使用已保存会话。启动 Steam 商店路由，验证一次社区 HTTPS，再在加速中移除软件包。检查主进程退出、hostd 的回滚结果、网络快照和组成员，随后执行 dpkg purge，确认个人数据保留。无 systemd 的镜像安装测试只覆盖依赖与维护脚本的离线路径。
+
+## 原生发布
+
+按[原生发布](release.md)验证两套构建和工作流语法。检查同日序号跨越 9 后仍按数字递增。用本地模拟的 gh 验证标签冲突、同名草稿、查询失败和附件损坏均不能公开发布。AUR 测试用两个本地裸 Git 仓库，覆盖取消、拒绝降级、重复发布和第二次推送失败后重试。真实发布由维护者操作。
 
 ## GHCR 发布
 
@@ -55,7 +65,7 @@ podman build --platform linux/amd64 -t localhost/uu-linux-hybrid:check .
 CONTAINER_ENGINE=podman scripts/check-image localhost/uu-linux-hybrid:check
 ```
 
-推送到 `main` 时，若改动仅涉及 `docs/` 或 Markdown 文件，跳过镜像构建。其他推送自动构建，冒烟测试通过后只发布 `ghcr.io/scarecrow928/uu-linux-hybrid:latest`。发布任务串行执行，避免中断正在进行的清理。Actions 中的手动运行只构建和测试。检查包含架构、默认入口、本地健康检查、安装器载荷、Compose 文件和已知网易组件文件名。Wine 自带的系统 DLL 属于运行依赖。
+推送到 `main` 时，若改动仅涉及 `docs/` 或 Markdown 文件，跳过镜像构建。其他推送自动构建，冒烟测试通过后只发布 `ghcr.io/scarecrow928/uu-linux-hybrid:latest`。发布任务串行执行，避免中断正在进行的清理。手动运行 Container image 只构建和测试。检查包含架构、默认入口、本地健康检查、安装器载荷、Compose 文件和已知网易组件文件名。Wine 自带的系统 DLL 属于运行依赖。
 
 工作流使用内置 GITHUB_TOKEN，权限为 contents 只读、packages 可写。仅构建 amd64，关闭 provenance 和 SBOM。推送后匿名拉取并校验提交号，确认远端为单镜像清单且包中唯一标签为对应的 latest，再清理无标签版本。清理失败时保留新镜像，检查包设置中 Manage Actions access 是否授予本仓库 Admin。
 

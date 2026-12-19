@@ -1,0 +1,60 @@
+name: Release native packages
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: native-release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.date.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: date
+        run: |
+          version=$(scripts/native-version)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+  build:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        platform: [arch, deb]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: scripts/build-native "${{ matrix.platform }}" "${{ needs.version.outputs.version }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-${{ matrix.platform }}
+          if-no-files-found: error
+          overwrite: true
+          path: |
+            target/native/uu-linux-hybrid-${{ needs.version.outputs.version }}-arch-x86_64.tar.gz
+            target/native/uu-linux-hybrid_${{ needs.version.outputs.version }}-1_amd64.deb
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: target/native
+      - run: scripts/release-native "${{ needs.version.outputs.version }}"
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,4 @@
+#!/bin/bash
+set -euo pipefail
+date=$(TZ=Asia/Shanghai date +%Y%m%d)
+git tag -l "v$date.*" | awk -F. -v date="$date" '$2 ~ /^[0-9]+$/ && NF==2 && $2+0>n {n=$2+0} END {print date "." n+1}'

@@ -1,0 +1,26 @@
+#!/bin/bash
+# Run in Debian 13 after building the workspace.
+set -euo pipefail
+version=${1:?expected YYYYMMDD.N}
+[[ $version =~ ^[0-9]{8}\.[1-9][0-9]*$ ]]
+[[ $(dpkg --print-architecture) == amd64 ]] || { echo "仅支持 amd64" >&2; exit 1; }
+out=${2:-target/native}
+mkdir -p "$out"
+root=$(mktemp -d)
+trap 'find "$root" -depth -delete' EXIT
+make PREFIX=/usr DESTDIR="$root" install
+install -Dm755 packaging/native-remove "$root/usr/libexec/uu-linux-hybrid-remove"
+install -Dm644 LICENSE "$root/usr/share/doc/uu-linux-hybrid/copyright"
+install -Dm755 -t "$root/DEBIAN" packaging/deb/prerm
+for script in postinst postrm; do install -m755 packaging/deb/reload "$root/DEBIAN/$script"; done
+cat >"$root/DEBIAN/control" <<META
+Package: uu-linux-hybrid
+Version: $version-1
+Architecture: amd64
+Section: net
+Priority: optional
+Maintainer: Scarecrow928 <Scarecrow928@users.noreply.github.com>
+Depends: libc6 (>= 2.41), libgcc-s1, systemd (>= 257), dbus-user-session, sudo, passwd, bash, util-linux, wine, wine32:i386, libpcap0.8t64:i386, 7zip, ca-certificates, curl, bind9-dnsutils, iproute2, nftables, openssl, slirp4netns
+Description: Unofficial Linux client for NetEase UU using Rust and Wine
+META
+dpkg-deb --root-owner-group --build "$root" "$out/uu-linux-hybrid_${version}-1_amd64.deb"

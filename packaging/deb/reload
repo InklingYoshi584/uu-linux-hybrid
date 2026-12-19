@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+case "$DPKG_MAINTSCRIPT_NAME:$1" in
+    postinst:configure) systemd-sysusers /usr/lib/sysusers.d/uu-linux-hybrid.conf ;;
+    postrm:remove) ;;
+    *) exit 0 ;;
+esac
+[ -d /run/systemd/system ] || exit 0
+systemctl daemon-reload
+for bus in /run/user/[0-9]*/bus; do
+    [ -S "$bus" ] || continue
+    runtime=${bus%/bus}
+    uid=${runtime##*/}
+    setpriv --reuid="$uid" --regid="$(id -g "$uid")" --clear-groups \
+        env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" \
+        systemctl --user daemon-reload || echo "Could not refresh user manager $uid" >&2
+done

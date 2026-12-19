@@ -1,6 +1,6 @@
 # 手动构建安装
 
-以下命令均从源码仓库根目录执行。两种方式任选一种。宿主机网络授权的作用和范围见[辅助服务说明](container.md#安装和卸载的范围)。已有授权时无需重复安装。容器安装器会将调用 sudo 的用户加入 `uu-linux-hybrid` 组。原生安装用下文的 helper 授权。首次加入后请注销所有会话并重新登录。
+构建命令从源码仓库根目录执行。原生包和容器共用宿主机网络服务，请选一种方式管理。宿主机网络授权的作用和范围见[辅助服务说明](container.md#安装和卸载的范围)。已有授权时无需重复安装。容器安装器会将调用 sudo 的用户加入 `uu-linux-hybrid` 组。原生安装用下文的 helper 授权。首次加入后请注销所有会话并重新登录。
 
 原生构建自动读取当前 Git 提交。镜像构建通过 `UU_BUILD_COMMIT` 传入完整提交号。源码包没有 Git 信息时显示「未知」，不影响使用。构建时间默认取编译时刻，支持 `SOURCE_DATE_EPOCH`。
 
@@ -54,7 +54,7 @@ sudo make install
 
 ### 授权与启动
 
-手动安装后先创建专属组并刷新单元。Arch 软件包由 pacman 完成这一步。
+手动安装后先创建专属组并刷新单元。Arch 和 Debian 的原生软件包会自动完成这一步。
 
 ```sh
 sudo systemd-sysusers /usr/local/lib/sysusers.d/uu-linux-hybrid.conf
@@ -89,9 +89,9 @@ systemctl --user daemon-reload
 
 ## Arch Linux 本地包
 
-两个包二选一。`uu-linux-hybrid` 从源码构建，`uu-linux-hybrid-bin` 使用预编译程序。尚未发布到 AUR。已有容器安装的 hostd 时，先停止加速并按[容器卸载说明](container.md#安装和卸载的范围)移除旧服务，避免 /etc 下的同名单元覆盖包内配置。
+两个包二选一。`uu-linux-hybrid` 从源码构建，`uu-linux-hybrid-bin` 使用预编译程序。AUR 的发布步骤见[原生发布](release.md)。已有容器安装的 hostd 时，先停止加速并按[容器卸载说明](container.md#安装和卸载的范围)移除旧服务，避免 /etc 下的同名单元覆盖包内配置。
 
-在软件包所在目录运行以下命令。源码包的文件名去掉 `-bin`。
+在只含一个版本的构建目录运行以下命令。源码包的文件名去掉 `-bin`。Release 中的 Arch 归档供 AUR 打包，不能直接交给 pacman。
 
 ```sh
 sudo pacman -U ./uu-linux-hybrid-bin-[0-9]*-x86_64.pkg.tar.zst
@@ -104,9 +104,17 @@ uu-linux-hybrid-helper install
 
 直接用 `sudo pacman -Rns uu-linux-hybrid-bin` 或 `sudo pacman -Rns uu-linux-hybrid` 卸载。卸载会停止本机所有使用该包的会话、回滚网络、禁用系统套接字并移除专属组的本地成员。保留系统组和个人数据。仅取消当前用户授权时使用 `uu-linux-hybrid-helper uninstall`。清除个人数据见[停止与卸载](#停止与卸载)。
 
+## Debian 13
+
+支持 amd64，安装前启用 i386 并更新 APT 索引，见 [README](../README.md#原生软件包)。包依赖系统 Wine、wine32 和 i386 libpcap。不要和容器版独立安装的 hostd 混用。安装不会自动授权，用普通用户运行 `uu-linux-hybrid-helper install`，按提示注销再登录。
+
+升级前停止加速，执行 `systemctl --user stop uu-linux-hybrid.service`，用 `sudo apt install ./新版文件名.deb` 安装，再运行 `uu-linux-hybrid-helper install`。本地安装不添加软件源。
+
+卸载用 `sudo apt remove uu-linux-hybrid`。会停止使用该包的加速服务并撤销组成员资格。即使用 `apt purge` 也保留个人数据、系统组和 i386 架构。需要删除个人数据时，卸载前运行 `uu-linux-hybrid-helper purge`。
+
 ## 发行版打包
 
-用普通用户完成构建，指定 `PREFIX=/usr` 和包管理器的临时根目录。安装规则只复制文件。创建组、刷新单元和卸载由目标发行版管理，使用者按需加入授权组并启用服务。
+用普通用户完成构建，指定 `PREFIX=/usr` 和包管理器的临时根目录。安装规则只复制文件。创建组、刷新单元和卸载由目标发行版管理，使用者按需运行 helper 授权。下表是 Makefile 的通用布局。两种原生包另带 `libexec/uu-linux-hybrid-remove`，由 Arch 的 ALPM 钩子或 Debian 的 prerm 在移除程序前执行。
 
 ```sh
 make DESTDIR="${pkgdir:?请指定包暂存目录}" PREFIX=/usr install
@@ -124,7 +132,7 @@ make DESTDIR="${pkgdir:?请指定包暂存目录}" PREFIX=/usr install
 
 ### 构建两个 Arch 包
 
-在装有 base-devel 的 Arch x86_64 环境中以普通用户操作。先安装 [运行依赖](../packaging/arch/PKGBUILD.in) 和 [构建依赖](../packaging/arch/source.in)。按 UTC 日期和当天序号填版本号。以下命令只打包 HEAD，在独立目录中执行 makepkg，不安装或发布。
+在装有 base-devel 的 Arch x86_64 环境中以普通用户操作。先安装 [运行依赖](../packaging/arch/PKGBUILD.in) 和 [构建依赖](../packaging/arch/source.in)。按上海日期和当天序号填版本号。以下命令打包 HEAD 的源码，使用工作目录中的打包脚本。先确认脚本与 HEAD 一致。makepkg 在独立目录中运行，不安装或发布。
 
 ```sh
 version=20261219.1
@@ -137,6 +145,4 @@ script="$PWD/packaging/arch/build"
 ls -l "$out"
 ```
 
-脚本先构建源码包，再将该包的 `usr/` 用作 `-bin` 的载荷。两个目录各自只需向 AUR 提交 `PKGBUILD` 与 `.SRCINFO`。它们引用 GitHub Release `v版本号` 下的源码归档和源码包生成的 `.pkg.tar.zst`。发布前须上传构建时计算过 SHA-256 的原文件，重新打包后要重新生成校验值。本地测试直接使用生成的包即可。
-
-Arch 构建链接系统 OpenSSL，沿用网页锁文件指定的 npm 镜像。设置页和诊断信息中的发行版本来自编译时的 `UU_RELEASE_VERSION`，与网易组件构建号独立。
+脚本从源码构建，抽取安装目录生成 Arch 二进制归档，再独立构建 `-bin` 包并比较两份安装内容。中间包只供本地测试。AUR 使用实际下载的 GitHub 标签归档计算校验值，不要直接提交本地测试的 PKGBUILD。详见[原生发布](release.md)。

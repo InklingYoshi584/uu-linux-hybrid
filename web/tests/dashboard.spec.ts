@@ -746,3 +746,27 @@ test('会话监控显示历史，切换包速率并在停止后释放', async ({
   await page.locator('.hero').getByText('停止加速').click()
   await expect(monitor).toHaveCount(0)
 })
+
+test('引擎异步失败后，详情与概览显示原因并可进入诊断', async ({ page }) => {
+  const backend = await fixture(page, { account: { ...signedOut, authenticated: true } })
+  let failed = false
+  await page.route('**/api/service', route => route.fulfill({ json: {
+    account_enabled: true, host_ingress: true, stopping: false,
+    last_failure: failed ? { id: 5, gid: game.id, game: game.name, detail: '路由引擎加载失败（126）' } : null,
+  } }))
+  await page.route('**/api/games/steam/start', route => {
+    backend.state.active = { ...session, ready: false }
+    return route.fulfill({ json: backend.state.active })
+  })
+  await page.goto('/#game/steam')
+  await page.getByRole('button', { name: '自动加速' }).click()
+  await expect(page.getByText('2/3')).toBeVisible()
+  backend.state.active = null
+  failed = true
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(page.getByRole('alert')).toContainText('126')
+  await page.goto('/#overview')
+  await expect(page.getByRole('alert')).toContainText('126')
+  await page.getByRole('link', { name: '查看诊断' }).click()
+  await expect(page).toHaveURL(/#debug$/)
+})

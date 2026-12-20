@@ -230,6 +230,7 @@ impl Components {
     fn inventory(&self) -> io::Result<Inventory> {
         let retention = self.retention()?;
         let active = self.active_version().ok().flatten().map(|(_, path)| path);
+        let broken = self.current().is_err();
         let mut items = vec![];
         if self.override_dir.is_none() && self.root.try_exists()? {
             let versions = self.root.join("versions");
@@ -238,12 +239,15 @@ impl Components {
                 for info in copies(&versions)? {
                     let current = active.as_ref() == Some(&info.path);
                     let dir = Directory::inspect(&info.path, false);
-                    let compatibility = dir
-                        .as_ref()
-                        .map_or(Compatibility::Broken, |d| d.compatibility(info.build));
+                    let compatibility = if current && broken {
+                        Compatibility::Broken
+                    } else {
+                        dir.as_ref()
+                            .map_or(Compatibility::Broken, |d| d.compatibility(info.build))
+                    };
                     items.push(Item {
                         info,
-                        active: current,
+                        active: current && !broken,
                         valid: compatibility == Compatibility::Compatible,
                         compatibility,
                         files: dir.map(|d| d.files).unwrap_or_default(),
@@ -551,6 +555,21 @@ mod tests {
             .to_str()
             .unwrap()
             .to_owned()
+    }
+
+    #[test]
+    fn corrupt_active_copy_is_not_advertised_after_restart() {
+        let root = test_scratch("damaged-active");
+        let store = new_store(&root.0);
+        install(&store, 5264);
+        let path = store.require().unwrap().directory.join("cache.data");
+        fs::write(path, []).unwrap();
+        for store in [store, new_store(&root.0)] {
+            assert!(store.current().is_err());
+            let items = store.inventory().unwrap().items;
+            assert!(!items[0].valid && !items[0].active);
+            assert_eq!(items[0].compatibility, Compatibility::Broken);
+        }
     }
 
     #[test]

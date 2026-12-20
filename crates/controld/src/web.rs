@@ -71,6 +71,7 @@ impl Access {
 
 #[derive(Clone)]
 pub struct Service {
+    pub run: crate::engine_run::EngineRun,
     pub settings: &'static crate::config::Config,
     pub management_auth: bool,
     pub journal: Journal,
@@ -79,6 +80,7 @@ pub struct Service {
 
 #[derive(Serialize)]
 struct ServiceStatus {
+    last_failure: Option<crate::engine_run::Failure>,
     account_enabled: bool,
     host_ingress: Option<bool>,
     host_disabled: bool,
@@ -149,6 +151,7 @@ async fn settings(State(service): State<Service>) -> Json<serde_json::Value> {
 
 async fn status(State(service): State<Service>) -> Json<ServiceStatus> {
     Json(ServiceStatus {
+        last_failure: service.run.failure(),
         account_enabled: !service.settings.lan_test,
         host_disabled: service.settings.ingress == crate::config::Ingress::Disabled,
         host_ingress: crate::host_link::check_authorization().ok(),

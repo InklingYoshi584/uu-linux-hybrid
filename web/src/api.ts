@@ -75,6 +75,7 @@ export type Activity = {
   component_build: number
 }
 export type ServiceState = {
+  last_failure?: { id: number; gid: string; game: string; detail: string } | null
   account_enabled: boolean
   host_disabled: boolean
   host_ingress: boolean | null

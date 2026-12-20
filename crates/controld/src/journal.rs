@@ -172,7 +172,12 @@ impl Journal {
         history.next_id += 1;
         let id = history.next_id;
         if history.operations.len() == MAX_OPERATIONS {
-            history.operations.pop_front();
+            let index = history
+                .operations
+                .iter()
+                .position(|r| r.outcome != Outcome::Running)
+                .unwrap_or(0);
+            history.operations.remove(index);
         }
         history.operations.push_back(Record {
             id,
@@ -345,6 +350,26 @@ fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_session_survives_log_rotation() {
+        let journal = Journal::default();
+        let session = journal.begin("test", "session", "long");
+        for _ in 0..MAX_OPERATIONS {
+            journal
+                .begin("test", "other", "short")
+                .finish(Outcome::Passed, "ok");
+        }
+        session.finish(Outcome::Failed, "failed");
+        let history = journal.snapshot();
+        assert_eq!(history.operations.len(), MAX_OPERATIONS);
+        assert!(
+            history
+                .operations
+                .iter()
+                .any(|r| r.name == "long" && r.outcome == Outcome::Failed)
+        );
+    }
 
     #[test]
     fn engine_reset_keeps_unrelated_checks_and_history() {

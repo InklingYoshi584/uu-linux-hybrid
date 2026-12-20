@@ -89,7 +89,7 @@ podman run --rm ghcr.io/scarecrow928/uu-linux-hybrid:latest helper export | bash
 | `UU_HOST_RELAY_SOCKET` | 容器内的中继套接字。用户中继转发到系统套接字，辅助服务还会校验用户和目标进程 |
 | `UU_HOST_INGRESS` | 镜像默认开启。完整版可用 `UU_CONTAINER_HOST_INGRESS=0` 关闭宿主流量接入 |
 | `volumes` | 数据目录可写。宿主设备标识、中继目录、可选配置和独立密钥只读 |
-| `healthcheck` | 镜像内的 `uu-linux-hybrid-health` 只检查本地管理 API，未登录也能通过。推荐版使用运行时默认间隔，完整版每 15 秒检查，超时 3 秒，连续失败 3 次标记异常 |
+| `healthcheck` | 镜像内的 `uu-linux-hybrid-health` 请求回环监听的 `/healthz`，正常返回 204，无需管理密码或网易账号。推荐版使用运行时默认间隔，完整版每 15 秒检查，超时 3 秒，连续失败 3 次标记异常 |
 | `stop_grace_period` | 给下载取消、引擎退出和网络清理预留 30 秒 |
 
 完整版中可取消相应行的注释来覆盖管理密码文件、Wine 和 wineserver。容器内的绝对路径须实际存在。环境变量优先于 [TOML 配置](configuration.md)。管理密码文件放在挂载的配置目录中，权限设为 `0600`。

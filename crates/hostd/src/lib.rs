@@ -344,7 +344,14 @@ fn service_state() -> io::Result<PathBuf> {
 }
 
 pub fn cleanup_service() -> io::Result<()> {
-    cleanup_lease(&service_state()?)
+    let path = service_state()?;
+    if path.try_exists()? {
+        let _lock = network_lock()?;
+        cleanup_lease(&path)?;
+    }
+    // Successful requests (including ping) leave no per-connection directory.
+    let _ = fs::remove_file(path.with_extension("pending"));
+    fs::remove_dir(path.parent().unwrap())
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -355,6 +362,31 @@ pub struct LeaseRecord {
 }
 
 pub fn cleanup_lease(path: &Path) -> io::Result<()> {
+    cleanup_with(path, HostLink::remove_named)
+}
+
+// A stale PID may now refer to an unrelated interface. Remove only the
+// lease-specific rules and require the old link to be gone before proceeding.
+pub fn recover_lease(path: &Path) -> io::Result<()> {
+    cleanup_with(path, |name| {
+        let output = Command::new("/usr/sbin/ip")
+            .args(["-j", "link", "show"])
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other("无法确认宿主机网卡状态"));
+        }
+        let links: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)?;
+        if links.iter().any(|link| link["ifname"] == name) {
+            return Err(io::Error::other(format!(
+                "上次网络回滚未完成，请检查 {name} 和 {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    })
+}
+
+fn cleanup_with(path: &Path, finish_link: impl FnOnce(&str) -> io::Result<()>) -> io::Result<()> {
     let LeaseRecord { pid, uid, id } = match fs::read(path) {
         Ok(data) => serde_json::from_slice(&data)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -362,7 +394,7 @@ pub fn cleanup_lease(path: &Path) -> io::Result<()> {
     };
     let dns = DnsRedirect::remove(&DnsRedirect::table(id));
     let routes = PolicyRoutes::remove_rule(&PolicyRoutes::table(id), &format!("{uid}-{uid}"));
-    let link = HostLink::remove_named(&HostLink::name(pid));
+    let link = finish_link(&HostLink::name(pid));
     dns.and(routes).and(link)?;
     fs::remove_file(path)
 }
@@ -446,6 +478,45 @@ fn verified_namespace(pid: u32, uid: u32) -> io::Result<(fs::File, OwnedFd)> {
     Ok((namespace, worker))
 }
 
+fn network_lock() -> io::Result<fs::File> {
+    let directory = fs::File::open("/run/uu-linux-hybrid-host")?;
+    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+        return Err(io::Error::other("宿主机已有网络接入会话"));
+    }
+    Ok(directory)
+}
+
+// Called under the host-wide lock, before publishing a new lease. Only
+// revisit root-owned systemd instance directories, never follow symlinks.
+fn recover_abandoned(current: Option<&Path>) -> io::Result<()> {
+    for entry in fs::read_dir("/run")? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"uu-linux-hybrid-host-")
+        {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o077 != 0 {
+            continue;
+        }
+        let path = entry.path().join("lease");
+        if !path.try_exists()? {
+            continue;
+        }
+        recover_lease(&path)?;
+        if current != Some(path.as_path()) {
+            let _ = fs::remove_dir(entry.path());
+        }
+    }
+    Ok(())
+}
+
 pub fn lease(
     pid: u32,
     uid: u32,
@@ -464,10 +535,8 @@ pub fn lease(
     let _exclusive = if in_fixture {
         None
     } else {
-        let directory = fs::File::open("/run/uu-linux-hybrid-host")?;
-        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-            return Err(io::Error::other("宿主机已有网络接入会话"));
-        }
+        let directory = network_lock()?;
+        recover_abandoned(state)?;
         Some(directory)
     };
     let mut handler: libc::sigaction = unsafe { std::mem::zeroed() };

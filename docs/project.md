@@ -31,11 +31,11 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 | `src/catalog.rs`、`src/acceleration.rs` | 游戏目录、区服、节点配置与排序 |
 | `src/recent.rs`、`src/images.rs`、`src/cache.rs` | 最近加速、按需下载目录图片、统计和清理缓存 |
 | `src/metrics.rs`、`web/src/OverviewMonitor.vue` | 会话流量采样、内存历史与概览趋势图 |
-| `src/engine_run.rs`、`src/wine.rs`、`engine/` | 引擎生命周期、跨进程参数和 Windows DLL 加载 |
+| `src/engine_run.rs`、`src/route.rs`、`src/wine.rs`、`engine/` | 引擎生命周期、跨进程参数和 Windows DLL 加载 |
 | [`src/wine/abi.rs`](../crates/controld/src/wine/abi.rs) | 检查 PE 接口和路由 ABI 指纹，识别已知样本 |
 | `src/tun.rs`、`src/host_dns.rs`、`src/host_link.rs` | 隔离工作进程的流量交接、DNS 网关和辅助服务连接 |
 | `crates/hostd/src/main.rs`、`crates/hostd/src/lib.rs`、`crates/hostd/src/dns.rs`、`packaging/` | 独立宿主程序、网络租约、DNS 分流、回滚和 systemd 单元 |
-| `src/diagnostics.rs`、`src/journal.rs`、`src/steam_probe.rs` | 自检、脱敏日志与 Steam 连通性验收 |
+| `src/diagnostics.rs`、`src/journal.rs`、`src/route/probe.rs`、`src/tun/fixture.rs` | 自检、脱敏日志与 Steam 连通性验收 |
 
 ## 网页状态
 
@@ -47,7 +47,7 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 | 组件可用，账号会话缺失或失效 | 未登录 | 浏览游戏、登录、更新和诊断 |
 | 组件可用，账号会话有效 | 已登录 | 上述客户端功能，以及节点选择和加速控制 |
 
-启动、加速和停止期间允许更新，禁止手动切换、删除副本或调整保留数量。正在加速的引擎继续使用原副本。组件损坏或账号接口异常时，已有会话仍能停止。宿主接入状态独立显示，隔离会话不代表宿主流量已接入。
+启动、加速和停止期间允许更新，禁止手动切换、删除副本或调整保留数量。正在加速的引擎继续使用原副本。组件损坏或账号接口异常时，已有会话仍能停止。活动组件的文件元数据变化时重新校验清单和目录。异步启动失败或会话异常退出后，概览与对应详情保留最近一次失败原因，下一次建立会话时清除。宿主接入状态独立显示，隔离会话不代表宿主流量已接入。
 
 概览按会话 ID 读取 `GET /api/acceleration/metrics`。路由就绪后，工作进程统计成功提交到桥接和回注 TUN 的 IP 字节与包数，每秒经独立的非阻塞 Unix 数据报套接字发送累计值。统计包括经过该路径的诊断流量，不含外层隧道开销。控制端用单调时钟计算速率，保存最近五分钟至多 300 个样本。网页隐藏时暂停请求，后台继续采样。停止完成或引擎退出后释放历史，不落盘。
 
@@ -82,6 +82,6 @@ Rootless Podman 直接运行 Compose。keep-id 将宿主用户映射到镜像的
 
 选定路由节点后，控制端从游戏规则和该节点的 `sni_ip` 构造 [SniConfig](../crates/controld/src/acceleration/sni.rs)。Wine 加载器将域名规则、默认中继和端口交给官方 DLL。隔离出口从同一份配置提取允许连接的中继，宿主 DNS 仅在引擎返回有效映射后添加目标路由。
 
-辅助服务先保存租约，再创建 veth、按用户分流 DNS 并添加策略路由。正常停止、控制连接断开和工作进程退出都会触发回收。辅助服务异常退出由 `ExecStopPost` 根据租约补清理。收到 SIGTERM 后控制端取消更新和加速，HTTP 与后台任务共用 20 秒等待期限，Compose 预留 30 秒。
+辅助服务先保存租约，再创建 veth、按用户分流 DNS 并添加策略路由。正常停止、控制连接断开和工作进程退出都会触发回收。辅助服务异常退出由 `ExecStopPost` 根据租约补清理。清理失败会保留租约，下次接入时持锁重试。若旧接口仍存在，需人工核对归属。收到 SIGTERM 后控制端取消更新和加速，HTTP 与后台任务共用 20 秒等待期限，Compose 预留 30 秒。
 
 [容器部署](container.md) · [原生配置](configuration.md) · [回归验证](verification.md)

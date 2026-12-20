@@ -146,6 +146,9 @@ onUnmounted(() => {
           </div>
         </header>
         <main class="main">
+          <p v-if="service?.last_failure && accelerationPhase === 'idle' && (overview || (page === 'game' && gameId === service.last_failure.gid))" class="notice error" role="alert">
+            {{ service.last_failure.game }} 加速失败 · {{ service.last_failure.detail }} <a href="#debug">查看诊断</a>
+          </p>
           <p v-if="stateError" class="notice error" role="alert">{{ stateError }} <button class="text-button" @click="refresh">重试</button></p>
           <p v-if="service?.stopping" class="notice" role="status">控制服务正在停止。</p>
           <p v-if="!account?.authenticated && !account?.restoring && account?.notice" class="notice" role="status">{{ account.notice }}</p>

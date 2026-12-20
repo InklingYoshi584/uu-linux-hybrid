@@ -121,7 +121,7 @@ fn name_end(packet: &[u8], mut pos: usize) -> Option<usize> {
 
 pub fn addresses(query: &[u8], reply: &[u8]) -> Option<BTreeSet<Ipv4Addr>> {
     let question = Question::parse(query)?;
-    if reply.get(..2)? != query.get(..2)?
+    if !valid_response(query, reply)
         || reply[2] & 0xfa != 0x80
         || reply[3] & 0x0f != 0
         || number(reply, 4)? != 1
@@ -280,6 +280,12 @@ impl Forward {
             let a = question.query_a(query);
             let engine = SocketAddr::new(crate::PEER.parse().unwrap(), ENGINE_DNS_PORT);
             let reply = query_udp(engine, &a, self.bypass_mark, Duration::from_millis(2400));
+            if let Ok(ref packet) = reply
+                && valid_response(&a, packet)
+                && retryable(packet)
+            {
+                return Ok(server_failure(query));
+            }
             if let Ok(reply) = reply
                 && let Some(addresses) = addresses(&a, &reply)
             {
@@ -287,6 +293,7 @@ impl Forward {
                 return Ok(question.reply(query, &addresses.into_iter().collect::<Vec<_>>()));
             }
         }
+        let mut failure = None;
         for server in &self.resolvers {
             let endpoint = SocketAddr::new(*server, 53);
             let result = if tcp && self.add_routes.is_some() {
@@ -309,13 +316,24 @@ impl Forward {
                 }
             };
             if let Ok(reply) = result
-                && reply.get(..2) == query.get(..2)
+                && valid_response(query, &reply)
             {
+                if retryable(&reply) {
+                    failure = Some(reply);
+                    continue;
+                }
                 return Ok(reply);
             }
         }
-        Err(io::Error::other("原系统解析器未返回有效 DNS 应答"))
+        failure.ok_or_else(|| io::Error::other("原系统解析器未返回有效 DNS 应答"))
     }
+}
+
+fn valid_response(query: &[u8], reply: &[u8]) -> bool {
+    reply.len() >= HEADER && reply[2] & 0x80 != 0 && reply.get(..2) == query.get(..2)
+}
+fn retryable(reply: &[u8]) -> bool {
+    matches!(reply[3] & 15, 2 | 5)
 }
 
 struct Slot(Arc<Forward>);
@@ -464,6 +482,19 @@ fn query_tcp(server: SocketAddr, query: &[u8], mark: u32) -> io::Result<Vec<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_only_transient_resolver_errors() {
+        let q = query(1);
+        let mut r = Question::parse(&q).unwrap().reply(&q, &[]);
+        for code in [0, 2, 3, 5] {
+            r[3] = 0x80 | code;
+            assert!(valid_response(&q, &r));
+            assert_eq!(retryable(&r), matches!(code, 2 | 5));
+        }
+        assert!(!valid_response(&q, &q));
+        assert!(!valid_response(&q, &r[..4]));
+    }
 
     fn query(kind: u8) -> Vec<u8> {
         let mut message = vec![0xca, 0xfe, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];

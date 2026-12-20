@@ -9,7 +9,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::{steam_probe::HOST, tun};
+use crate::{route::HOST, tun};
 
 pub fn start(address: &str) -> io::Result<Child> {
     Command::new("setpriv")
@@ -141,7 +141,7 @@ fn inspect_page(port: u16, address: Option<Ipv4Addr>) -> io::Result<(u64, u64)> 
     let result = (|| {
         if address.is_none() {
             println!("browser_ready");
-            if crate::steam_probe::read_command(&mut io::stdin().lock())? != "visit" {
+            if crate::route::read_command(&mut io::stdin().lock())? != "visit" {
                 return Err(io::Error::other("未收到 Chromium 测试请求"));
             }
         }

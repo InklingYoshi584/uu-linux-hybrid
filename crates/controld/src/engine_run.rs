@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::{
     journal::{Operation, Outcome, Step},
-    steam_probe::Namespace,
+    route::Namespace,
 };
 
 #[derive(Clone, Default)]
@@ -22,8 +22,18 @@ pub struct EngineRun {
     start: Arc<tokio::sync::Mutex<()>>,
 }
 
+#[derive(Clone, Serialize)]
+pub struct Failure {
+    id: u64,
+    gid: String,
+    game: String,
+    detail: String,
+}
+
 #[derive(Default)]
 struct Slot {
+    failure: Option<Failure>,
+    receiver: Option<std::os::unix::net::UnixDatagram>,
     shutting_down: bool,
     last_id: u64,
     metrics: Option<crate::metrics::Metrics>,
@@ -69,6 +79,13 @@ pub struct Guard {
     checks: Receiver<CheckRequest>,
 }
 
+impl Slot {
+    fn sample(&mut self) {
+        if let (Some(rx), Some(m)) = (&self.receiver, &mut self.metrics) {
+            m.drain(rx);
+        }
+    }
+}
 impl EngineRun {
     pub fn try_start(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let start = self.start.clone().try_lock_owned().ok()?;
@@ -88,6 +105,7 @@ impl EngineRun {
         if slot.active.is_some() || slot.shutting_down {
             return None;
         }
+        slot.failure = None;
         slot.last_id += 1;
         let cancel = Arc::new(AtomicBool::new(false));
         let (checks, receiver) = mpsc::sync_channel(1);
@@ -113,8 +131,12 @@ impl EngineRun {
         })
     }
 
+    pub fn failure(&self) -> Option<Failure> {
+        self.slot.lock().unwrap().failure.clone()
+    }
     pub fn metrics(&self) -> Option<crate::metrics::Snapshot> {
-        let slot = self.slot.lock().unwrap();
+        let mut slot = self.slot.lock().unwrap();
+        slot.sample();
         Some(slot.metrics.as_ref()?.snapshot(slot.active.as_ref()?.id))
     }
     pub fn activity(&self) -> Option<Activity> {
@@ -128,9 +150,7 @@ impl EngineRun {
     ) -> Result<oneshot::Receiver<ProbeResult>, &'static str> {
         let slot = self.slot.lock().unwrap();
         if !slot.active.as_ref().is_some_and(|active| {
-            active.ready
-                && !active.stopping
-                && (!steam_only || active.gid == crate::steam_probe::GAME)
+            active.ready && !active.stopping && (!steam_only || active.gid == crate::route::GAME)
         }) {
             return Err(if steam_only {
                 "请先启动 Steam 商店路由会话。"
@@ -227,6 +247,15 @@ impl Guard {
             ),
             Err(error) => (Outcome::Failed, error.to_string()),
         };
+        if outcome == Outcome::Failed {
+            let mut slot = self.run.slot.lock().unwrap();
+            slot.failure = slot.active.as_ref().map(|a| Failure {
+                id: a.id,
+                gid: a.gid.clone(),
+                game: a.game.clone(),
+                detail: detail.clone(),
+            });
+        }
         op.check(
             "acceleration",
             started,
@@ -276,12 +305,9 @@ impl Guard {
                 },
             )],
         );
+        self.run.slot.lock().unwrap().receiver = session.metrics.take();
         while !self.cancel_flag().load(Ordering::Acquire) && session.running()? {
-            if let Some(rx) = &session.metrics
-                && let Some(m) = self.run.slot.lock().unwrap().metrics.as_mut()
-            {
-                m.drain(rx);
-            }
+            self.run.slot.lock().unwrap().sample();
             if let Ok(check) = self.checks.recv_timeout(Duration::from_millis(120))
                 && !check.reply.is_closed()
             {
@@ -324,6 +350,7 @@ impl Drop for Guard {
     fn drop(&mut self) {
         let mut slot = self.run.slot.lock().unwrap();
         slot.active = None;
+        slot.receiver = None;
         slot.metrics = None;
         slot.checks = None;
     }
@@ -332,6 +359,22 @@ impl Drop for Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_endpoint_drains_samples_while_session_thread_is_busy() {
+        let run = EngineRun::default();
+        let guard = run
+            .begin("a".into(), "A".into(), "node".into(), 0, 1, 5264)
+            .unwrap();
+        guard.mark_ready(true);
+        let (rx, tx) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        run.slot.lock().unwrap().receiver = Some(rx);
+        tx.send(br#"[1000,{"up":12,"down":34,"tx":1,"rx":2}]"#)
+            .unwrap();
+        let sample = serde_json::to_value(run.metrics()).unwrap();
+        assert_eq!(sample["totals"]["down"], 34);
+    }
 
     #[test]
     fn only_one_start_can_submit_authorization() {

@@ -123,6 +123,7 @@ pub fn fixture() -> Result<(), Box<dyn std::error::Error>> {
     crate::tun::require_isolation()?;
     ip(&["link", "set", "dev", "lo", "up"])?;
     spawn_fixture_dns(UdpSocket::bind((FIXTURE_DNS, 53))?, false);
+    spawn_fixture_dns(UdpSocket::bind((BACKUP_DNS, 53))?, false);
     for exit in [
         FixtureExit::Stop,
         FixtureExit::ControllerLost,
@@ -162,6 +163,7 @@ fn fixture_run(exit: FixtureExit) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+const BACKUP_DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
 const FIXTURE_DNS: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
 fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
@@ -218,6 +220,7 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
     helper.activate()?;
     assert_udp_reuse(&browser_dns, 2, FIXTURE_ADDR)?;
     assert_dns("ordinary.example", false, &ordinary_addr)?;
+    assert_dns("retry.example", false, &BACKUP_DNS.to_string())?;
     assert_dns("route.example", true, &FIXTURE_ADDR.to_string())?;
     assert_dns("route.example", false, &FIXTURE_ADDR.to_string())?;
     let client = UdpSocket::bind((HOST, 0))?;
@@ -234,6 +237,13 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
         worker.kill()?;
         worker.wait()?;
         helper.stopped = true;
+        // Recovery must clean the rules even if it cannot claim the link.
+        let result = uu_linux_hybrid_hostd::recover_lease(&state);
+        if result.is_ok() || !state.try_exists()? {
+            return Err(io::Error::other("遗留网卡仍在时应保留租约"));
+        }
+        assert_dns("route.example", false, &ordinary_addr)?;
+        ip(&["link", "show", "dev", &HostLink::name(record.pid)])?;
         cleanup_lease(&state)?;
     } else if matches!(exit, FixtureExit::WorkerKilled) {
         child.kill()?;
@@ -331,8 +341,17 @@ fn spawn_fixture_dns(listener: UdpSocket, engine: bool) {
                 let _ = listener.send_to(&question.reply(query, &[]), source);
                 continue;
             }
+            let local = listener.local_addr().unwrap().ip();
+            if local == FIXTURE_DNS && question.name_is(query, b"\x05retry\x07example\x00") {
+                let mut failure = question.reply(query, &[]);
+                failure[3] |= 2;
+                let _ = listener.send_to(&failure, source);
+                continue;
+            }
             let destination = if engine {
                 FIXTURE_ADDR
+            } else if local == BACKUP_DNS {
+                Ipv4Addr::new(127, 0, 0, 3)
             } else {
                 Ipv4Addr::new(127, 0, 0, 2)
             };
@@ -344,13 +363,19 @@ fn spawn_fixture_dns(listener: UdpSocket, engine: bool) {
 pub fn fixture_helper(pid: u32) -> Result<(), Box<dyn std::error::Error>> {
     crate::tun::require_isolation()?;
     let state = std::env::var_os("UU_HOST_FIXTURE_STATE").map(PathBuf::from);
-    Ok(lease(pid, 0, vec![FIXTURE_DNS], true, state.as_deref())?)
+    Ok(lease(
+        pid,
+        0,
+        vec![FIXTURE_DNS, BACKUP_DNS],
+        true,
+        state.as_deref(),
+    )?)
 }
 
 pub fn fixture_peer() -> Result<(), Box<dyn std::error::Error>> {
     crate::tun::require_isolation()?;
     println!("peer_ready");
-    if crate::steam_probe::read_command(&mut io::stdin().lock())? != "link_ready" {
+    if crate::route::read_command(&mut io::stdin().lock())? != "link_ready" {
         return Err("测试入口缺少 veth".into());
     }
     configure_peer()?;

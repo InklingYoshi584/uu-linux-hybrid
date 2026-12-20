@@ -57,7 +57,29 @@ struct Manifest {
     files: BTreeMap<String, String>,
 }
 
+#[derive(Clone, PartialEq)]
+struct Stamp {
+    name: String,
+    inode: u64,
+    size: u64,
+    changed: (i64, i64),
+}
+impl Stamp {
+    fn read(path: &Path, name: &str) -> io::Result<Self> {
+        let m = path.join(name).symlink_metadata()?;
+        if !m.is_file() {
+            return Err(invalid("组件文件异常"));
+        }
+        Ok(Self {
+            name: name.into(),
+            inode: m.ino(),
+            size: m.len(),
+            changed: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
 pub struct Component {
+    stamps: Vec<Stamp>,
     pub build: i32,
     pub directory: PathBuf,
     pub catalog: Option<Arc<catalog::Catalog>>,
@@ -74,6 +96,7 @@ impl Component {
     fn load(directory: PathBuf, build: i32, lease: Arc<File>) -> Arc<Self> {
         let catalog = catalog::load(&directory).ok();
         Arc::new(Self {
+            stamps: vec![],
             build,
             directory,
             catalog,
@@ -194,10 +217,10 @@ impl Components {
         let component = match self.active_version()? {
             Some((build, path)) => {
                 if let Some(component) = selected.as_ref().filter(|item| item.directory == path)
-                    && ["cache.data", "manifest.json"]
-                        .into_iter()
-                        .chain(X86_FILES.iter().copied())
-                        .all(|name| path.join(name).is_file())
+                    && component
+                        .stamps
+                        .iter()
+                        .all(|stamp| Stamp::read(&path, &stamp.name).is_ok_and(|now| now == *stamp))
                 {
                     return Ok(Some(component.clone()));
                 }
@@ -363,6 +386,7 @@ impl Components {
             Arc::new(Component {
                 build,
                 directory: destination,
+                stamps: candidate.stamps.clone(),
                 catalog: candidate.catalog.clone(),
                 lease: candidate.lease.clone(),
             })
@@ -716,6 +740,13 @@ fn read_candidate(path: PathBuf, build: i32) -> io::Result<(Arc<Component>, Mani
     Ok((
         Arc::new(Component {
             build,
+            stamps: manifest
+                .files
+                .keys()
+                .map(String::as_str)
+                .chain(["manifest.json"])
+                .map(|name| Stamp::read(&path, name))
+                .collect::<io::Result<_>>()?,
             directory: path,
             catalog: Some(catalog),
             lease: Some(lease),

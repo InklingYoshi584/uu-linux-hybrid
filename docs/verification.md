@@ -25,7 +25,7 @@ PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 
 构建后以普通用户运行上面的 `target/debug/uu-linux-hybrid-controld --check-host-link`。需要支持用户命名空间的 Linux、可读写的 `/dev/net/tun`、unshare、iproute2 和 nftables。无需登录、安装 hostd 或连接官方节点。
 
-[测试入口](../crates/controld/src/host_link.rs) 自动创建隔离网络、本地 DNS 和合成引擎。激活后检查 `route.example` 解析到 `198.51.100.17`，并通过 TUN 收发 UDP 42000 回显。启动中断在激活前测试。其余场景覆盖正常停止、控制连接断开、引擎退出和辅助进程被杀。退出码为 0 表示全部通过。
+[测试入口](../crates/controld/src/host_link.rs) 自动创建隔离网络、本地 DNS 和合成引擎。激活后检查 `route.example` 解析到 `198.51.100.17`，并通过 TUN 收发 UDP 42000 回显。`retry.example` 的首选解析器返回 SERVFAIL，必须由备用解析器返回 127.0.0.3。辅助进程被杀后，先检查旧网卡仍在时 DNS 已恢复且网卡和租约仍保留，再检查完整清理。启动中断在激活前测试。其余场景覆盖正常停止、控制连接断开、引擎退出和辅助进程被杀。退出码为 0 表示全部通过。
 
 辅助进程被杀时，测试程序直接调用租约清理函数。真实套接字授权和 systemd 的 `ExecStopPost` 需[单独验收](#systemd-授权与回滚)。
 
@@ -152,3 +152,9 @@ cargo test --locked --offline --bin uu-linux-hybrid-controld tun::sni_tests::sni
 在干净环境按 [README](../README.md#安装) 拉取镜像、安装并验证授权，启动后更新组件。用测试卷验证容器重建后的登录恢复。经授权后复用会话完成一次 Steam 社区桌面验收，最后按[容器部署](container.md)检查卸载和数据保留。记录镜像摘要、controld 和 hostd 的构建来源及官方组件版本。
 
 交接时注明样本与实际运行构建、测试环境、最后通过的阶段、首个失败阶段、网络恢复结果及下一项可区分原因的检查。
+
+## DNS 与回滚排查
+
+宿主分流只接收当前用户发往已登记解析器的 53 端口请求。应用自带 DoH、已有缓存及通过独立服务解析的请求可能不经过该路径。先对比系统解析、浏览器实际连接和目标 IP 路由。相同域名的并发引擎查询会合并，繁忙时返回 SERVFAIL。系统 DNS 返回 SERVFAIL 或 REFUSED 时尝试备用解析器，NXDOMAIN 直接返回。
+
+若停止后网络异常，先检查 `journalctl -b -u 'uu-linux-hybrid-hostd@*.service'`，对照 `ip -4 rule`、`ip -o link` 和 `sudo nft list tables`。保留 `/run/uu-linux-hybrid-host-*/lease` 供恢复，勿直接删除租约或清空整张路由表。真实 systemd 验收还需在一次性环境模拟清理失败，确认租约留存、卸载中止及恢复后重试成功。

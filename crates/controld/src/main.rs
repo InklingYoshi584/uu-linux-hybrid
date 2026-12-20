@@ -16,7 +16,7 @@ mod journal;
 mod metrics;
 mod purge;
 mod recent;
-mod steam_probe;
+mod route;
 mod tun;
 mod web;
 mod wine;
@@ -123,6 +123,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_flag, shutting_down) = tokio::sync::watch::channel(false);
     let app = web::routes(web::Service {
         settings,
+        run: run.clone(),
         management_auth: access.password_required(),
         journal: journal.clone(),
         shutting_down: shutting_down.clone(),
@@ -150,6 +151,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     .merge(account)
     .layer(middleware::from_fn_with_state(access, web::local_only));
 
+    let app = if local_access {
+        app.route(
+            "/healthz",
+            axum::routing::get(|| async { axum::http::StatusCode::NO_CONTENT }),
+        )
+    } else {
+        app
+    };
     if environment_ready && catalog_valid {
         startup.finish(Outcome::Passed, "控制端已就绪。");
     } else {

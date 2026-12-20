@@ -474,11 +474,9 @@ async fn start_game(
                         &profile,
                         node_index,
                         |grant| {
-                            crate::steam_probe::Namespace::prepare_route(
-                                grant, None, &component, capture,
-                            )
+                            crate::route::Namespace::prepare_route(grant, None, &component, capture)
                         },
-                        crate::steam_probe::Namespace::connect_node,
+                        crate::route::Namespace::connect_node,
                     )
                 })?
                 .ok_or_else(|| {
@@ -575,7 +573,7 @@ async fn verify_steam(
     Extension(run): Extension<EngineRun>,
     Extension(journal): Extension<Journal>,
 ) -> Result<StatusCode, HttpError> {
-    verify_session(run, journal, crate::steam_probe::HOST.to_owned(), true).await
+    verify_session(run, journal, crate::route::HOST.to_owned(), true).await
 }
 
 #[derive(Deserialize)]
@@ -589,7 +587,7 @@ async fn verify_route(
     Json(input): Json<RouteCheckInput>,
 ) -> Result<StatusCode, HttpError> {
     let host = input.host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if !crate::steam_probe::valid_host(&host) {
+    if !crate::route::valid_host(&host) {
         return Err((
             StatusCode::BAD_REQUEST,
             "请输入域名，例如 steamcommunity.com。".into(),

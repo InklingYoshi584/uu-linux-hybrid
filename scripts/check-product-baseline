@@ -29,7 +29,7 @@ def request(port, path, expected=200, *, method="GET", api_header=True, extra_he
         connection.close()
 
 
-def check(binary, root, *, broken=False, updating=False, lan=False):
+def check(binary, root, *, broken=False, updating=False, lan=False, protected=False):
     env = {key: value for key, value in os.environ.items() if not key.startswith("UU_")}
     for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
         env[f"XDG_{kind}_HOME"] = str(root / kind.lower())
@@ -55,11 +55,11 @@ def check(binary, root, *, broken=False, updating=False, lan=False):
         UU_CREDENTIAL_BACKEND="disabled",
         UU_HOST_INGRESS="0",
     )
-    if lan:
+    if lan or protected:
         password = root / "password"
         password.write_text("local-test-password")
         password.chmod(0o600)
-        env.update(UU_LAN_TEST="1", UU_WEB_PASSWORD_FILE=str(password))
+        env.update(UU_LAN_TEST="1" if lan else "0", UU_WEB_PASSWORD_FILE=str(password))
     marker = root / "download-started"
     if updating:
         # Stand in for curl before the first installer network request.
@@ -79,14 +79,20 @@ def check(binary, root, *, broken=False, updating=False, lan=False):
                     log.seek(0)
                     raise RuntimeError(f"Backend exited during startup:\n{log.read().decode()}")
                 try:
-                    request(port, "/", 401 if lan else 200)
+                    request(port, "/", 401 if lan or protected else 200)
                 except ConnectionRefusedError:
                     if time.monotonic() >= deadline:
                         raise RuntimeError("Backend did not open the test listener")
                     time.sleep(0.05)
                 else:
                     break
+            if not lan:
+                request(port, "/healthz", 204, api_header=False)
+            if protected:
+                request(port, "/api/components", 401)
+                return
             if lan:
+                request(port, "/healthz", 401, api_header=False)
                 auth = {"Authorization": "Basic " + base64.b64encode(b"admin:local-test-password").decode()}
                 assert not request(port, "/api/service", extra_headers=auth)["account_enabled"]
                 request(port, "/api/settings", 401)
@@ -211,6 +217,7 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/uu-linux-hybrid-controld").resolve()
     with tempfile.TemporaryDirectory(prefix="uu-linux-hybrid-baseline-") as directory:
         root = Path(directory)
+        check(binary, root / "protected", protected=True)
         check(binary, root / "lan", lan=True)
         check(binary, root, broken=False)
         check(binary, root, broken=True)

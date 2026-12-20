@@ -2,7 +2,7 @@ use std::ffi::{OsStr, OsString};
 
 use uu_linux_hybrid::{acceleration::Engine, control};
 
-use crate::{chromium_probe, https_fixture, steam_probe, tun, wine::Client};
+use crate::{chromium_probe, https_fixture, route, tun, wine::Client};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -23,19 +23,19 @@ pub fn run(command: &OsStr, mut args: impl Iterator<Item = OsString>) -> Result 
         }
         (Some("--check-engine-mode"), Some(mode), None) => check_engine(&mode),
         (Some("--check-steam-host-ingress"), None, None) => {
-            steam_probe::check_host_ingress(steam_probe::GAME, &[steam_probe::HOST.to_owned()])
+            route::probe::check_host_ingress(route::GAME, &[route::HOST.to_owned()])
         }
-        (Some("--inspect-game-domain"), Some(game), Some(host)) => steam_probe::inspect_domain(
+        (Some("--inspect-game-domain"), Some(game), Some(host)) => route::probe::inspect_domain(
             game.to_str().ok_or("无效的游戏 ID")?,
             host.to_str().ok_or("无效的联测域名")?,
         ),
         (Some("--check-game-host-ingress"), Some(game), Some(host)) => {
-            steam_probe::check_host_ingress(
+            route::probe::check_host_ingress(
                 game.to_str().ok_or("无效的游戏 ID")?,
                 &host_targets(std::iter::once(host).chain(args))?,
             )
         }
-        (Some("--host-web-namespace"), Some(host), next) => steam_probe::host_fixture_namespace(
+        (Some("--host-web-namespace"), Some(host), next) => route::probe::host_fixture_namespace(
             &host_targets(std::iter::once(host).chain(next).chain(args))?,
         ),
         (Some("--check-host-link"), None, None) => Ok(crate::host_link::check()?),
@@ -49,17 +49,17 @@ pub fn run(command: &OsStr, mut args: impl Iterator<Item = OsString>) -> Result 
         (Some("--route-tun-fixture"), None, None) => tun::echo_fixture(),
         (Some("--check-route-bridge"), None, None) => tun::check_bridge(),
         (Some("--route-bridge-fixture"), None, None) => tun::bridge_fixture(),
-        (Some("--check-steam-route"), None, None) => steam_probe::run(steam_probe::Client::Curl),
+        (Some("--check-steam-route"), None, None) => route::probe::run(route::Client::Curl),
         (Some("--check-steam-route"), Some(client), None) if client == "chromium" => {
-            steam_probe::run(steam_probe::Client::Chromium)
+            route::probe::run(route::Client::Chromium)
         }
         (Some("--steam-route-namespace"), None, None) => {
-            steam_probe::in_namespace(Some(steam_probe::Client::Curl))
+            route::in_namespace(Some(route::Client::Curl))
         }
         (Some("--steam-route-namespace"), Some(client), None) if client == "chromium" => {
-            steam_probe::in_namespace(Some(steam_probe::Client::Chromium))
+            route::in_namespace(Some(route::Client::Chromium))
         }
-        (Some("--route-session-namespace"), None, None) => steam_probe::in_namespace(None),
+        (Some("--route-session-namespace"), None, None) => route::in_namespace(None),
         (Some("--steam-chromium-host-worker"), None, None) => chromium_probe::run(None),
         (Some("--steam-chromium-worker"), Some(address), None) => {
             chromium_probe::run(Some(address.to_str().ok_or("Steam 映射地址无效")?.parse()?))

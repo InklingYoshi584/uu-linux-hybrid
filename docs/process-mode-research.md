@@ -1,6 +1,6 @@
 # Process mode research notes (5265, 2026-12-20)
 
-Status: G0 startup probe passed with official `local_proxy.dll` 5265 (sha256 `3970274c...75089830`) under Wine32. Not yet integrated into controld.
+Status: Implemented in `controld`/`hostd` and live-verified with official `local_proxy.dll` 5265 (sha256 `3970274c...75089830`) under Wine32.
 
 ## G0 startup
 
@@ -41,11 +41,11 @@ local_proxy calls `OpenProcess` on the Win32 PID to obtain the executable name. 
 A valid **live** node session is also required. `ProcessSession.finish_process` logs in through `connect_node_control` and keeps `NodeControl` open. local_proxy then connects to the node main port and sends:
 
 ```
-u32 BE length, ProxyPacket{command=8, body="{\"channel_id\":...,\"dst_ip\":...,\"dst_port\":...,\"need_response\":0,\"session_id\":...,\"via_acclink\":0}\n"}
+u32 BE length, ProxyPacket{command=8, body="{\"channel_id\":...,\"dst_ip\":...,\"dst_port\":...,\"need_responce\":0,\"session_id\":...,\"via_acclink\":0}\n"}
 followed by application bytes
 ```
 
-The JSON body is plaintext. Application bytes are XORed when `PROCESS` config `+0x38` (`encrypt_type`) is 1, using the first byte of the MSVC string at `+0x3c` as the repeating key; `encrypt_type=0` sends plaintext. Node login requests `tcp_proxy_encrypt_on: 1`, and the resulting `RouteNodeSession.xor_key` must be passed to the engine (type 1 when non-empty). With a stale `session_id` or a plaintext payload when the node negotiated XOR, the node closes the channel without returning target data.
+The JSON body is plaintext. Application bytes are XORed when `PROCESS` config `+0x38` (`encrypt_type`) is 1, using the first byte of the MSVC string at `+0x3c` as the repeating key; `encrypt_type=0` sends plaintext. Node login requests `tcp_proxy_encrypt_on: 1`, and the resulting `RouteNodeSession.xor_key` must be passed to the engine (type 1 when non-empty). A payload encrypted with an incorrect XOR key returns no target response.
 
 ## Profile facts (我的世界Java版, 智能匹配)
 
@@ -55,13 +55,13 @@ The JSON body is plaintext. Application bytes are XORed when `PROCESS` config `+
 
 ## G1 authorization (live account, 我的世界Java版 智能匹配)
 
-`routing_node` now accepts `proxy`/`socks5` nodes (tested by `control::tests::route_selection_accepts_process_mode_proxy_nodes`). Real authorization of the first `proxy` node (东京联通7020, `112.65.219.196:2125`) succeeded: `node_login` present, `node_session` absent, ACL 1458 bytes. ACL entries for Java processes:
+`routing_node` accepts `proxy`/`socks5` nodes (tested by `control::tests::route_selection_accepts_process_mode_proxy_nodes`). Real authorization of proxy nodes succeeded; `ProcessSession.finish_process` logs in through `connect_node_control` to fill `node_session` (including the XOR key) and keeps the control connection open. The ACL response contains Java process entries:
 
 - `javaw.exe,blacklist,0.0.0.0/0:80,0.0.0.0/0:443,0.0.0.0/0:53`
 - `Minecraft.exe,blacklist,0.0.0.0/0:80,0.0.0.0/0:443,0.0.0.0/0:53`
 - `java.exe,blacklist,0.0.0.0/0:80,0.0.0.0/0:443,0.0.0.0/0:53`
 
-Target `154.16.170.32:26005` is not in the Java blacklist, so G1 authorization does not block it; actual tunnel verification still requires G2.
+Target `154.16.170.32:26005` is not in the Java blacklist, so authorization does not block it.
 
 ## Node main-link frame
 
@@ -75,19 +75,19 @@ message ProxyPacket {
 }
 ```
 
-local_proxy uses `Command=8` with a plaintext JSON body for outbound TCP, and also opens a separate NetAsk connection to `<node>:<netask_port>` (`config+0x328`). The `proxy_info` session_id must be the live `grant.node_session.id` from `connect_node_control`; the session is only accepted while that node control connection remains open.
+local_proxy uses `Command=8` with a plaintext JSON body for outbound TCP, and also opens a separate NetAsk connection to `<node>:<netask_port>` (`config+0x328`). The `proxy_info` session_id is `grant.node_session.id` from `connect_node_control`, and `ProcessSession` keeps that control connection alive for the session.
 
 ## Implementation (5265)
 
 - `engine/compat.c` live local process mode reads `[u16 LE len][proxy_info][u16 LE netask_port][u16 LE game_len][game][u16 LE xor_len][xor_key]` from stdin, fills the verified 5265 `PROCESS` config (`0x600` bytes, four sentinel containers at `0x2b8/0x2e8/0x32c/0x374`, `0x2d8/0x328` netask, `+0x154 = "compat.exe"` ACL, `+0x38` encrypt_type, `+0x3c` XOR key, `+0x254` wide game id), calls `start_local_proxy`, prints `winpid=<GetCurrentProcessId()>` and `process_started=1`, waits for stdin EOF, then `stop_local_proxy`.
 - `abi.rs` recognizes `local_proxy.dll` 5265 (`3970274c...89830`) as start-verified; `wine.rs` adds `process_grant` (`newbe:<node>.<port>:x:<user>:<password>:<session_id>` plus game id and `node_session.xor_key`), parses `winpid=` from `compat.out`, and `start_process` launches `compat.exe local_proxy process_live`.
-- `hostd` adds `process` helper command and `ProcessLease`: creates `/sys/fs/cgroup/uu-linux-hybrid-proc-<id>`, moves the target PID into it, adds nftables `socket cgroupv2 level 1` output redirect for TCP (excluding 127/8), and runs a shim that reads `SO_ORIGINAL_DST`, sends the 22-byte local_proxy header with the compat Win32 PID, and relays bytes. Stop/EOF/signal removes the nft table, moves PIDs back and removes the cgroup; lease records record `kind=process` so `cleanup` handles crashes.
+- `hostd` adds `process` helper command and `ProcessLease`: creates `/sys/fs/cgroup/uu-linux-hybrid-proc-<id>`, moves the target PID into it, adds nftables `socket cgroupv2 level 1` output redirect for TCP (excluding 127/8), and runs a shim that reads `SO_ORIGINAL_DST`, sends the 22-byte local_proxy header with the compat Win32 PID, and relays bytes. Stop/EOF/signal removes the nft table, moves PIDs back and removes the cgroup; lease records carry `kind=process` so `cleanup` handles crashes.
 - Isolated netns fixture (`process_lease_redirects_target_cgroup_in_isolated_netns`) uses the user-delegated cgroup, moves a child process into the lease cgroup, proves its connection to `198.51.100.9:26005` is redirected to the mock shim while the parent process's connection is not, and verifies cgroup removal on stop.
 - `controld` adds `ProcessSession`/`Session` and branches on `RouteGrant.process` (node type `proxy`/`socks5`); `RouteGrant.process` is set by `route_grant`; `games.rs` accepts `target_pid` and optional start `mode` (`route`/`process`) to choose a matching candidate, exposes `GET /api/processes` (same-user processes with name/command) and server-side node sorting (`sort=default|rtt|load|process`). `GamePage.vue` replaces the fixed PID field with an 加速模式 chooser; connecting in process mode opens a PID modal with manual PID input plus a searchable process picker, and node rows label `proxy`/`socks5` as 进程模式 with sorting controls.
 - Prior notes claiming 6-byte target header, auth frame, or node-routed latency measurements were invalid: those runs sent garbage PID bytes, matched no ACL entry, and connected directly.
 
 ## Repo state
 
-Worktree `/home/yoshi/workspace/uu-linux-hybrid-pm`, branch `feat/process-mode`, base `aff377f`. Workspace Rust tests, isolated process steering fixture, Vite build and live GUI checks pass. Live GUI verified through Tern browser: process-mode labels and sorting, mode chooser, PID modal and searchable process list (found running Minecraft Java PID 2167).
+Branch `feat/process-mode`, based on `aff377f`. Workspace Rust tests, isolated process steering fixture, Vite typecheck/build and live GUI checks pass. Live GUI verified through the browser: process-mode labels and sorting, mode chooser, PID modal and searchable process list.
 
-Live node verification on 2026-12-20 with authorized node `112.65.219.195:2121` (session `xor_key` length 1): a local relay captured 142 bytes from local_proxy toward the node and 13680 bytes returning from the node, and local_proxy returned the Velocity `1.7.2-26.3` Minecraft status response. The Minecraft client enter-server check and installed-service deployment of this fix remain pending.
+Live node verification on 2026-12-20 with authorized node `112.65.219.195:2121` (session `xor_key` length 1): a local relay captured 142 bytes from local_proxy toward the node and 13680 bytes returning from the node, and local_proxy returned the Velocity `1.7.2-26.3` Minecraft status response. The deployed service was also verified in process mode: the target PID entered `/sys/fs/cgroup/uu-linux-hybrid-proc-*`, `compat.exe local_proxy process_live` and `hostd serve` ran, the target connection returned the Velocity status response, and stop removed the cgroup and session. An interactive Minecraft client enter-server check remains to be confirmed.

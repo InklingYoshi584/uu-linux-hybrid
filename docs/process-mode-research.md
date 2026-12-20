@@ -73,7 +73,9 @@ message ProxyPacket {
 
 After auth success, non-tproxy branch reads `[uint32 big-endian length N][Protobuf ProxyPacket of N bytes]`; parse length must match; `Command` must equal `9` (TcpSyn); body is parsed as JSON (keys include `result`; further fields not yet extracted).
 
-Live probe with an authorized proxy node (`newbe:<node>.<port>:x:<username>:<password>:1`): field 2 must be non-empty (empty field returns `-3`). After type-0 auth `{"result":0}` and `ProxyPacket(Command=9, Body={"result":0})`, local_proxy attempted an outbound TCP connect from Wine to the authorized node IP; under WARP or in the probe run it remained SYN-SENT, so the next step is to confirm the destination port and Wine socket state without WARP.
+Live probe with an authorized proxy node (`newbe:<node>.<port>:x:<username>:<password>:1`): field 2 must be non-empty (empty field returns `-3`). After type-0 auth `{"result":0}` and `ProxyPacket(Command=9, Body={"result":0})`, local_proxy attempted an outbound TCP connect from Wine to the authorized node IP; under WARP or in the probe run it remained SYN-SENT.
+
+Root cause of the port-0 SYN: the node **netask port** is read from `PROCESS` config offset `0x328` (`[local-proxy-init] netask_port = %u`), not from `proxy_info`; setting `config+0x328 = grant.netask_port` (1112) makes local_proxy establish a TCP connection to `<node>:1112`. The `proxy_info` session_id must be the real `grant.node_session.id` obtained via `connect_node_control` (for tun2proxy this is the same login path). With both set, the netask socket reaches `ESTAB`; the main node link has not yet been established, so the next step is the netask login/TcpSyn handling.
 
 ## Repo state
 

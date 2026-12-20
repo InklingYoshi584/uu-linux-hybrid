@@ -570,6 +570,9 @@ impl ProcessSession {
     }
 
     pub fn running(&mut self) -> io::Result<bool> {
+        if let Some(control) = self.control.as_mut() {
+            control.heartbeat_if_due(Instant::now())?;
+        }
         let engine_running = match self.engine.as_mut() {
             Some(engine) => engine.running()?,
             None => false,
@@ -829,6 +832,49 @@ pub use uu_linux_hybrid_hostd::read_command;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_process_session_sends_due_node_heartbeat() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(address).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let control = uu_linux_hybrid::control::NodeControl::from_test_stream(
+            stream,
+            address.to_string(),
+            Instant::now() - Duration::from_secs(1),
+        );
+        let grant: RouteGrant = serde_json::from_value(serde_json::json!({
+            "node": "127.0.0.1",
+            "port": address.port(),
+            "netask_port": 42001,
+            "username": "fixture-account@10000000000",
+            "password": "fixture",
+            "game": "fixture-game",
+            "sni": uu_linux_hybrid::acceleration::SniConfig::default(),
+        }))
+        .unwrap();
+        let mut session = ProcessSession {
+            component_build: 5265,
+            _component_lease: None,
+            grant,
+            target_pid: std::process::id(),
+            pending: None,
+            control: Some(control),
+            engine: None,
+            host: None,
+        };
+        assert!(!session.running().unwrap());
+        let mut header = [0u8; 4];
+        peer.read_exact(&mut header).expect("node heartbeat frame");
+        let len = u32::from_be_bytes(header) as usize;
+        assert!(len > 0);
+        let mut body = vec![0u8; len];
+        peer.read_exact(&mut body).unwrap();
+    }
 
     #[test]
     fn reports_node_authorization_rejection_before_engine_start() {

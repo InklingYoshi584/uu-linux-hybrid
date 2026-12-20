@@ -85,6 +85,23 @@ impl AsRawFd for NodeControl {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
+impl NodeControl {
+    #[doc(hidden)]
+    pub fn from_test_stream(
+        stream: TcpStream,
+        key: String,
+        next_heartbeat: Instant,
+    ) -> Self {
+        Self {
+            stream,
+            key,
+            next_heartbeat,
+            pending: Vec::new(),
+        }
+    }
+}
+
 impl NodeControl {
     pub fn heartbeat_if_due(&mut self, now: Instant) -> io::Result<()> {
         if now < self.next_heartbeat {

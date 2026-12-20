@@ -544,8 +544,9 @@ impl ProcessSession {
         self.control = Some(pending?.login(&mut grant)?);
         let client = crate::wine::Client::new().map_err(io::Error::other)?;
         let engine = client.start_process(&grant).map_err(io::Error::other)?;
+        let winpid = engine.winpid();
         self.engine = Some(engine);
-        let host = crate::host_link::HostHelper::start_process(self.target_pid, 1111)?
+        let host = crate::host_link::HostHelper::start_process(self.target_pid, 1111, winpid)?
             .ok_or_else(|| io::Error::other("进程模式需要系统宿主机辅助服务"))?;
         self.host = Some(host);
         self.grant = grant;

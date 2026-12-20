@@ -139,6 +139,7 @@ pub struct Client {
 pub struct ProcessProcess {
     child: Child,
     _log: File,
+    winpid: u32,
     prefix: PathBuf,
     _lock: File,
     _cache: Option<Arc<File>>,
@@ -147,6 +148,10 @@ pub struct ProcessProcess {
 impl ProcessProcess {
     pub fn running(&mut self) -> io::Result<bool> {
         Ok(self.child.try_wait()?.is_none())
+    }
+
+    pub fn winpid(&self) -> u32 {
+        self.winpid
     }
 
     pub fn stop(mut self) -> io::Result<()> {
@@ -549,9 +554,16 @@ impl Client {
             }
             thread::sleep(Duration::from_millis(50));
         }
+        let winpid = read_process_winpid(&directory.join("compat.out"))
+            .map_err(|error| {
+                let _ = child.kill();
+                let _ = child.wait();
+                error
+            })?;
         Ok(ProcessProcess {
             child,
             _log: log,
+            winpid,
             prefix,
             _lock: lock,
             _cache: self.cache.clone(),
@@ -797,6 +809,26 @@ impl Client {
     }
 }
 
+fn read_process_winpid(path: &Path) -> Result<u32, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(bytes) = fs::read(path) {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(pid) = text
+                .lines()
+                .find_map(|line| line.strip_prefix("winpid="))
+                .and_then(|value| value.trim().parse::<u32>().ok())
+            {
+                return Ok(pid);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("进程模式引擎未报告进程 PID".into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn process_grant(grant: &RouteGrant) -> io::Result<Vec<u8>> {
     let session = grant
         .node_session
@@ -815,6 +847,18 @@ fn process_grant(grant: &RouteGrant) -> io::Result<Vec<u8>> {
             "进程模式授权字段无效",
         ));
     }
+    let xor_key = session.xor_key.as_str();
+    if grant.game.len() > 4096
+        || xor_key.len() > 4096
+        || [grant.game.as_str(), xor_key]
+            .iter()
+            .any(|value| value.contains('\0'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "进程模式加密或游戏字段无效",
+        ));
+    }
     let proxy_info = format!(
         "newbe:{}.{}:x:{}:{}:{}",
         grant.node, grant.port, grant.username, grant.password, session_id
@@ -825,10 +869,15 @@ fn process_grant(grant: &RouteGrant) -> io::Result<Vec<u8>> {
             "进程模式代理信息过长",
         ));
     }
-    let mut wire = Vec::with_capacity(2 + proxy_info.len() + 2);
+    let mut wire =
+        Vec::with_capacity(2 + proxy_info.len() + 2 + 2 + grant.game.len() + 2 + xor_key.len());
     wire.extend_from_slice(&(proxy_info.len() as u16).to_le_bytes());
     wire.extend_from_slice(proxy_info.as_bytes());
     wire.extend_from_slice(&grant.netask_port.to_le_bytes());
+    wire.extend_from_slice(&(grant.game.len() as u16).to_le_bytes());
+    wire.extend_from_slice(grant.game.as_bytes());
+    wire.extend_from_slice(&(xor_key.len() as u16).to_le_bytes());
+    wire.extend_from_slice(xor_key.as_bytes());
     Ok(wire)
 }
 
@@ -938,7 +987,15 @@ mod tests {
         let expected = b"newbe:192.0.2.1.42000:x:fixture:secret:4242";
         assert_eq!(&wire[..2], &(expected.len() as u16).to_le_bytes());
         assert_eq!(&wire[2..2 + expected.len()], expected);
-        assert_eq!(&wire[2 + expected.len()..], &42001u16.to_le_bytes());
+        let mut tail = 42001u16.to_le_bytes().to_vec();
+        tail.extend_from_slice(&7u16.to_le_bytes());
+        tail.extend_from_slice(b"fixture");
+        tail.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(&wire[2 + expected.len()..], tail);
+        let mut encrypted = grant.clone();
+        encrypted.node_session.as_mut().unwrap().xor_key = "key".into();
+        let wire = process_grant(&encrypted).unwrap();
+        assert!(wire.ends_with(b"\x03\x00key"));
         let mut missing = grant.clone();
         missing.node_session = None;
         assert!(process_grant(&missing).is_err());

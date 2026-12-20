@@ -62,6 +62,18 @@ static void init_process_containers(uint32_t *config) {
     }
 }
 
+static void set_process_wstring(unsigned char *slot, const char *text, int length) {
+    int wide_length = MultiByteToWideChar(CP_UTF8, 0, text, length, NULL, 0);
+    if (wide_length <= 0) return;
+    wchar_t *copy = (wchar_t *)calloc((size_t)wide_length + 1, sizeof(wchar_t));
+    if (copy == NULL) return;
+    MultiByteToWideChar(CP_UTF8, 0, text, length, copy, wide_length);
+    memset(slot, 0, 24);
+    *(wchar_t **)slot = copy;
+    *(uint32_t *)(slot + 16) = (uint32_t)wide_length;
+    *(uint32_t *)(slot + 20) = (uint32_t)wide_length;
+}
+
 static void set_process_string(unsigned char *slot, const char *text) {
     size_t length = strlen(text);
     memset(slot, 0, 24);
@@ -87,10 +99,27 @@ static BOOL read_process_grant(uint32_t *config) {
     info[length] = 0;
     uint16_t netask;
     if (fread(&netask, sizeof(netask), 1, stdin) != 1 || netask == 0) return FALSE;
+    uint16_t game_length;
+    char game[4097];
+    if (fread(&game_length, sizeof(game_length), 1, stdin) != 1 || game_length > 4096 ||
+        fread(game, 1, game_length, stdin) != game_length) return FALSE;
+    uint16_t xor_length;
+    char xor_key[4097];
+    if (fread(&xor_length, sizeof(xor_length), 1, stdin) != 1 || xor_length > 4096 ||
+        fread(xor_key, 1, xor_length, stdin) != xor_length) return FALSE;
+    if (memchr(game, 0, game_length) != NULL || memchr(xor_key, 0, xor_length) != NULL) return FALSE;
+    game[game_length] = 0;
+    xor_key[xor_length] = 0;
     set_process_string((unsigned char *)config, info);
     if (*(char **)config == NULL) return FALSE;
     config[0x328 / 4] = netask;
     config[0x2d8 / 4] = netask;
+    config[0x38 / 4] = xor_length != 0 ? 1 : 0;
+    set_process_string((unsigned char *)config + 0x3c, xor_key);
+    set_process_wstring((unsigned char *)config + 0x254, game, game_length);
+    /* local_proxy routes a PID through the node only when its process name is in
+       the ACL; the hostd shim identifies this process so the header PID matches. */
+    set_process_string((unsigned char *)config + 0x154, "compat.exe");
     return TRUE;
 }
 WORD(ERROR_CAPACITY, 0x14, 4, ERROR_SIZE);
@@ -258,6 +287,7 @@ static BOOL run_engine(HMODULE engine, BOOL local, FARPROC address, stop_engine 
         uint32_t error[ERROR_SIZE / 4] = { [ERROR_CAPACITY / 4] = 15 };
         result = start.typed(config, error);
         if (process_live && result >= 0) {
+            printf("winpid=%lu\n", (unsigned long)GetCurrentProcessId());
             printf("process_started=1\n");
             fflush(stdout);
             (void)fgetc(stdin);

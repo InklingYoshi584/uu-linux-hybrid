@@ -17,7 +17,7 @@ use std::{
 
 use super::nft;
 
-pub const AUTH_JSON: &str = r#"{"result":0}"#;
+pub const LOCAL_PROXY_HEADER: usize = 22;
 
 pub fn cgroup_name(id: u32) -> String {
     format!("uu-linux-hybrid-proc-{id}")
@@ -53,37 +53,24 @@ fn cgroup_location(id: u32) -> (PathBuf, String, u32) {
     (directory, relative, level)
 }
 
-pub fn auth_frame() -> Vec<u8> {
-    let payload = AUTH_JSON.as_bytes();
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    frame.push(0x13);
-    frame.extend_from_slice(&((1 + payload.len()) as u16).to_be_bytes());
-    frame.push(0);
-    frame.extend_from_slice(payload);
-    frame
-}
-
-pub fn target_header(ip: Ipv4Addr, port: u16) -> [u8; 6] {
-    let octets = ip.octets();
-    [
-        octets[0],
-        octets[1],
-        octets[2],
-        octets[3],
-        (port >> 8) as u8,
-        port as u8,
-    ]
+/// local_proxy's fixed client request header: 8 reserved bytes, the Win32 PID
+/// used for process-name ACL matching, then the IPv4 address and port in network order.
+pub fn target_header(ip: Ipv4Addr, port: u16, win_pid: u32) -> [u8; LOCAL_PROXY_HEADER] {
+    let mut header = [0u8; LOCAL_PROXY_HEADER];
+    header[8..16].copy_from_slice(&u64::from(win_pid).to_le_bytes());
+    header[16..20].copy_from_slice(&ip.octets());
+    header[20..22].copy_from_slice(&port.to_be_bytes());
+    header
 }
 
 pub fn relay_one(
     mut client: TcpStream,
     original: SocketAddrV4,
     proxy: SocketAddr,
+    win_pid: u32,
 ) -> io::Result<()> {
     let mut upstream = TcpStream::connect(proxy)?;
-    let mut handshake = auth_frame();
-    handshake.extend_from_slice(&target_header(*original.ip(), original.port()));
-    upstream.write_all(&handshake)?;
+    upstream.write_all(&target_header(*original.ip(), original.port(), win_pid))?;
     upstream.flush()?;
 
     let mut client_reader = client.try_clone()?;
@@ -105,7 +92,7 @@ pub struct ProcessLease {
 }
 
 impl ProcessLease {
-    pub fn start(pid: u32, uid: u32, proxy_port: u16, id: u32) -> io::Result<Self> {
+    pub fn start(pid: u32, uid: u32, proxy_port: u16, id: u32, win_pid: u32) -> io::Result<Self> {
         if unsafe { libc::geteuid() } != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -158,7 +145,7 @@ impl ProcessLease {
                     Ok((stream, _)) => {
                         thread::spawn(move || {
                             if let Ok(original) = original_destination(&stream) {
-                                let _ = relay_one(stream, original, proxy);
+                                let _ = relay_one(stream, original, proxy, win_pid);
                             }
                         });
                     }
@@ -269,6 +256,7 @@ pub fn serve(
     pid: u32,
     uid: u32,
     proxy_port: u16,
+    win_pid: u32,
     state: Option<&Path>,
     in_fixture: bool,
 ) -> io::Result<()> {
@@ -297,7 +285,7 @@ pub fn serve(
     }
     let worker = unsafe { OwnedFd::from_raw_fd(worker_fd as _) };
     install_stop_handler()?;
-    let lease = match ProcessLease::start(pid, uid, proxy_port, id) {
+    let lease = match ProcessLease::start(pid, uid, proxy_port, id, win_pid) {
         Ok(lease) => lease,
         Err(error) => {
             if let Some(state) = state {
@@ -390,16 +378,13 @@ fn nft_rules_redirect_only_target_cgroup_tcp() {
 }
 
 #[test]
-fn local_proxy_handshake_uses_auth_then_raw_target() {
-    let auth = auth_frame();
-    assert_eq!(auth[0], 0x13);
-    let len = u16::from_be_bytes([auth[1], auth[2]]);
-    assert_eq!(usize::from(len), auth.len() - 3);
-    assert_eq!(auth[3], 0);
-    assert_eq!(&auth[4..], b"{\"result\":0}");
-
-    let target = target_header(Ipv4Addr::new(154, 16, 170, 32), 26005);
-    assert_eq!(target, [154, 16, 170, 32, 0x65, 0x95]);
+fn local_proxy_header_contains_pid_and_network_target() {
+    let header = target_header(Ipv4Addr::new(154, 16, 170, 32), 26005, 32);
+    assert_eq!(header.len(), LOCAL_PROXY_HEADER);
+    assert_eq!(&header[..8], &[0u8; 8]);
+    assert_eq!(&header[8..16], &32u64.to_le_bytes());
+    assert_eq!(&header[16..20], &[154, 16, 170, 32]);
+    assert_eq!(&header[20..22], &[0x65, 0x95]);
 }
 
 #[test]
@@ -409,7 +394,7 @@ fn relay_connects_to_local_proxy_and_echoes() {
     let (tx, rx) = mpsc::channel();
     let proxy_thread = thread::spawn(move || {
         let (mut stream, _) = proxy.accept().unwrap();
-        let mut handshake = [0u8; 4 + 12 + 6];
+        let mut handshake = [0u8; LOCAL_PROXY_HEADER];
         stream.read_exact(&mut handshake).unwrap();
         tx.send(handshake.to_vec()).unwrap();
         let mut buf = [0u8; 5];
@@ -428,10 +413,9 @@ fn relay_connects_to_local_proxy_and_echoes() {
     });
     let (stream, _) = front.accept().unwrap();
     let original = SocketAddrV4::new(Ipv4Addr::new(154, 16, 170, 32), 26005);
-    relay_one(stream, original, proxy_addr).unwrap();
+    relay_one(stream, original, proxy_addr, 32).unwrap();
 
-    let mut expected = auth_frame();
-    expected.extend_from_slice(&target_header(*original.ip(), original.port()));
+    let expected = target_header(*original.ip(), original.port(), 32);
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
     assert_eq!(&client_thread.join().unwrap(), b"hello");
     proxy_thread.join().unwrap();
@@ -514,7 +498,7 @@ fn process_lease_redirects_target_cgroup_in_isolated_netns() {
         .unwrap();
     let pid = child.id();
     let uid = unsafe { libc::geteuid() };
-    let mut lease = ProcessLease::start(pid, uid, port, id).unwrap();
+    let mut lease = ProcessLease::start(pid, uid, port, id, 32).unwrap();
     rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(child.wait().unwrap().success(), "target client failed");
     assert!(
@@ -564,7 +548,11 @@ fn live_process_lease_through_slirp() {
         .unwrap();
     let id = 0x6100_0000 | (std::process::id() & 0xffff);
     let uid = unsafe { libc::geteuid() };
-    let mut lease = ProcessLease::start(child.id(), uid, 1111, id).unwrap();
+    let win_pid = std::env::var("UU_PROCESS_LIVE_WINPID")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(32);
+    let mut lease = ProcessLease::start(child.id(), uid, 1111, id, win_pid).unwrap();
     let status = child.wait().unwrap();
     lease.stop().unwrap();
     assert!(status.success(), "live target client failed");

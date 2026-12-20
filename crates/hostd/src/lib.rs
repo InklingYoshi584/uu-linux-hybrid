@@ -315,8 +315,13 @@ pub fn helper(in_fixture: bool) -> io::Result<()> {
             .ok_or_else(|| io::Error::other("缺少进程接管代理端口"))?
             .parse::<u16>()
             .map_err(io::Error::other)?;
+        let win_pid = fields
+            .next()
+            .ok_or_else(|| io::Error::other("缺少进程模式引擎 PID"))?
+            .parse::<u32>()
+            .map_err(io::Error::other)?;
         request_timeout(60)?;
-        return process::serve(pid, uid, proxy_port, state.as_deref(), in_fixture);
+        return process::serve(pid, uid, proxy_port, win_pid, state.as_deref(), in_fixture);
     }
     let pid = command.parse::<u32>().map_err(io::Error::other)?;
     // Wine can take several seconds to initialise while the veth is still inactive.

@@ -612,7 +612,7 @@ impl HostHelper {
         Self::from_socket(stream, pid, None, endpoint.peer).map(Some)
     }
 
-    pub fn start_process(pid: u32, proxy_port: u16) -> io::Result<Option<Self>> {
+    pub fn start_process(pid: u32, proxy_port: u16, win_pid: u32) -> io::Result<Option<Self>> {
         let Some(endpoint) = authorized_endpoint()? else {
             return Ok(None);
         };
@@ -622,7 +622,7 @@ impl HostHelper {
         let stream = std::os::unix::net::UnixStream::connect(endpoint.path)?;
         Self::from_socket_command(
             stream,
-            format!("process {pid} {proxy_port}"),
+            format!("process {pid} {proxy_port} {win_pid}"),
             None,
             endpoint.peer,
             "process_ready",

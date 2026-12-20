@@ -77,7 +77,12 @@ Live probe with an authorized proxy node (`newbe:<node>.<port>:x:<username>:<pas
 
 Root cause of the port-0 SYN: the node **netask port** is read from `PROCESS` config offset `0x328` (`[local-proxy-init] netask_port = %u`), not from `proxy_info`; setting `config+0x328 = grant.netask_port` (1112) makes local_proxy establish a TCP connection to `<node>:1112`. The `proxy_info` session_id must be the real `grant.node_session.id` obtained via `connect_node_control` (for tun2proxy this is the same login path). With both set, the netask socket reaches `ESTAB`; the main node link has not yet been established, so the next step is the netask login/TcpSyn handling.
 
-ws2detour.dll builds its TcpSyn-style JSON body with keys `session_id`, `need_responce` (=1), `dst_ip`, `dst_port` (xrefs near `0x1000c900` in ws2detour.dll); local_proxy's TcpSyn handler does not require `result` if absent (getter defaults to 0). Sending `{"session_id":16706,"need_responce":1,"dst_ip":"154.16.170.32","dst_port":26005}` after auth still only leaves the netask `:1112` ESTAB and does not open the node main link `:2123`; TcpSyn channels are iterated from list `[channel+0x20]` by `0x100c6860` and handled in `0x100d4d70`.
+ws2detour.dll builds its TcpSyn-style JSON body with keys `session_id`, `need_responce` (=1), `dst_ip`, `dst_port` (xrefs near `0x1000c900` in ws2detour.dll); that JSON is for the node/tproxy request, not the local_proxy client protocol. The local_proxy client protocol is:
+
+1. Auth frame `[0x13][uint16 BE = 1+len][type=0][JSON {"result":0}]`.
+2. Then raw 6-byte target header `[IPv4 4 bytes][port uint16 BE]`.
+
+Sending the 6-byte target header for `154.16.170.32:26005` caused local_proxy to open the tunnel over netask (`112.65.219.195:1112`, already `ESTAB`); a subsequent Minecraft handshake/status request returned the Velocity server response (`{"version":{"protocol":47,"name":"Velocity 1.7.2-26.3"},...}`) through local_proxy. A 4-byte length + protobuf frame is not accepted in this mode; those bytes are interpreted as the 6-byte target header. Earlier `0.0.0.84:2057` / `0.0.0.164:2057` SYN attempts were the length+Command bytes being misinterpreted as IP/port.
 
 ## Repo state
 

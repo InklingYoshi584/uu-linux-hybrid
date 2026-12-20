@@ -600,6 +600,7 @@ pub struct HostHelper {
     input: Option<Box<dyn Write + Send>>,
     output: BufReader<std::fs::File>,
     stopped: bool,
+    stopped_marker: &'static str,
 }
 
 impl HostHelper {
@@ -611,11 +612,48 @@ impl HostHelper {
         Self::from_socket(stream, pid, None, endpoint.peer).map(Some)
     }
 
+    pub fn start_process(pid: u32, proxy_port: u16) -> io::Result<Option<Self>> {
+        let Some(endpoint) = authorized_endpoint()? else {
+            return Ok(None);
+        };
+        if endpoint.relay {
+            return Err(io::Error::other("容器中继模式不支持进程模式"));
+        }
+        let stream = std::os::unix::net::UnixStream::connect(endpoint.path)?;
+        Self::from_socket_command(
+            stream,
+            format!("process {pid} {proxy_port}"),
+            None,
+            endpoint.peer,
+            "process_ready",
+            "process_stopped",
+        )
+        .map(Some)
+    }
+
     fn from_socket(
-        mut stream: std::os::unix::net::UnixStream,
+        stream: std::os::unix::net::UnixStream,
         pid: u32,
         child: Option<Child>,
         expected_uid: u32,
+    ) -> io::Result<Self> {
+        Self::from_socket_command(
+            stream,
+            pid.to_string(),
+            child,
+            expected_uid,
+            "link_ready",
+            "host_stopped",
+        )
+    }
+
+    fn from_socket_command(
+        mut stream: std::os::unix::net::UnixStream,
+        command: String,
+        child: Option<Child>,
+        expected_uid: u32,
+        ready_marker: &'static str,
+        stopped_marker: &'static str,
     ) -> io::Result<Self> {
         use std::os::fd::OwnedFd;
         if peer_uid(stream.as_raw_fd())? != expected_uid {
@@ -624,15 +662,16 @@ impl HostHelper {
                 "宿主机辅助服务身份无效",
             ));
         }
-        writeln!(stream, "{pid}")?;
+        writeln!(stream, "{command}")?;
         let fd: OwnedFd = stream.try_clone()?.into();
         let mut helper = Self {
             child,
             input: Some(Box::new(stream)),
             output: BufReader::new(std::fs::File::from(fd)),
             stopped: false,
+            stopped_marker,
         };
-        helper.expect("link_ready", "无法创建宿主机接入链路")?;
+        helper.expect(ready_marker, "无法创建宿主机接入链路")?;
         Ok(helper)
     }
 
@@ -648,6 +687,7 @@ impl HostHelper {
             output: BufReader::new(unsafe { std::fs::File::from_raw_fd(fd) }),
             child: Some(worker),
             stopped: false,
+            stopped_marker: "host_stopped",
         };
         helper.expect("link_ready", "无法创建测试宿主机接入链路")?;
         Ok(helper)
@@ -717,7 +757,7 @@ impl HostHelper {
         if let Some(mut input) = self.input.take() {
             let _ = writeln!(input, "stop");
         }
-        self.expect("host_stopped", "等待宿主机网络配置回滚失败")?;
+        self.expect(self.stopped_marker, "等待宿主机网络配置回滚失败")?;
         if let Some(child) = self.child.as_mut()
             && !child.wait()?.success()
         {

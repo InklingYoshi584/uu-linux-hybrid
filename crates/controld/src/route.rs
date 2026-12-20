@@ -2,7 +2,7 @@ pub mod probe;
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -487,6 +487,193 @@ impl Namespace {
 
     pub(crate) fn release_host(&mut self) -> Option<io::Result<()>> {
         self.host.take().map(|mut helper| helper.stop())
+    }
+}
+
+pub struct ProcessSession {
+    component_build: i32,
+    _component_lease: Option<std::sync::Arc<fs::File>>,
+    grant: RouteGrant,
+    target_pid: u32,
+    pending: Option<io::Result<PendingNodeConnection>>,
+    control: Option<uu_linux_hybrid::control::NodeControl>,
+    engine: Option<crate::wine::ProcessProcess>,
+    host: Option<crate::host_link::HostHelper>,
+}
+
+impl ProcessSession {
+    pub fn prepare_process(
+        grant: &RouteGrant,
+        component: &Component,
+        target_pid: u32,
+    ) -> io::Result<Self> {
+        if target_pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "进程模式需要指定目标游戏进程 PID",
+            ));
+        }
+        let process = fs::metadata(format!("/proc/{target_pid}"))
+            .map_err(|error| io::Error::new(io::ErrorKind::NotFound, format!("目标进程不存在（{error}）")))?;
+        if process.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "目标进程不属于当前用户",
+            ));
+        }
+        Ok(Self {
+            component_build: component.build,
+            _component_lease: component.lease.clone(),
+            grant: grant.clone(),
+            target_pid,
+            pending: None,
+            control: None,
+            engine: None,
+            host: None,
+        })
+    }
+
+    pub fn connect_node(&mut self) -> io::Result<()> {
+        self.pending = Some(PendingNodeConnection::connect(&self.grant));
+        Ok(())
+    }
+
+    pub fn finish_process(&mut self, grant: &RouteGrant) -> Result<()> {
+        let mut grant = grant.clone();
+        let pending = self.pending.take().ok_or_else(|| io::Error::other("缺少节点控制连接"))?;
+        self.control = Some(pending?.login(&mut grant)?);
+        let client = crate::wine::Client::new().map_err(io::Error::other)?;
+        let engine = client.start_process(&grant).map_err(io::Error::other)?;
+        self.engine = Some(engine);
+        let host = crate::host_link::HostHelper::start_process(self.target_pid, 1111)?
+            .ok_or_else(|| io::Error::other("进程模式需要系统宿主机辅助服务"))?;
+        self.host = Some(host);
+        self.grant = grant;
+        Ok(())
+    }
+
+    pub fn component_build(&self) -> i32 {
+        self.component_build
+    }
+
+    pub fn host_connected(&self) -> bool {
+        self.host.is_some()
+    }
+
+    pub fn wait_ready(&mut self, _cancel: &AtomicBool) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn verify(&mut self, _host: &str, _cancel: &AtomicBool) -> io::Result<(u16, usize)> {
+        Err(io::Error::other("进程模式暂不支持域名联测"))
+    }
+
+    pub fn running(&mut self) -> io::Result<bool> {
+        let engine_running = match self.engine.as_mut() {
+            Some(engine) => engine.running()?,
+            None => false,
+        };
+        let host_running = match self.host.as_mut() {
+            Some(host) => host.running()?,
+            None => false,
+        };
+        Ok(engine_running && host_running)
+    }
+
+    pub(crate) fn release_host(&mut self) -> Option<io::Result<()>> {
+        self.host.take().map(|mut helper| helper.stop())
+    }
+
+    pub fn stop(&mut self) -> io::Result<()> {
+        let host = self.release_host().unwrap_or(Ok(()));
+        let engine = match self.engine.take() {
+            Some(engine) => engine.stop(),
+            None => Ok(()),
+        };
+        host.and(engine)
+    }
+}
+
+impl Drop for ProcessSession {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+pub enum Session {
+    Tun(Namespace),
+    Process(ProcessSession),
+}
+
+impl Session {
+    pub fn finish_route(&mut self, grant: &RouteGrant, client: Option<Client>) -> Result<()> {
+        match self {
+            Self::Tun(session) => session.finish_route(grant, client),
+            Self::Process(session) => session.finish_process(grant),
+        }
+    }
+
+    pub fn connect_node(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tun(session) => session.connect_node(),
+            Self::Process(session) => session.connect_node(),
+        }
+    }
+
+    pub fn component_build(&self) -> i32 {
+        match self {
+            Self::Tun(session) => session.component_build(),
+            Self::Process(session) => session.component_build(),
+        }
+    }
+
+    pub fn host_connected(&self) -> bool {
+        match self {
+            Self::Tun(session) => session.host_connected(),
+            Self::Process(session) => session.host_connected(),
+        }
+    }
+
+    pub fn wait_ready(&mut self, cancel: &AtomicBool) -> io::Result<()> {
+        match self {
+            Self::Tun(session) => session.wait_ready(cancel),
+            Self::Process(session) => session.wait_ready(cancel),
+        }
+    }
+
+    pub fn verify(&mut self, host: &str, cancel: &AtomicBool) -> io::Result<(u16, usize)> {
+        match self {
+            Self::Tun(session) => session.verify(host, cancel),
+            Self::Process(session) => session.verify(host, cancel),
+        }
+    }
+
+    pub fn running(&mut self) -> io::Result<bool> {
+        match self {
+            Self::Tun(session) => session.running(),
+            Self::Process(session) => session.running(),
+        }
+    }
+
+    pub fn release_host(&mut self) -> Option<io::Result<()>> {
+        match self {
+            Self::Tun(session) => session.release_host(),
+            Self::Process(session) => session.release_host(),
+        }
+    }
+
+    pub fn stop(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tun(session) => session.stop(),
+            Self::Process(session) => session.stop(),
+        }
+    }
+
+    pub fn take_metrics(&mut self) -> Option<std::os::unix::net::UnixDatagram> {
+        match self {
+            Self::Tun(session) => session.metrics.take(),
+            Self::Process(_) => None,
+        }
     }
 }
 

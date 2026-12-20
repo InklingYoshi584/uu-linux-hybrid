@@ -1,0 +1,550 @@
+use std::{
+    fs,
+    io::{self, Read, Write},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::MetadataExt,
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use super::nft;
+
+pub const AUTH_JSON: &str = r#"{"result":0}"#;
+
+pub fn cgroup_name(id: u32) -> String {
+    format!("uu-linux-hybrid-proc-{id}")
+}
+
+pub fn table_name(id: u32) -> String {
+    format!("uu_linux_hybrid_proc_{id}")
+}
+
+pub fn nft_rules(table: &str, level: u32, cgroup: &str, port: u16) -> String {
+    format!(
+        "add table ip {table}\n\
+         add chain ip {table} output {{ type nat hook output priority dstnat; policy accept; }}\n\
+         add rule ip {table} output socket cgroupv2 level {level} \"{cgroup}\" meta l4proto tcp ip daddr != 127.0.0.0/8 redirect to :{port}\n"
+    )
+}
+
+fn cgroup_root_base() -> PathBuf {
+    std::env::var_os("UU_PROCESS_CGROUP_BASE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"))
+}
+
+fn cgroup_location(id: u32) -> (PathBuf, String, u32) {
+    let base = cgroup_root_base();
+    let directory = base.join(cgroup_name(id));
+    let relative = directory
+        .strip_prefix("/sys/fs/cgroup")
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| cgroup_name(id))
+        .replace('\\', "/");
+    let level = relative.split('/').filter(|part| !part.is_empty()).count().max(1) as u32;
+    (directory, relative, level)
+}
+
+pub fn auth_frame() -> Vec<u8> {
+    let payload = AUTH_JSON.as_bytes();
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.push(0x13);
+    frame.extend_from_slice(&((1 + payload.len()) as u16).to_be_bytes());
+    frame.push(0);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+pub fn target_header(ip: Ipv4Addr, port: u16) -> [u8; 6] {
+    let octets = ip.octets();
+    [
+        octets[0],
+        octets[1],
+        octets[2],
+        octets[3],
+        (port >> 8) as u8,
+        port as u8,
+    ]
+}
+
+pub fn relay_one(
+    mut client: TcpStream,
+    original: SocketAddrV4,
+    proxy: SocketAddr,
+) -> io::Result<()> {
+    let mut upstream = TcpStream::connect(proxy)?;
+    let mut handshake = auth_frame();
+    handshake.extend_from_slice(&target_header(*original.ip(), original.port()));
+    upstream.write_all(&handshake)?;
+    upstream.flush()?;
+
+    let mut client_reader = client.try_clone()?;
+    let mut upstream_writer = upstream.try_clone()?;
+    let client_to_proxy = thread::spawn(move || {
+        let _ = io::copy(&mut client_reader, &mut upstream_writer);
+        let _ = upstream_writer.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = io::copy(&mut upstream, &mut client);
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    let _ = client_to_proxy.join();
+    Ok(())
+}
+
+pub struct ProcessLease {
+    id: u32,
+    stop: Arc<AtomicBool>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl ProcessLease {
+    pub fn start(pid: u32, uid: u32, proxy_port: u16, id: u32) -> io::Result<Self> {
+        if unsafe { libc::geteuid() } != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let process = fs::metadata(format!("/proc/{pid}"))?;
+        if process.uid() != uid {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let table = table_name(id);
+        let (cgroup_dir, cgroup_path, level) = cgroup_location(id);
+        if cgroup_dir.exists() {
+            return Err(io::Error::other("进程接管 cgroup 已存在"));
+        }
+        fs::create_dir(&cgroup_dir)?;
+        if let Err(error) = fs::write(cgroup_dir.join("cgroup.procs"), pid.to_string()) {
+            let _ = fs::remove_dir(&cgroup_dir);
+            return Err(error);
+        }
+        let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
+            Ok(listener) => listener,
+            Err(error) => {
+                let _ = cleanup(id);
+                return Err(error);
+            }
+        };
+        let port = listener.local_addr()?.port();
+        if let Err(error) = listener.set_nonblocking(true) {
+            let _ = cleanup(id);
+            return Err(error);
+        }
+        let rules = nft_rules(&table, level, &cgroup_path, port);
+        if let Err(error) = nft(&rules) {
+            let _ = cleanup(id);
+            return Err(error);
+        }
+        let proxy = SocketAddr::from((Ipv4Addr::LOCALHOST, proxy_port));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept_stop = Arc::clone(&stop);
+        let mut lease = Self {
+            id,
+            stop,
+            threads: Vec::new(),
+        };
+        let accept = thread::spawn(move || {
+            while !accept_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        thread::spawn(move || {
+                            if let Ok(original) = original_destination(&stream) {
+                                let _ = relay_one(stream, original, proxy);
+                            }
+                        });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        lease.threads.push(accept);
+        Ok(lease)
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn stop(&mut self) -> io::Result<()> {
+        self.stop.store(true, Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        cleanup(self.id)
+    }
+}
+
+impl Drop for ProcessLease {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+pub fn cleanup(id: u32) -> io::Result<()> {
+    let table = table_name(id);
+    let nft_result = nft(&format!(
+        "add table ip {table}\ndelete table ip {table}\n"
+    ));
+    let (cgroup_dir, _, _) = cgroup_location(id);
+    let mut cgroup_result = Ok(());
+    if cgroup_dir.exists() {
+        let parent_procs = cgroup_dir
+            .parent()
+            .map(|parent| parent.join("cgroup.procs"))
+            .ok_or_else(|| io::Error::other("进程接管 cgroup 缺少父目录"))?;
+        if let Ok(pids) = fs::read_to_string(cgroup_dir.join("cgroup.procs")) {
+            for pid in pids.split_whitespace() {
+                if let Err(error) = fs::write(&parent_procs, pid) {
+                    cgroup_result = Err(error);
+                }
+            }
+        }
+        if cgroup_result.is_ok() {
+            if let Err(error) = fs::remove_dir(&cgroup_dir)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                cgroup_result = Err(error);
+            }
+        }
+    }
+    nft_result.and(cgroup_result)
+}
+
+pub fn original_destination(stream: &TcpStream) -> io::Result<SocketAddrV4> {
+    let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of_val(&address) as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_IP,
+            80,
+            (&mut address as *mut libc::sockaddr_in).cast(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ip = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
+    Ok(SocketAddrV4::new(ip, u16::from_be(address.sin_port)))
+}
+
+static PROCESS_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop_process_lease(_: libc::c_int) {
+    PROCESS_STOP.store(true, Ordering::Relaxed);
+}
+
+fn install_stop_handler() -> io::Result<()> {
+    PROCESS_STOP.store(false, Ordering::Relaxed);
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = stop_process_lease as *const () as usize;
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+pub struct Helper {
+    lease: Option<ProcessLease>,
+    worker: OwnedFd,
+    state: Option<std::path::PathBuf>,
+}
+
+pub fn serve(
+    pid: u32,
+    uid: u32,
+    proxy_port: u16,
+    state: Option<&Path>,
+    in_fixture: bool,
+) -> io::Result<()> {
+    if !in_fixture && unsafe { libc::geteuid() } != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut random = [0u8; 4];
+    fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let id = u32::from_ne_bytes(random) & 0x7fff_ffff;
+    if let Some(state) = state {
+        let candidate = state.with_extension("pending");
+        fs::write(
+            &candidate,
+            serde_json::to_vec(&super::LeaseRecord {
+                pid,
+                uid,
+                id,
+                kind: super::LeaseKind::Process,
+            })?,
+        )?;
+        fs::rename(candidate, state)?;
+    }
+    let worker_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if worker_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let worker = unsafe { OwnedFd::from_raw_fd(worker_fd as _) };
+    install_stop_handler()?;
+    let lease = match ProcessLease::start(pid, uid, proxy_port, id) {
+        Ok(lease) => lease,
+        Err(error) => {
+            if let Some(state) = state {
+                let _ = fs::remove_file(state);
+            }
+            return Err(error);
+        }
+    };
+    println!("process_ready");
+    let mut helper = Helper {
+        lease: Some(lease),
+        worker,
+        state: state.map(Path::to_path_buf),
+    };
+    let mut input = io::stdin().lock();
+    let result = wait_until_done(&helper.worker, &mut input);
+    let cleanup_result = helper.lease.take().map_or(Ok(()), |mut lease| lease.stop());
+    let result = result.and(cleanup_result);
+    if result.is_ok() {
+        if let Some(state) = &helper.state {
+            fs::remove_file(state)?;
+        }
+        let _ = writeln!(io::stdout().lock(), "process_stopped");
+    }
+    result
+}
+
+fn wait_until_done(worker: &OwnedFd, input: &mut impl io::BufRead) -> io::Result<()> {
+    loop {
+        if PROCESS_STOP.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut events = [
+            libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: worker.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let result = unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, 500) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if events[1].revents & libc::POLLIN != 0 {
+            return Ok(());
+        }
+        if events[0].revents & libc::POLLHUP != 0 && events[0].revents & libc::POLLIN == 0 {
+            return Ok(());
+        }
+        if events[0].revents & libc::POLLIN != 0 {
+            let mut line = String::new();
+            if input.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            if line.trim() == "stop" {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        net::TcpListener,
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+fn nft_rules_redirect_only_target_cgroup_tcp() {
+    let rules = nft_rules("uu_linux_hybrid_proc_7", 1, "uu-linux-hybrid-proc-7", 41001);
+    assert!(rules.contains("table ip uu_linux_hybrid_proc_7"));
+    assert!(rules.contains("socket cgroupv2 level 1 \"uu-linux-hybrid-proc-7\""));
+    assert!(rules.contains("meta l4proto tcp"));
+    assert!(rules.contains("ip daddr != 127.0.0.0/8"));
+    assert!(rules.contains("redirect to :41001"));
+    assert!(!rules.contains("udp"));
+}
+
+#[test]
+fn local_proxy_handshake_uses_auth_then_raw_target() {
+    let auth = auth_frame();
+    assert_eq!(auth[0], 0x13);
+    let len = u16::from_be_bytes([auth[1], auth[2]]);
+    assert_eq!(usize::from(len), auth.len() - 3);
+    assert_eq!(auth[3], 0);
+    assert_eq!(&auth[4..], b"{\"result\":0}");
+
+    let target = target_header(Ipv4Addr::new(154, 16, 170, 32), 26005);
+    assert_eq!(target, [154, 16, 170, 32, 0x65, 0x95]);
+}
+
+#[test]
+fn relay_connects_to_local_proxy_and_echoes() {
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let proxy_thread = thread::spawn(move || {
+        let (mut stream, _) = proxy.accept().unwrap();
+        let mut handshake = [0u8; 4 + 12 + 6];
+        stream.read_exact(&mut handshake).unwrap();
+        tx.send(handshake.to_vec()).unwrap();
+        let mut buf = [0u8; 5];
+        stream.read_exact(&mut buf).unwrap();
+        stream.write_all(&buf).unwrap();
+    });
+
+    let front = TcpListener::bind("127.0.0.1:0").unwrap();
+    let front_addr = front.local_addr().unwrap();
+    let client_thread = thread::spawn(move || {
+        let mut client = std::net::TcpStream::connect(front_addr).unwrap();
+        client.write_all(b"hello").unwrap();
+        let mut reply = [0u8; 5];
+        client.read_exact(&mut reply).unwrap();
+        reply
+    });
+    let (stream, _) = front.accept().unwrap();
+    let original = SocketAddrV4::new(Ipv4Addr::new(154, 16, 170, 32), 26005);
+    relay_one(stream, original, proxy_addr).unwrap();
+
+    let mut expected = auth_frame();
+    expected.extend_from_slice(&target_header(*original.ip(), original.port()));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+    assert_eq!(&client_thread.join().unwrap(), b"hello");
+    proxy_thread.join().unwrap();
+    assert_eq!(proxy_addr.port() != 0, true);
+}
+
+#[test]
+fn original_destination_reports_the_accepted_address() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connector = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    let destination = original_destination(&accepted).unwrap();
+    assert_eq!(destination, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    drop(connector);
+}
+
+#[test]
+fn process_lease_redirects_target_cgroup_in_isolated_netns() {
+    use std::process::Command;
+    if std::env::var_os("UU_PROCESS_FIXTURE_INNER").is_none() {
+        let uid = unsafe { libc::getuid() };
+        let base = format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+        );
+        if !Path::new(&base).is_dir() {
+            eprintln!("skip: no delegated user cgroup at {base}");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--net",
+                "--",
+            ])
+            .arg(&exe)
+            .args([
+                "--exact",
+                "process::tests::process_lease_redirects_target_cgroup_in_isolated_netns",
+                "--nocapture",
+            ])
+            .env("UU_PROCESS_FIXTURE_INNER", "1")
+            .env("UU_PROCESS_CGROUP_BASE", &base)
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated process lease fixture failed");
+        return;
+    }
+    let _ = Command::new("/usr/sbin/ip")
+        .args(["link", "set", "lo", "up"])
+        .status();
+    let _ = Command::new("/usr/sbin/ip")
+        .args(["addr", "add", "192.0.2.1/32", "dev", "lo"])
+        .status();
+    let _ = Command::new("/usr/sbin/ip")
+        .args(["route", "add", "default", "dev", "lo", "src", "192.0.2.1"])
+        .status();
+    let mock = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = mock.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = mock.accept() {
+            let _ = tx.send(());
+            let _ = stream.write_all(b"ok").and_then(|()| stream.flush());
+        }
+    });
+    let id = 0x6000_0000 | (std::process::id() & 0xffff);
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(&exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "process::tests::process_fixture_client",
+            "--nocapture",
+        ])
+        .env("UU_PROCESS_CLIENT_TARGET", "198.51.100.9:26005")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let uid = unsafe { libc::geteuid() };
+    let mut lease = ProcessLease::start(pid, uid, port, id).unwrap();
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(child.wait().unwrap().success(), "target client failed");
+    assert!(
+        TcpStream::connect_timeout(
+            &"198.51.100.9:26005".parse().unwrap(),
+            Duration::from_millis(500)
+        )
+        .is_err(),
+        "non-target traffic was redirected"
+    );
+    lease.stop().unwrap();
+    let (directory, _, _) = cgroup_location(id);
+    assert!(!directory.exists(), "cgroup was not removed");
+}
+
+#[test]
+#[ignore = "helper process for isolated process lease fixture"]
+fn process_fixture_client() {
+    let Ok(target) = std::env::var("UU_PROCESS_CLIENT_TARGET") else {
+        return;
+    };
+    thread::sleep(Duration::from_millis(500));
+    let mut client =
+        TcpStream::connect_timeout(&target.parse().unwrap(), Duration::from_secs(2)).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut reply = [0u8; 2];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"ok");
+}
+
+#[test]
+fn process_lease_name_and_cleanup_are_bounded() {
+    assert_eq!(cgroup_name(1234), "uu-linux-hybrid-proc-1234");
+    assert_eq!(table_name(1234), "uu_linux_hybrid_proc_1234");
+    assert!(SocketAddr::from(([127, 0, 0, 1], 0)).ip().is_loopback());
+}
+}

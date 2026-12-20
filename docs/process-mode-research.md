@@ -71,7 +71,7 @@ message ProxyPacket {
 }
 ```
 
-After auth success, non-tproxy branch reads `[uint32 big-endian length N][Protobuf ProxyPacket of N bytes]`; parse length must match; `Command` must equal `9` (TcpSyn); body is parsed as JSON (keys include `result`; further fields not yet extracted).
+The embedded `proxy.proto` descriptor describes node-side `ProxyPacket` frames. The local proxy client listener does **not** use that framing (see below); after auth it reads a raw 6-byte target header.
 
 Live probe with an authorized proxy node (`newbe:<node>.<port>:x:<username>:<password>:1`): field 2 must be non-empty (empty field returns `-3`). After type-0 auth `{"result":0}` and `ProxyPacket(Command=9, Body={"result":0})`, local_proxy attempted an outbound TCP connect from Wine to the authorized node IP; under WARP or in the probe run it remained SYN-SENT.
 
@@ -84,6 +84,15 @@ ws2detour.dll builds its TcpSyn-style JSON body with keys `session_id`, `need_re
 
 Sending the 6-byte target header for `154.16.170.32:26005` caused local_proxy to open the tunnel over netask (`112.65.219.195:1112`, already `ESTAB`); a subsequent Minecraft handshake/status request returned the Velocity server response (`{"version":{"protocol":47,"name":"Velocity 1.7.2-26.3"},...}`) through local_proxy. A 4-byte length + protobuf frame is not accepted in this mode; those bytes are interpreted as the 6-byte target header. Earlier `0.0.0.84:2057` / `0.0.0.164:2057` SYN attempts were the length+Command bytes being misinterpreted as IP/port.
 
+## Implementation (5265)
+
+- `engine/compat.c` live local process mode reads `[u16 LE len][proxy_info][u16 LE netask_port]` from stdin, fills the verified 5265 `PROCESS` config (`0x600` bytes, four sentinel containers at `0x2b8/0x2e8/0x32c/0x374`, `0x2d8/0x328` netask), calls `start_local_proxy`, waits for stdin EOF, then `stop_local_proxy`. Manual Wine run with the live grant returned `start_result=1111`, `stop_result=0`, and served a Minecraft status request through `154.16.170.32:26005` (Velocity 1.7.2-26.3), then exited 0.
+- `abi.rs` recognizes `local_proxy.dll` 5265 (`3970274c...89830`) as start-verified; `wine.rs` adds `process_grant` (`newbe:<node>.<port>:x:<user>:<password>:<session_id>`) and `start_process` launching `compat.exe local_proxy process_live`.
+- `hostd` adds `process` helper command and `ProcessLease`: creates `/sys/fs/cgroup/uu-linux-hybrid-proc-<id>`, moves the target PID into it, adds nftables `socket cgroupv2 level 1` output redirect for TCP (excluding 127/8), runs a shim that reads `SO_ORIGINAL_DST`, sends local_proxy auth + raw target header and relays bytes. Stop/EOF/signal removes the nft table, moves PIDs back and removes the cgroup; lease records record `kind=process` so `cleanup` handles crashes.
+- Isolated netns fixture (`process_lease_redirects_target_cgroup_in_isolated_netns`) uses the user-delegated cgroup, moves a child process into the lease cgroup, proves its connection to `198.51.100.9:26005` is redirected to the mock shim while the parent process's connection is not, and verifies cgroup removal on stop.
+- `controld` adds `ProcessSession`/`Session` and branches on `RouteGrant.process` (node type `proxy`/`socks5`); `RouteGrant.process` is set by `route_grant`; `games.rs` accepts `target_pid`; `GamePage.vue` shows a target PID field and allows starting process-mode nodes.
+- Live 5265 verification on 2026-12-20 with authorized proxy node `112.65.219.195`: `compat.exe local_proxy process_live` started port 1111 (`start_result=1111`), returned Minecraft Velocity 1.7.2-26.3 status for `154.16.170.32:26005`, stopped cleanly (`stop_result=0`). Five Minecraft status round-trips through local_proxy had median **463.9 ms** vs direct median **513.8 ms** (direct samples 511.5/612.0/615.8/513.8/510.2 ms; proxy 463.9/586.3/410.8/466.4/454.5 ms).
+
 ## Repo state
 
-Worktree `/home/yoshi/workspace/uu-linux-hybrid-pm`, branch `feat/process-mode`, base `aff377f`. `routing_node` accepts `proxy`/`socks5` nodes with a unit test; engine lifecycle and Linux process steering are still pending.
+Worktree `/home/yoshi/workspace/uu-linux-hybrid-pm`, branch `feat/process-mode`, base `aff377f`. Workspace tests, isolated process steering fixture and Vite build pass. Remaining real-host acceptance requires installing the updated system hostd (root service) and running the live process session with a real Minecraft client.

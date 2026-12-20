@@ -136,6 +136,65 @@ pub struct Client {
     cache: Option<Arc<File>>,
 }
 
+pub struct ProcessProcess {
+    child: Child,
+    _log: File,
+    prefix: PathBuf,
+    _lock: File,
+    _cache: Option<Arc<File>>,
+}
+
+impl ProcessProcess {
+    pub fn running(&mut self) -> io::Result<bool> {
+        Ok(self.child.try_wait()?.is_none())
+    }
+
+    pub fn stop(mut self) -> io::Result<()> {
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                if !status.success() {
+                    return Err(io::Error::other(format!(
+                        "进程模式引擎停止返回 {status}"
+                    )));
+                }
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "进程模式引擎停止超时",
+                ));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        stop_server(&self.prefix)
+    }
+}
+
+impl Drop for ProcessProcess {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+        let _ = stop_server(&self.prefix);
+    }
+}
+
 pub struct RouteProcess {
     pub child: Child,
     pub log: File,
@@ -157,7 +216,7 @@ impl Drop for RouteProcess {
 const LIVE_ROUTE_DIR: &str = "route-live";
 const COMPAT_LOCK: &str = "compat.lock";
 
-const RUNTIMES: [&str; 4] = ["", LIVE_ROUTE_DIR, "route-fixture", "https"];
+const RUNTIMES: [&str; 5] = ["", LIVE_ROUTE_DIR, "route-fixture", "https", "process-live"];
 
 // Keep the locked directory itself in place, including while removing its children.
 fn lock_runtime(root: &Path, exclusive: bool) -> io::Result<File> {
@@ -433,6 +492,72 @@ impl Client {
         Ok(process)
     }
 
+    pub fn start_process(&self, grant: &RouteGrant) -> Result<ProcessProcess, String> {
+        let directory = self.root.join("process-live");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .map_err(|error| error.to_string())?;
+        let engine = Engine::LocalProxy;
+        let (lock, loader, _) = self.prepare_compat(&directory, engine, true)?;
+        let prefix = directory.join("prefix");
+        stop_server(&prefix).map_err(|error| error.to_string())?;
+        let settings = crate::config::get().map_err(|error| error.to_string())?;
+        let mut command = Command::new(&settings.wine);
+        configure_environment(&mut command, &prefix, &settings.wineserver);
+        configure_compat(&mut command, &directory, &loader, engine);
+        let log = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(directory.join("compat.out"))
+            .map_err(|error| error.to_string())?;
+        let grant_wire = process_grant(grant).map_err(|error| error.to_string())?;
+        let mut child = command
+            .arg("process_live")
+            .env("WINEDLLOVERRIDES", "mscoree,mshtml,winedbg=")
+            .env("WINEDEBUG", "-all")
+            .stdin(Stdio::piped())
+            .stdout(log.try_clone().map_err(|error| error.to_string())?)
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        if let Err(error) = child.stdin.as_mut().unwrap().write_all(&grant_wire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("无法向进程模式引擎传递节点授权：{error}"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!("进程模式引擎提前退出（{status}）"));
+            }
+            if std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], 1111)),
+                Duration::from_millis(200),
+            )
+            .is_ok()
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("等待进程模式本地代理端口超时".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(ProcessProcess {
+            child,
+            _log: log,
+            prefix,
+            _lock: lock,
+            _cache: self.cache.clone(),
+        })
+    }
+
     fn run_probe(
         &self,
         engine: Engine,
@@ -672,6 +797,41 @@ impl Client {
     }
 }
 
+fn process_grant(grant: &RouteGrant) -> io::Result<Vec<u8>> {
+    let session = grant
+        .node_session
+        .as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "进程模式缺少节点会话"))?;
+    let session_id = session.id.get();
+    if session_id == 0
+        || grant.port == 0
+        || grant.netask_port == 0
+        || [&grant.username, &grant.password]
+            .iter()
+            .any(|value| value.is_empty() || value.len() > 2048 || value.contains(':') || value.contains('\0'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "进程模式授权字段无效",
+        ));
+    }
+    let proxy_info = format!(
+        "newbe:{}.{}:x:{}:{}:{}",
+        grant.node, grant.port, grant.username, grant.password, session_id
+    );
+    if proxy_info.len() > u16::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "进程模式代理信息过长",
+        ));
+    }
+    let mut wire = Vec::with_capacity(2 + proxy_info.len() + 2);
+    wire.extend_from_slice(&(proxy_info.len() as u16).to_le_bytes());
+    wire.extend_from_slice(proxy_info.as_bytes());
+    wire.extend_from_slice(&grant.netask_port.to_le_bytes());
+    Ok(wire)
+}
+
 fn write_route_grant(output: &mut impl Write, grant: &RouteGrant) -> io::Result<()> {
     let node = grant.node.to_string();
     let fields = [node.as_str(), &grant.username, &grant.password, &grant.game];
@@ -760,6 +920,29 @@ fn configure_compat(command: &mut Command, directory: &Path, loader: &Path, engi
 mod tests {
     use super::*;
     use uu_linux_hybrid::control::RouteNodeSession;
+
+    #[test]
+    fn process_grant_serializes_proxy_info_and_netask_port() {
+        let grant: RouteGrant = serde_json::from_value(serde_json::json!({
+            "node": "192.0.2.1", "port": 42000, "netask_port": 42001,
+            "username": "fixture", "password": "secret", "game": "fixture",
+            "sni": uu_linux_hybrid::acceleration::SniConfig::default(),
+            "node_session": {
+                "id": 4242, "domain_hook": false, "udp_header_extension": 0,
+                "udp_over_tcp": false, "new_udp": false, "kcp": false,
+                "pure_grp": false, "xor_key": ""
+            }
+        }))
+        .unwrap();
+        let wire = process_grant(&grant).unwrap();
+        let expected = b"newbe:192.0.2.1.42000:x:fixture:secret:4242";
+        assert_eq!(&wire[..2], &(expected.len() as u16).to_le_bytes());
+        assert_eq!(&wire[2..2 + expected.len()], expected);
+        assert_eq!(&wire[2 + expected.len()..], &42001u16.to_le_bytes());
+        let mut missing = grant.clone();
+        missing.node_session = None;
+        assert!(process_grant(&missing).is_err());
+    }
 
     #[test]
     fn route_grant_serializes_session_in_loader_order() {

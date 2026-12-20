@@ -254,6 +254,8 @@ pub struct RouteGrant {
     pub node_session: Option<RouteNodeSession>,
     #[serde(default)]
     pub node_login: Option<RouteNodeLogin>,
+    #[serde(default)]
+    pub process: bool,
 }
 
 #[derive(Clone, Deserialize, serde::Serialize)]
@@ -526,6 +528,12 @@ impl GameControl {
             io::Error::new(io::ErrorKind::InvalidData, "账号恢复应答缺少节点登录标识")
         })?;
         // The selected node receives its password only after the start request succeeds.
+        let process = profile
+            .nodes()
+            .get(index)
+            .and_then(|node| node.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|mode| matches!(mode, "proxy" | "socks5"));
         Ok(RouteGrant {
             node,
             port,
@@ -540,6 +548,7 @@ impl GameControl {
             tun_dns_mask: profile.tun_dns_mask(),
             node_session: None,
             node_login: None,
+            process,
         })
     }
 

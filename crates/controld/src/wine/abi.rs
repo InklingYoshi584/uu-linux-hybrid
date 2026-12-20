@@ -167,6 +167,10 @@ fn verified_sample(engine: Engine, hash: &str) -> Option<(i32, bool)> {
             Engine::LocalProxy,
             "95d7db7a8f607c1d49fbb7347378628fd36670f8fb2777fe5f31c09e65f4bec6",
         ) => Some((5263, false)),
+        (
+            Engine::LocalProxy,
+            "3970274c575284ddf4d6d3000c1a750bdfce320cd87f71bc2728b3df75089830",
+        ) => Some((5265, true)),
         (Engine::Tun2Proxy, "e2135afc7017441b4481265d6f5c5fbcc935368bd488c8179349194ed31f6427") => {
             Some((5263, true))
         }

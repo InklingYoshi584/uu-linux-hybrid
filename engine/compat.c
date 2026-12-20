@@ -17,10 +17,10 @@ typedef void *(__cdecl *open_capture)(const char *, int, int, int, void *, char 
 typedef int (__cdecl *next_capture)(void *, const uint32_t **, const uint8_t **);
 typedef void (__cdecl *close_capture)(void *);
 
-/* Verified x86 layouts: route 5256/5263, process startup fixture 5256 only. */
+/* Verified x86 layouts: route 5256/5263, process 5256 fixture and 5265 live. */
 _Static_assert(sizeof(void *) == 4 && sizeof(wchar_t) == 2, "Windows x86 ABI required");
 enum {
-    ROUTE_SIZE = 0x4f0, PROCESS_SIZE = 0x420, ERROR_SIZE = 0x18,
+    ROUTE_SIZE = 0x4f0, PROCESS_SIZE = 0x600, ERROR_SIZE = 0x18,
     ROUTE_TAG = 0x8630,
     RVA_CONSTRUCT = 0xcaf20,
     RVA_DESTROY = 0xcba20,
@@ -44,10 +44,55 @@ enum {
 /* Only the process fixture values read before empty proxy_info is rejected.
    Designated initializers keep the offsets and defaults together. */
 static const uint32_t process_defaults[PROCESS_SIZE / 4] = {
-    [0x014 / 4] = 15, [0x1e4 / 4] = UINT32_MAX,
+    [0x014 / 4] = 15, [0x1e4 / 4] = 2126,
     [0x1e8 / 4] = 0x200000, [0x1ec / 4] = 0x400000,
-    [0x1f0 / 4] = 1, [0x268 / 4] = 7,
+    [0x1f0 / 4] = 1, [0x1f4 / 4] = 2126, [0x268 / 4] = 7,
 };
+static uint32_t process_sentinels[4][12];
+
+static void init_process_containers(uint32_t *config) {
+    static const unsigned offsets[] = { 0x2b8, 0x2e8, 0x32c, 0x374 };
+    for (unsigned i = 0; i < ARRAYSIZE(offsets); ++i) {
+        memset(process_sentinels[i], 0, sizeof(process_sentinels[i]));
+        process_sentinels[i][0] = process_sentinels[i][1] = process_sentinels[i][2] =
+            (uint32_t)(uintptr_t)process_sentinels[i];
+        process_sentinels[i][3] = 0x00000101;
+        config[offsets[i] / 4] = (uint32_t)(uintptr_t)process_sentinels[i];
+        config[offsets[i] / 4 + 1] = 0;
+    }
+}
+
+static void set_process_string(unsigned char *slot, const char *text) {
+    size_t length = strlen(text);
+    memset(slot, 0, 24);
+    if (length <= 15) {
+        memcpy(slot, text, length);
+        *(uint32_t *)(slot + 16) = (uint32_t)length;
+        *(uint32_t *)(slot + 20) = 15;
+    } else {
+        char *copy = (char *)malloc(length + 1);
+        if (copy != NULL) memcpy(copy, text, length + 1);
+        *(char **)slot = copy;
+        *(uint32_t *)(slot + 16) = (uint32_t)length;
+        *(uint32_t *)(slot + 20) = (uint32_t)length;
+    }
+}
+
+static BOOL read_process_grant(uint32_t *config) {
+    uint16_t length;
+    _setmode(_fileno(stdin), _O_BINARY);
+    if (fread(&length, sizeof(length), 1, stdin) != 1 || length == 0 || length > 4096) return FALSE;
+    char info[4097];
+    if (fread(info, 1, length, stdin) != length || memchr(info, 0, length) != NULL) return FALSE;
+    info[length] = 0;
+    uint16_t netask;
+    if (fread(&netask, sizeof(netask), 1, stdin) != 1 || netask == 0) return FALSE;
+    set_process_string((unsigned char *)config, info);
+    if (*(char **)config == NULL) return FALSE;
+    config[0x328 / 4] = netask;
+    config[0x2d8 / 4] = netask;
+    return TRUE;
+}
 WORD(ERROR_CAPACITY, 0x14, 4, ERROR_SIZE);
 
 WORD(ROUTE_NODE, 0x04, 24, ROUTE_SIZE);
@@ -198,15 +243,25 @@ static BOOL read_start_grant(uint32_t *config, assign_string assign) {
 
 /* Rust checks the DLL hash and isolates the transport before calling with a grant. */
 static BOOL run_engine(HMODULE engine, BOOL local, FARPROC address, stop_engine stop,
-    const wchar_t *bridge_path, HMODULE adapter, BOOL live) {
+    const wchar_t *bridge_path, HMODULE adapter, BOOL live, BOOL process_live) {
     int result;
     int stopped;
     if (local) {
         union { FARPROC proc; start_process typed; } start = { .proc = address };
         uint32_t config[PROCESS_SIZE / 4];
         memcpy(config, process_defaults, sizeof(config));
+        init_process_containers(config);
+        if (process_live && !read_process_grant(config)) {
+            printf("grant_error=1\n");
+            return FALSE;
+        }
         uint32_t error[ERROR_SIZE / 4] = { [ERROR_CAPACITY / 4] = 15 };
         result = start.typed(config, error);
+        if (process_live && result >= 0) {
+            printf("process_started=1\n");
+            fflush(stdout);
+            (void)fgetc(stdin);
+        }
         stopped = stop();
     } else {
         union { FARPROC proc; start_route typed; } start = { .proc = address };
@@ -280,6 +335,7 @@ static BOOL run_engine(HMODULE engine, BOOL local, FARPROC address, stop_engine 
         destroy(config);
     }
     printf("start_result=%d\nstop_result=%d\n", result, stopped);
+    if (process_live) return result >= 0 && stopped == 0;
     return !local || (result == -3 && stopped == -1);
 }
 
@@ -340,8 +396,9 @@ int wmain(int argc, wchar_t **argv) {
     BOOL test_start = argc == 3 && wcscmp(argv[2], L"start_fixture") == 0;
     BOOL test_bridge = argc == 3 && !local && wcscmp(argv[2], L"bridge_fixture") == 0;
     BOOL live_bridge = argc == 3 && !local && wcscmp(argv[2], L"bridge_live") == 0;
+    BOOL process_live = argc == 3 && local && wcscmp(argv[2], L"process_live") == 0;
     if ((argc >= 2 && !local && wcscmp(argv[1], L"tun2proxy") != 0) ||
-        (argc >= 3 && !test_start && !test_bridge && !live_bridge)) {
+        (argc >= 3 && !test_start && !test_bridge && !live_bridge && !process_live)) {
         return 2;
     }
 
@@ -389,8 +446,8 @@ int wmain(int argc, wchar_t **argv) {
         }
         bridge_path = path;
     }
-    BOOL ready = (!test_start && !test_bridge && !live_bridge) ||
-        (has_start && has_stop && run_engine(engine, local, start, stop.typed, bridge_path, adapter, live_bridge));
+    BOOL ready = (!test_start && !test_bridge && !live_bridge && !process_live) ||
+        (has_start && has_stop && run_engine(engine, local, start, stop.typed, bridge_path, adapter, live_bridge, process_live));
     FreeLibrary(engine);
     if (adapter != NULL) FreeLibrary(adapter);
     return has_start && has_stop && cold_stop && capture && ready ? 0 : 4;

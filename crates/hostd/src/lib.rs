@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 pub mod dns;
+pub mod process;
 use std::{
     fmt::Write as _,
     fs,
@@ -297,14 +298,29 @@ pub fn helper(in_fixture: bool) -> io::Result<()> {
     if command == "ping" {
         return writeln!(io::stdout().lock(), "pong");
     }
-    let pid = command.parse::<u32>().map_err(io::Error::other)?;
-    // Wine can take several seconds to initialise while the veth is still inactive.
-    request_timeout(60)?;
     let state = if in_fixture {
         None
     } else {
         Some(service_state()?)
     };
+    if let Some(args) = command.strip_prefix("process ") {
+        let mut fields = args.split_whitespace();
+        let pid = fields
+            .next()
+            .ok_or_else(|| io::Error::other("缺少进程接管目标 PID"))?
+            .parse::<u32>()
+            .map_err(io::Error::other)?;
+        let proxy_port = fields
+            .next()
+            .ok_or_else(|| io::Error::other("缺少进程接管代理端口"))?
+            .parse::<u16>()
+            .map_err(io::Error::other)?;
+        request_timeout(60)?;
+        return process::serve(pid, uid, proxy_port, state.as_deref(), in_fixture);
+    }
+    let pid = command.parse::<u32>().map_err(io::Error::other)?;
+    // Wine can take several seconds to initialise while the veth is still inactive.
+    request_timeout(60)?;
     lease(pid, uid, system_resolvers()?, in_fixture, state.as_deref())
 }
 
@@ -354,11 +370,21 @@ pub fn cleanup_service() -> io::Result<()> {
     fs::remove_dir(path.parent().unwrap())
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseKind {
+    #[default]
+    Route,
+    Process,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct LeaseRecord {
     pub pid: u32,
     uid: u32,
     pub id: u32,
+    #[serde(default)]
+    pub kind: LeaseKind,
 }
 
 pub fn cleanup_lease(path: &Path) -> io::Result<()> {
@@ -387,11 +413,20 @@ pub fn recover_lease(path: &Path) -> io::Result<()> {
 }
 
 fn cleanup_with(path: &Path, finish_link: impl FnOnce(&str) -> io::Result<()>) -> io::Result<()> {
-    let LeaseRecord { pid, uid, id } = match fs::read(path) {
+    let LeaseRecord {
+        pid,
+        uid,
+        id,
+        kind,
+    } = match fs::read(path) {
         Ok(data) => serde_json::from_slice(&data)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    if kind == LeaseKind::Process {
+        process::cleanup(id)?;
+        return fs::remove_file(path);
+    }
     let dns = DnsRedirect::remove(&DnsRedirect::table(id));
     let routes = PolicyRoutes::remove_rule(&PolicyRoutes::table(id), &format!("{uid}-{uid}"));
     let link = finish_link(&HostLink::name(pid));
@@ -560,7 +595,12 @@ pub fn lease(
         let candidate = state.with_extension("pending");
         fs::write(
             &candidate,
-            serde_json::to_vec(&LeaseRecord { pid, uid, id })?,
+            serde_json::to_vec(&LeaseRecord {
+                pid,
+                uid,
+                id,
+                kind: LeaseKind::Route,
+            })?,
         )?;
         fs::rename(candidate, state)?;
     }

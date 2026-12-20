@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use crate::{
     journal::{Operation, Outcome, Step},
-    route::Namespace,
+    route::Session,
 };
 
 #[derive(Clone, Default)]
@@ -205,7 +205,7 @@ impl Guard {
     pub fn serve(
         self,
         grant: &uu_linux_hybrid::control::RouteGrant,
-        mut session: Namespace,
+        mut session: Session,
         op: Operation,
     ) {
         let started = Instant::now();
@@ -267,7 +267,7 @@ impl Guard {
 
     fn run_session(
         &self,
-        session: &mut Namespace,
+        session: &mut Session,
         op: &Operation,
         started: Instant,
     ) -> io::Result<()> {
@@ -305,7 +305,7 @@ impl Guard {
                 },
             )],
         );
-        self.run.slot.lock().unwrap().receiver = session.metrics.take();
+        self.run.slot.lock().unwrap().receiver = session.take_metrics();
         while !self.cancel_flag().load(Ordering::Acquire) && session.running()? {
             self.run.slot.lock().unwrap().sample();
             if let Ok(check) = self.checks.recv_timeout(Duration::from_millis(120))

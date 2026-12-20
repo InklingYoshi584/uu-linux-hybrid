@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import GameImage from './GameImage.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { NButton, NModal, NPagination, NSelect } from 'naive-ui'
+import { NButton, NInputNumber, NModal, NPagination, NSelect } from 'naive-ui'
 import { ArrowLeft, ChevronRight, RefreshCw, Zap } from 'lucide-vue-next'
 import { api, flight, gameQuery, message, modes, number, platformLabel } from './api'
 import type { Activity, Game, Node, NodePage, Zone } from './api'
@@ -20,6 +20,8 @@ const feedback = ref('')
 const detail = ref<Node>()
 const detailText = ref('')
 const canCopy = ref(false)
+const targetPid = ref<number | null>(null)
+const isProcessMode = (node?: Node) => node?.mode === 'proxy' || node?.mode === 'socks5'
 const starting = computed(() => pendingGame.value === props.id)
 const activeHere = computed(() => activity.value?.gid === props.id)
 const phase = computed(() => {
@@ -95,13 +97,21 @@ async function paginate(page: number) {
 }
 async function start(node?: Node) {
   const selected = nodes.value
-  if (!canStart.value || !selected?.sid || selected.revision == null || (node && node.mode !== 'tun2proxy')) return
+  if (!canStart.value || !selected?.sid || selected.revision == null) return
+  if (node && node.mode !== 'tun2proxy' && !isProcessMode(node)) return
+  if (isProcessMode(node) && (!targetPid.value || targetPid.value <= 0)) {
+    feedback.value = '请先填写目标游戏进程 PID。'
+    return
+  }
   closeDetail()
   pendingGame.value = props.id
   feedback.value = ''
   error.value = ''
   try {
-    const response = await api<Activity>(flight(catalogId, 'start'), { sid: selected.sid, revision: selected.revision, node_index: node?.index })
+    const response = await api<Activity>(flight(catalogId, 'start'), {
+      sid: selected.sid, revision: selected.revision, node_index: node?.index,
+      target_pid: targetPid.value || undefined,
+    })
     activity.value = response
     feedback.value = ''
   } catch (e) { feedback.value = message(e) }
@@ -157,6 +167,8 @@ function loadLabel(node: Node) {
         <template v-if="isAuthenticated">
           <label for="zone-select">区服</label>
           <NSelect id="zone-select" :value="zone || null" :options="zones" :loading="loading" :disabled="loading || Boolean(pendingGame)" placeholder="等待区服列表" @update:value="value => reload(value)" />
+          <label for="process-pid">进程模式目标游戏 PID（仅该进程流量经 UU 节点）</label>
+          <NInputNumber id="process-pid" v-model:value="targetPid" :min="1" :disabled="Boolean(pendingGame)" placeholder="例如 Minecraft Java 进程 PID" style="width: 100%" />
           <NButton v-if="activeHere" type="error" secondary :disabled="!canStopAcceleration" @click="stop">{{ !canStopAcceleration ? '停止中' : '停止加速' }}</NButton>
           <NButton v-else type="primary" :loading="starting" :disabled="!canStart" @click="start()"><template #icon><Zap :size="16" /></template>自动加速</NButton>
           <NButton :disabled="loading || Boolean(pendingGame)" @click="reload(undefined, true)"><template #icon><RefreshCw :size="16" /></template>刷新节点</NButton>
@@ -189,7 +201,7 @@ function loadLabel(node: Node) {
     </div>
     <NModal :show="Boolean(detail)" preset="card" class="node-modal" :title="detail?.name || '节点详情'" @update:show="!$event && closeDetail()">
       <pre class="node-json">{{ detailText }}</pre>
-      <div class="actions"><NButton :disabled="!canCopy" @click="copyFields">{{ copied ? '已复制' : '复制 JSON' }}</NButton><NButton v-if="detail?.mode === 'tun2proxy'" type="primary" :disabled="!canStart" @click="start(detail)">使用此节点</NButton></div>
+      <div class="actions"><NButton :disabled="!canCopy" @click="copyFields">{{ copied ? '已复制' : '复制 JSON' }}</NButton><NButton v-if="detail && (detail.mode === 'tun2proxy' || isProcessMode(detail))" type="primary" :disabled="!canStart" @click="start(detail)">使用此节点</NButton></div>
     </NModal>
   </template>
 </template>

@@ -394,6 +394,8 @@ struct StartInput {
     sid: String,
     revision: u64,
     node_index: Option<usize>,
+    #[serde(default)]
+    target_pid: Option<u32>,
 }
 
 async fn start_game(
@@ -453,6 +455,7 @@ async fn start_game(
     let control_state = shared.clone();
     let control_game = gid.clone();
     let revision = input.revision;
+    let target_pid = input.target_pid;
     let (_start, (grant, session), op) = tokio::task::spawn_blocking(move || {
         let result = (|| {
             let capture = crate::wine::capture::preflight()
@@ -474,9 +477,19 @@ async fn start_game(
                         &profile,
                         node_index,
                         |grant| {
-                            crate::route::Namespace::prepare_route(grant, None, &component, capture)
+                            if grant.process {
+                                crate::route::ProcessSession::prepare_process(
+                                    grant,
+                                    &component,
+                                    target_pid.unwrap_or(0),
+                                )
+                                .map(crate::route::Session::Process)
+                            } else {
+                                crate::route::Namespace::prepare_route(grant, None, &component, capture)
+                                    .map(crate::route::Session::Tun)
+                            }
                         },
-                        crate::route::Namespace::connect_node,
+                        crate::route::Session::connect_node,
                     )
                 })?
                 .ok_or_else(|| {

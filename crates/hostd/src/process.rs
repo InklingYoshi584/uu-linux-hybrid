@@ -140,7 +140,11 @@ impl ProcessLease {
             let _ = cleanup(id);
             return Err(error);
         }
-        let proxy = SocketAddr::from((Ipv4Addr::LOCALHOST, proxy_port));
+        let proxy_host = std::env::var("UU_PROCESS_PROXY_HOST")
+            .ok()
+            .and_then(|host| host.parse().ok())
+            .unwrap_or(Ipv4Addr::LOCALHOST);
+        let proxy = SocketAddr::from((proxy_host, proxy_port));
         let stop = Arc::new(AtomicBool::new(false));
         let accept_stop = Arc::clone(&stop);
         let mut lease = Self {
@@ -539,6 +543,71 @@ fn process_fixture_client() {
     let mut reply = [0u8; 2];
     client.read_exact(&mut reply).unwrap();
     assert_eq!(&reply, b"ok");
+}
+
+#[test]
+#[ignore = "live process lease test through slirp and real local_proxy"]
+fn live_process_lease_through_slirp() {
+    use std::process::Command;
+    let target = std::env::var("UU_PROCESS_LIVE_TARGET")
+        .unwrap_or_else(|_| "154.16.170.32:26005".into());
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(&exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "process::tests::live_process_lease_client",
+            "--nocapture",
+        ])
+        .env("UU_PROCESS_LIVE_TARGET", &target)
+        .spawn()
+        .unwrap();
+    let id = 0x6100_0000 | (std::process::id() & 0xffff);
+    let uid = unsafe { libc::geteuid() };
+    let mut lease = ProcessLease::start(child.id(), uid, 1111, id).unwrap();
+    let status = child.wait().unwrap();
+    lease.stop().unwrap();
+    assert!(status.success(), "live target client failed");
+}
+
+#[test]
+#[ignore = "helper process for live process lease test"]
+fn live_process_lease_client() {
+    let target = std::env::var("UU_PROCESS_LIVE_TARGET").unwrap();
+    thread::sleep(Duration::from_millis(500));
+    let mut client =
+        TcpStream::connect_timeout(&target.parse().unwrap(), Duration::from_secs(5)).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut request = Vec::new();
+    fn vi(value: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut value = value;
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                return out;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    let host = b"154.16.170.32";
+    let mut handshake = vec![0];
+    handshake.extend(vi(47));
+    handshake.extend(vi(host.len()));
+    handshake.extend_from_slice(host);
+    handshake.extend_from_slice(&26005u16.to_be_bytes());
+    handshake.extend(vi(1));
+    request.extend(vi(handshake.len()));
+    request.extend(handshake);
+    request.extend([0x01, 0x00]);
+    client.write_all(&request).unwrap();
+    let mut reply = [0u8; 1024];
+    let length = client.read(&mut reply).unwrap();
+    assert!(length > 0, "empty Minecraft status response");
+    let text = String::from_utf8_lossy(&reply[..length]);
+    assert!(text.contains("version") || text.contains("Velocity"));
 }
 
 #[test]

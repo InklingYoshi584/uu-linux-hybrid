@@ -289,8 +289,10 @@ pub struct RouteNodeSession {
 pub(crate) fn routing_node(profile: &Profile, index: usize) -> io::Result<(Ipv4Addr, u16, u16)> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "响应缺少有效的路由节点授权");
     let node = profile.nodes().get(index).ok_or_else(invalid)?;
-    if node.get("type").and_then(serde_json::Value::as_str) != Some("tun2proxy")
-        || profile.node_id(index).is_none()
+    if !matches!(
+        node.get("type").and_then(serde_json::Value::as_str),
+        Some("tun2proxy" | "proxy" | "socks5")
+    ) || profile.node_id(index).is_none()
     {
         return Err(invalid());
     }

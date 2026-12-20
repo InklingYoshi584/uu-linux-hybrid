@@ -614,6 +614,29 @@ fn assert_older_profile_is_refreshed(browse_another_game: bool) {
 }
 
 #[test]
+fn route_selection_accepts_process_mode_proxy_nodes() {
+    let fields = serde_json::json!({
+        "result": 200,
+        "array": [
+            {"type": "proxy", "ip": "192.0.2.10", "id": "proxy", "port": 4100, "netask_port": 1112},
+            {"type": "socks5", "ip": "192.0.2.11", "id": "socks", "port": 4200},
+            {"type": "tproxy", "ip": "192.0.2.12", "id": "tproxy", "port": 4300}
+        ]
+    });
+    let profile =
+        Profile::from_reply(fields.as_object().unwrap().clone(), "game", "server", 0).unwrap();
+    assert_eq!(
+        routing_node(&profile, 0).unwrap(),
+        (Ipv4Addr::new(192, 0, 2, 10), 4100, 1112)
+    );
+    assert_eq!(
+        routing_node(&profile, 1).unwrap(),
+        (Ipv4Addr::new(192, 0, 2, 11), 4200, 1081)
+    );
+    assert!(routing_node(&profile, 2).is_err());
+}
+
+#[test]
 fn route_selection_requires_a_node_id_and_a_supplied_main_port() {
     let fields = serde_json::json!({
         "result": 200,

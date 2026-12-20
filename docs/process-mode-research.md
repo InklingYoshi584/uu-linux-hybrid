@@ -49,6 +49,30 @@ Probe observation: sending type 0 `{"result":0}` keeps the connection open (no i
 - `game.tproxy_config`: `{"tcp_whitelist":{"ips":["0.0.0.0/0"],"port_ranges":["10000-25599"],"exclude_ips":[...]},"localproxy_use_pure_grp":1,"localproxy_enable_dual_stack":1,...}`; note target port 26005 is outside 10000-25599.
 - `game.proc_name` includes `java.exe;javaw.exe;...`; `game.tproxy=1`, `manual_tproxy=1`, `nf_driver=1`.
 
+## G1 authorization (live account, 我的世界Java版 智能匹配)
+
+`routing_node` now accepts `proxy`/`socks5` nodes (tested by `control::tests::route_selection_accepts_process_mode_proxy_nodes`). Real authorization of the first `proxy` node (东京联通7020, `112.65.219.196:2125`) succeeded: `node_login` present, `node_session` absent, ACL 1458 bytes. ACL entries for Java processes:
+
+- `javaw.exe,blacklist,0.0.0.0/0:80,0.0.0.0/0:443,0.0.0.0/0:53`
+- `Minecraft.exe,blacklist,0.0.0.0/0:80,0.0.0.0/0:443,0.0.0.0/0:53`
+- `java.exe,blacklist,0.0.0.0/0:80,0.0.0.0/0:443,0.0.0.0/0:53`
+
+Target `154.16.170.32:26005` is not in the Java blacklist, so G1 authorization does not block it; actual tunnel verification still requires G2.
+
+## G2 post-auth frame (partial)
+
+The embedded `proxy.proto` descriptor is:
+
+```
+message ProxyPacket {
+  required int32 Command = 1;
+  optional int32 Reserve = 2;
+  optional bytes Body = 3;
+}
+```
+
+After auth success, non-tproxy branch reads `[uint32 big-endian length N][Protobuf ProxyPacket of N bytes]`; parse length must match; `Command` must equal `9` (TcpSyn); body is parsed as JSON (keys include `result`; further fields not yet extracted).
+
 ## Repo state
 
-Worktree `/home/yoshi/workspace/uu-linux-hybrid-pm`, branch `feat/process-mode`, base `aff377f`. No production code changes yet.
+Worktree `/home/yoshi/workspace/uu-linux-hybrid-pm`, branch `feat/process-mode`, base `aff377f`. `routing_node` accepts `proxy`/`socks5` nodes with a unit test; engine lifecycle and Linux process steering are still pending.

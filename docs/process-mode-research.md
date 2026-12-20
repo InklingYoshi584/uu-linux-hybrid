@@ -77,6 +77,8 @@ Live probe with an authorized proxy node (`newbe:<node>.<port>:x:<username>:<pas
 
 Root cause of the port-0 SYN: the node **netask port** is read from `PROCESS` config offset `0x328` (`[local-proxy-init] netask_port = %u`), not from `proxy_info`; setting `config+0x328 = grant.netask_port` (1112) makes local_proxy establish a TCP connection to `<node>:1112`. The `proxy_info` session_id must be the real `grant.node_session.id` obtained via `connect_node_control` (for tun2proxy this is the same login path). With both set, the netask socket reaches `ESTAB`; the main node link has not yet been established, so the next step is the netask login/TcpSyn handling.
 
+ws2detour.dll builds its TcpSyn-style JSON body with keys `session_id`, `need_responce` (=1), `dst_ip`, `dst_port` (xrefs near `0x1000c900` in ws2detour.dll); local_proxy's TcpSyn handler does not require `result` if absent (getter defaults to 0). Sending `{"session_id":16706,"need_responce":1,"dst_ip":"154.16.170.32","dst_port":26005}` after auth still only leaves the netask `:1112` ESTAB and does not open the node main link `:2123`; TcpSyn channels are iterated from list `[channel+0x20]` by `0x100c6860` and handled in `0x100d4d70`.
+
 ## Repo state
 
 Worktree `/home/yoshi/workspace/uu-linux-hybrid-pm`, branch `feat/process-mode`, base `aff377f`. `routing_node` accepts `proxy`/`socks5` nodes with a unit test; engine lifecycle and Linux process steering are still pending.

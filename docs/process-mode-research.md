@@ -73,6 +73,8 @@ message ProxyPacket {
 
 After auth success, non-tproxy branch reads `[uint32 big-endian length N][Protobuf ProxyPacket of N bytes]`; parse length must match; `Command` must equal `9` (TcpSyn); body is parsed as JSON (keys include `result`; further fields not yet extracted).
 
+Live probe with an authorized proxy node (`newbe:<node>.<port>:x:<username>:<password>:1`): field 2 must be non-empty (empty field returns `-3`). After type-0 auth `{"result":0}` and `ProxyPacket(Command=9, Body={"result":0})`, local_proxy attempted an outbound TCP connect from Wine to the authorized node IP; under WARP or in the probe run it remained SYN-SENT, so the next step is to confirm the destination port and Wine socket state without WARP.
+
 ## Repo state
 
 Worktree `/home/yoshi/workspace/uu-linux-hybrid-pm`, branch `feat/process-mode`, base `aff377f`. `routing_node` accepts `proxy`/`socks5` nodes with a unit test; engine lifecycle and Linux process steering are still pending.

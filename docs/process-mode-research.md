@@ -88,4 +88,6 @@ local_proxy uses `Command=8` with a plaintext JSON body for outbound TCP, and al
 
 ## Repo state
 
-Worktree `/home/yoshi/workspace/uu-linux-hybrid-pm`, branch `feat/process-mode`, base `aff377f`. Workspace Rust tests, isolated process steering fixture, Vite build and live GUI checks pass. Live GUI verified through Tern browser: process-mode labels and sorting, mode chooser, PID modal and searchable process list (found running Minecraft Java PID 2167). The ACL/22-byte-header/XOR routing fix was verified at the local_proxy wire level (relay captured the node `Command=8` frame and XORed payload); the end-to-end node response through a freshly authorized session and the Minecraft client enter-server check remain pending.
+Worktree `/home/yoshi/workspace/uu-linux-hybrid-pm`, branch `feat/process-mode`, base `aff377f`. Workspace Rust tests, isolated process steering fixture, Vite build and live GUI checks pass. Live GUI verified through Tern browser: process-mode labels and sorting, mode chooser, PID modal and searchable process list (found running Minecraft Java PID 2167).
+
+Live node verification on 2026-12-20 with authorized node `112.65.219.195:2121` (session `xor_key` length 1): a local relay captured 142 bytes from local_proxy toward the node and 13680 bytes returning from the node, and local_proxy returned the Velocity `1.7.2-26.3` Minecraft status response. The Minecraft client enter-server check and installed-service deployment of this fix remain pending.

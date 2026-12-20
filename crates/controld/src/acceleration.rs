@@ -74,6 +74,40 @@ pub struct Candidate {
     pub total: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeSort {
+    Default,
+    Rtt,
+    Load,
+    Process,
+}
+
+impl NodeSort {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("rtt") => Self::Rtt,
+            Some("load") => Self::Load,
+            Some("process") => Self::Process,
+            _ => Self::Default,
+        }
+    }
+}
+
+pub fn select_start_candidate<'a>(
+    candidates: &'a [Candidate],
+    node_index: Option<usize>,
+    mode: Option<&str>,
+) -> Option<&'a Candidate> {
+    if let Some(index) = node_index {
+        return candidates.iter().find(|candidate| candidate.index == index);
+    }
+    candidates.iter().find(|candidate| match mode {
+        Some("process") => candidate.is_process(),
+        Some("route") => candidate.mode.as_deref() == Some("tun2proxy"),
+        _ => true,
+    })
+}
+
 impl Candidate {
     fn from_node(index: usize, node: &Value) -> Self {
         let label = |field| {
@@ -99,16 +133,37 @@ impl Candidate {
             .is_none()
             .cmp(&other.rtt.is_none())
             .then_with(|| self.rtt.cmp(&other.rtt))
-            .then_with(
-                || match (self.online.zip(self.total), other.online.zip(other.total)) {
-                    (Some((online, total)), Some((other_online, other_total))) => {
-                        (u128::from(online) * u128::from(other_total))
-                            .cmp(&(u128::from(other_online) * u128::from(total)))
-                    }
-                    (left, right) => left.is_none().cmp(&right.is_none()),
-                },
-            )
-            .then_with(|| self.index.cmp(&other.index))
+            .then_with(|| self.compare_load(other))
+    }
+
+    fn compare_load(&self, other: &Self) -> Ordering {
+        match (self.online.zip(self.total), other.online.zip(other.total)) {
+            (Some((online, total)), Some((other_online, other_total))) => {
+                (u128::from(online) * u128::from(other_total))
+                    .cmp(&(u128::from(other_online) * u128::from(total)))
+            }
+            (left, right) => left.is_none().cmp(&right.is_none()),
+        }
+        .then_with(|| self.index.cmp(&other.index))
+    }
+
+    fn compare_process(&self, other: &Self) -> Ordering {
+        (!self.is_process())
+            .cmp(&(!other.is_process()))
+            .then_with(|| self.compare_rank(other))
+    }
+
+    fn is_process(&self) -> bool {
+        matches!(self.mode.as_deref(), Some("proxy" | "socks5"))
+    }
+
+    pub fn sort_for_list(nodes: &mut [Candidate], sort: NodeSort) {
+        match sort {
+            NodeSort::Default => {}
+            NodeSort::Rtt => nodes.sort_by(Self::compare_rank),
+            NodeSort::Load => nodes.sort_by(Self::compare_load),
+            NodeSort::Process => nodes.sort_by(Self::compare_process),
+        }
     }
 
     pub fn engine(&self) -> Option<Engine> {
@@ -726,6 +781,85 @@ mod tests {
         assert_eq!(nodes[0].engine(), None);
         assert_eq!(nodes[1].engine(), Some(Engine::LocalProxy));
         assert_eq!(nodes[2].engine(), Some(Engine::Tun2Proxy));
+    }
+
+    #[test]
+    fn sorts_candidate_list_by_latency_load_and_process_mode() {
+        let fields = serde_json::json!({
+            "result": 200,
+            "array": [
+                {"type": "proxy", "rtt": 50, "online": 40, "total": 100},
+                {"type": "tun2proxy", "rtt": 50, "online": 12, "total": 100},
+                {"type": "socks5", "rtt": 49, "online": 90, "total": 100},
+                {"type": "proxy", "rtt": 50, "online": 0, "total": 0},
+                {"type": "openvpn_tcp", "rtt": 40, "online": 0, "total": 100},
+                {"type": "proxy", "rtt": -1, "online": 0, "total": 100}
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let profile = Profile::from_reply(fields, "game", "zone", 0).unwrap();
+        let base = profile.ranked_candidates();
+        let indices = |nodes: &[Candidate]| {
+            nodes.iter().map(|node| node.index).collect::<Vec<_>>()
+        };
+
+        let mut rtt = base.clone();
+        Candidate::sort_for_list(&mut rtt, NodeSort::Rtt);
+        assert_eq!(indices(&rtt), [4, 2, 1, 0, 3, 5]);
+
+        let mut load = base.clone();
+        Candidate::sort_for_list(&mut load, NodeSort::Load);
+        assert_eq!(indices(&load), [4, 5, 1, 0, 2, 3]);
+
+        let mut process = base;
+        Candidate::sort_for_list(&mut process, NodeSort::Process);
+        assert_eq!(indices(&process), [2, 0, 3, 5, 4, 1]);
+
+        assert_eq!(NodeSort::parse(Some("process")), NodeSort::Process);
+        assert_eq!(NodeSort::parse(Some("unknown")), NodeSort::Default);
+    }
+
+    #[test]
+    fn selects_start_candidate_by_requested_mode() {
+        let fields = serde_json::json!({
+            "result": 200,
+            "array": [
+                {"type": "proxy", "rtt": 50, "online": 40, "total": 100},
+                {"type": "tun2proxy", "rtt": 50, "online": 12, "total": 100},
+                {"type": "socks5", "rtt": 49, "online": 90, "total": 100},
+                {"type": "proxy", "rtt": 50, "online": 0, "total": 0},
+                {"type": "openvpn_tcp", "rtt": 40, "online": 0, "total": 100}
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let profile = Profile::from_reply(fields, "game", "zone", 0).unwrap();
+        let nodes = profile.ranked_candidates();
+        assert_eq!(
+            select_start_candidate(&nodes, None, Some("process"))
+                .unwrap()
+                .index,
+            2
+        );
+        assert_eq!(
+            select_start_candidate(&nodes, None, Some("route"))
+                .unwrap()
+                .index,
+            1
+        );
+        assert_eq!(
+            select_start_candidate(&nodes, None, None).unwrap().index,
+            4
+        );
+        assert_eq!(
+            select_start_candidate(&nodes, Some(0), Some("route"))
+                .unwrap()
+                .index,
+            0
+        );
     }
 
     #[test]

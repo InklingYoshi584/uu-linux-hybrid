@@ -4,7 +4,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NButton, NInputNumber, NModal, NPagination, NSelect } from 'naive-ui'
 import { ArrowLeft, ChevronRight, RefreshCw, Zap } from 'lucide-vue-next'
 import { api, flight, gameQuery, message, modes, number, platformLabel } from './api'
-import type { Activity, Game, Node, NodePage, Zone } from './api'
+import type { Activity, Game, Node, NodePage, ProcessInfo, Zone } from './api'
 import { account, activity, activityLabel, canStopAcceleration, canLogIn, canQueryNodes, canRestoreAccount, canStartAcceleration, pendingGame, refresh, stopAcceleration } from './state'
 
 const props = defineProps<{ id: string; back: string }>()
@@ -20,7 +20,30 @@ const feedback = ref('')
 const detail = ref<Node>()
 const detailText = ref('')
 const canCopy = ref(false)
+type NodeSort = 'default' | 'rtt' | 'load' | 'process'
+type AccelMode = 'route' | 'process'
+const sort = ref<NodeSort>('default')
+const sortOptions: { label: string; value: NodeSort }[] = [
+  { label: '默认排序', value: 'default' },
+  { label: '延迟从低到高', value: 'rtt' },
+  { label: '负载从低到高', value: 'load' },
+  { label: '进程模式优先', value: 'process' },
+]
+const mode = ref<AccelMode>('route')
+const modeOptions: { label: string; value: AccelMode }[] = [
+  { label: '路由模式', value: 'route' },
+  { label: '进程模式', value: 'process' },
+]
+const pidPrompt = ref<{ node?: Node } | null>(null)
 const targetPid = ref<number | null>(null)
+const pidError = ref('')
+const processes = ref<ProcessInfo[]>([])
+const processLoading = ref(false)
+const processError = ref('')
+const processOptions = computed(() => processes.value.map(process => ({
+  value: process.pid,
+  label: `${process.name} (${process.pid})${process.command ? ` · ${process.command}` : ''}`,
+})))
 const isProcessMode = (node?: Node) => node?.mode === 'proxy' || node?.mode === 'socks5'
 const starting = computed(() => pendingGame.value === props.id)
 const activeHere = computed(() => activity.value?.gid === props.id)
@@ -84,8 +107,13 @@ async function reload(selected?: string, manual = false) {
   finally { loading.value = false }
 }
 async function loadPage(page: number, sid: string) {
-  const result = await api<NodePage>(flight(catalogId, `nodes?${new URLSearchParams({ sid, page: String(page) })}`))
+  const result = await api<NodePage>(flight(catalogId, `nodes?${new URLSearchParams({ sid, page: String(page), sort: sort.value })}`))
   if (!disposed && isAuthenticated.value && zone.value === sid) nodes.value = result
+}
+function changeSort(value: NodeSort) {
+  if (sort.value === value) return
+  sort.value = value
+  if (zone.value) void reload(zone.value)
 }
 async function paginate(page: number) {
   if (loading.value || !zone.value) return
@@ -95,14 +123,41 @@ async function paginate(page: number) {
   catch (e) { if (!disposed) error.value = message(e) }
   finally { loading.value = false }
 }
-async function start(node?: Node) {
+async function loadProcesses() {
+  processLoading.value = true
+  processError.value = ''
+  try { processes.value = await api<ProcessInfo[]>('processes') }
+  catch (e) { processes.value = []; processError.value = message(e) }
+  finally { processLoading.value = false }
+}
+function beginStart(node?: Node) {
   const selected = nodes.value
   if (!canStart.value || !selected?.sid || selected.revision == null) return
   if (node && node.mode !== 'tun2proxy' && !isProcessMode(node)) return
-  if (isProcessMode(node) && (!targetPid.value || targetPid.value <= 0)) {
-    feedback.value = '请先填写目标游戏进程 PID。'
+  const process = node ? isProcessMode(node) : mode.value === 'process'
+  if (!process) { void launch(node); return }
+  closeDetail()
+  targetPid.value = null
+  pidError.value = ''
+  pidPrompt.value = { node }
+  void loadProcesses()
+}
+function cancelPidPrompt() {
+  pidPrompt.value = null
+  pidError.value = ''
+}
+function confirmPidPrompt() {
+  if (!targetPid.value || targetPid.value <= 0) {
+    pidError.value = '请输入有效的目标游戏进程 PID。'
     return
   }
+  const node = pidPrompt.value?.node
+  pidPrompt.value = null
+  void launch(node, targetPid.value)
+}
+async function launch(node?: Node, pid?: number) {
+  const selected = nodes.value
+  if (!canStart.value || !selected?.sid || selected.revision == null) return
   closeDetail()
   pendingGame.value = props.id
   feedback.value = ''
@@ -110,7 +165,8 @@ async function start(node?: Node) {
   try {
     const response = await api<Activity>(flight(catalogId, 'start'), {
       sid: selected.sid, revision: selected.revision, node_index: node?.index,
-      target_pid: targetPid.value || undefined,
+      target_pid: pid || undefined,
+      mode: node ? (isProcessMode(node) ? 'process' : 'route') : mode.value,
     })
     activity.value = response
     feedback.value = ''
@@ -167,10 +223,10 @@ function loadLabel(node: Node) {
         <template v-if="isAuthenticated">
           <label for="zone-select">区服</label>
           <NSelect id="zone-select" :value="zone || null" :options="zones" :loading="loading" :disabled="loading || Boolean(pendingGame)" placeholder="等待区服列表" @update:value="value => reload(value)" />
-          <label for="process-pid">进程模式目标游戏 PID（仅该进程流量经 UU 节点）</label>
-          <NInputNumber id="process-pid" v-model:value="targetPid" :min="1" :disabled="Boolean(pendingGame)" placeholder="例如 Minecraft Java 进程 PID" style="width: 100%" />
+          <label for="accel-mode">加速模式</label>
+          <NSelect id="accel-mode" v-model:value="mode" :options="modeOptions" :disabled="Boolean(pendingGame)" />
           <NButton v-if="activeHere" type="error" secondary :disabled="!canStopAcceleration" @click="stop">{{ !canStopAcceleration ? '停止中' : '停止加速' }}</NButton>
-          <NButton v-else type="primary" :loading="starting" :disabled="!canStart" @click="start()"><template #icon><Zap :size="16" /></template>自动加速</NButton>
+          <NButton v-else type="primary" :loading="starting" :disabled="!canStart" @click="beginStart()"><template #icon><Zap :size="16" /></template>自动加速</NButton>
           <NButton :disabled="loading || Boolean(pendingGame)" @click="reload(undefined, true)"><template #icon><RefreshCw :size="16" /></template>刷新节点</NButton>
           <div v-if="phase" class="acceleration-progress" role="status">
             <div class="progress-heading"><strong>{{ phase.step }}/3</strong> {{ phase.label }}</div>
@@ -183,7 +239,14 @@ function loadLabel(node: Node) {
         <template v-else><p class="muted">{{ account?.restoring ? '正在恢复登录会话。' : '登录后查询节点并启动加速。' }}</p><NButton type="primary" :disabled="!canLogIn && !canRestoreAccount" @click="emit('login')">{{ canRestoreAccount ? '恢复会话' : '登录网易账号' }}</NButton></template>
       </section>
       <section class="panel node-panel">
-        <header class="list-heading"><h2>候选节点</h2><span class="muted">{{ nodes ? `${number.format(nodes.total)} 个节点` : '' }}</span></header>
+        <header class="list-heading node-heading">
+          <h2>候选节点</h2>
+          <div class="node-heading-meta">
+            <span class="muted">{{ nodes ? `${number.format(nodes.total)} 个节点` : '' }}</span>
+            <label for="node-sort">排序</label>
+            <NSelect id="node-sort" :value="sort" :options="sortOptions" :disabled="loading || Boolean(pendingGame)" style="width: 150px" @update:value="changeSort" />
+          </div>
+        </header>
         <p v-if="error" class="notice error" role="alert">{{ error }}</p>
         <p v-else-if="loading && !nodes" class="empty" role="status">正在查询区服与节点…</p>
         <p v-else-if="!isAuthenticated" class="empty">登录后可查看区服和节点延迟。</p>
@@ -201,7 +264,19 @@ function loadLabel(node: Node) {
     </div>
     <NModal :show="Boolean(detail)" preset="card" class="node-modal" :title="detail?.name || '节点详情'" @update:show="!$event && closeDetail()">
       <pre class="node-json">{{ detailText }}</pre>
-      <div class="actions"><NButton :disabled="!canCopy" @click="copyFields">{{ copied ? '已复制' : '复制 JSON' }}</NButton><NButton v-if="detail && (detail.mode === 'tun2proxy' || isProcessMode(detail))" type="primary" :disabled="!canStart" @click="start(detail)">使用此节点</NButton></div>
+      <div class="actions"><NButton :disabled="!canCopy" @click="copyFields">{{ copied ? '已复制' : '复制 JSON' }}</NButton><NButton v-if="detail && (detail.mode === 'tun2proxy' || isProcessMode(detail))" type="primary" :disabled="!canStart" @click="beginStart(detail)">使用此节点</NButton></div>
+    </NModal>
+    <NModal :show="Boolean(pidPrompt)" preset="card" class="pid-modal" title="进程模式连接" @update:show="!$event && cancelPidPrompt()">
+      <div class="form-stack">
+        <p class="muted">仅选中的游戏进程流量会经过 UU 节点，其他程序和浏览器保持原有网络。</p>
+        <label for="process-pick">选择进程</label>
+        <NSelect id="process-pick" v-model:value="targetPid" :options="processOptions" filterable clearable :loading="processLoading" placeholder="搜索进程名称或 PID" />
+        <p v-if="processError" class="notice error" role="alert">{{ processError }}</p>
+        <label for="process-pid">目标游戏进程 PID</label>
+        <NInputNumber id="process-pid" v-model:value="targetPid" :min="1" placeholder="例如 Minecraft Java 进程 PID" style="width: 100%" />
+        <p v-if="pidError" class="notice error" role="alert">{{ pidError }}</p>
+        <div class="actions"><NButton @click="cancelPidPrompt">取消</NButton><NButton type="primary" :loading="Boolean(pendingGame)" @click="confirmPidPrompt">连接</NButton></div>
+      </div>
     </NModal>
   </template>
 </template>

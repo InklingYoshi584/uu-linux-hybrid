@@ -1,4 +1,10 @@
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use std::{
+    collections::VecDeque,
+    fs, io,
+    os::unix::fs::MetadataExt,
+    sync::Arc,
+    time::Instant,
+};
 
 use axum::{
     Extension, Json, Router,
@@ -8,7 +14,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use uu_linux_hybrid::acceleration::{Candidate, Profile, ProfileSummary, Zone};
+use uu_linux_hybrid::acceleration::{
+    Candidate, NodeSort, Profile, ProfileSummary, Zone, select_start_candidate,
+};
 
 use crate::{
     catalog::Catalog,
@@ -91,6 +99,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/api/games/{gid}/nodes", get(game_nodes))
         .route("/api/games/{gid}/nodes/{index}", get(game_node))
         .route("/api/games/{gid}/start", post(start_game))
+        .route("/api/processes", get(processes))
         .route("/api/acceleration", get(activity))
         .route(
             "/api/acceleration/metrics",
@@ -161,6 +170,79 @@ struct NodeQuery {
     #[serde(default)]
     page: usize,
     sid: Option<String>,
+    sort: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProcessEntry {
+    pid: u32,
+    name: String,
+    command: String,
+}
+
+fn process_entry(pid: u32, comm: &str, cmdline: &[u8]) -> Option<ProcessEntry> {
+    let name = comm.trim();
+    if pid <= 1 || name.is_empty() {
+        return None;
+    }
+    let command = cmdline
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(ProcessEntry {
+        pid,
+        name: name.to_owned(),
+        command: command.chars().take(240).collect(),
+    })
+}
+
+fn list_processes() -> io::Result<Vec<ProcessEntry>> {
+    let uid = unsafe { libc::geteuid() };
+    let own_pid = std::process::id();
+    let mut entries = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let Ok(entry) = entry else { continue };
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == own_pid {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(metadata) = fs::metadata(&dir) else {
+            continue;
+        };
+        if metadata.uid() != uid {
+            continue;
+        }
+        let comm = fs::read_to_string(dir.join("comm")).unwrap_or_default();
+        let cmdline = fs::read(dir.join("cmdline")).unwrap_or_default();
+        if let Some(entry) = process_entry(pid, &comm, &cmdline) {
+            entries.push(entry);
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    Ok(entries)
+}
+
+async fn processes() -> Result<Json<Vec<ProcessEntry>>, HttpError> {
+    let entries = tokio::task::spawn_blocking(list_processes)
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "读取进程列表失败。".into()))?
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("读取进程列表失败：{error}"),
+            )
+        })?;
+    Ok(Json(entries))
 }
 
 #[derive(Deserialize)]
@@ -237,7 +319,8 @@ async fn game_nodes(
         .game(&gid)
         .and_then(|game| game.profile.as_ref())
         .filter(|profile| query.sid.as_ref().is_none_or(|sid| sid == &profile.sid));
-    let nodes = profile.map_or(&[][..], |cached| cached.candidates.as_slice());
+    let mut nodes = profile.map_or_else(Vec::new, |cached| cached.candidates.clone());
+    Candidate::sort_for_list(&mut nodes, NodeSort::parse(query.sort.as_deref()));
     let can_auto_select = !nodes.is_empty();
     let total = nodes.len();
     let pages = total.div_ceil(PAGE_SIZE).max(1);
@@ -396,6 +479,8 @@ struct StartInput {
     node_index: Option<usize>,
     #[serde(default)]
     target_pid: Option<u32>,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 async fn start_game(
@@ -417,23 +502,21 @@ async fn start_game(
             .and_then(|game| game.profile.as_ref())
             .filter(|profile| profile.sid == input.sid && profile.revision == input.revision)
             .ok_or_else(|| (StatusCode::CONFLICT, "节点配置已变更，请刷新节点。".into()))?;
-        let best = cached.candidates.first().ok_or_else(|| {
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "当前区服没有可启动的路由节点。".into(),
-            )
+        let candidate = select_start_candidate(
+            &cached.candidates,
+            input.node_index,
+            input.mode.as_deref(),
+        )
+        .ok_or_else(|| {
+            let message = match (input.node_index, input.mode.as_deref()) {
+                (Some(_), _) => "所选节点没有可用的路由模式授权。",
+                (None, Some("process")) => "当前区服没有可启动的进程模式节点。",
+                (None, Some("route")) => "当前区服没有可启动的路由模式节点。",
+                _ => "当前区服没有可启动的路由节点。",
+            };
+            (StatusCode::UNPROCESSABLE_ENTITY, message.into())
         })?;
-        let node_index = input.node_index.unwrap_or(best.index);
-        let candidate = cached
-            .candidates
-            .iter()
-            .find(|candidate| candidate.index == node_index)
-            .ok_or_else(|| {
-                (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "所选节点没有可用的路由模式授权。".into(),
-                )
-            })?;
+        let node_index = candidate.index;
         let node = candidate
             .name
             .clone()
@@ -660,6 +743,15 @@ mod tests {
             super::super::control_error(error),
             (StatusCode::FORBIDDEN, message.into())
         );
+    }
+
+    #[test]
+    fn process_entry_summarizes_comm_and_command_line() {
+        let entry = process_entry(4321, "java\n", b"/usr/bin/java\0-jar\0minecraft.jar\0").unwrap();
+        assert_eq!(entry.pid, 4321);
+        assert_eq!(entry.name, "java");
+        assert_eq!(entry.command, "/usr/bin/java -jar minecraft.jar");
+        assert!(process_entry(1, "", b"").is_none());
     }
 
     #[tokio::test]

@@ -146,6 +146,10 @@ h3 { font-size: 14px; }
 .game-actions label,.form-stack label { color: var(--muted); font-size: 13px; font-weight: 600; }
 .node-panel { padding: 16px; }
 .node-panel .list-heading,.events-panel .list-heading { margin-top: 0; }
+.node-heading { flex-wrap: wrap; }
+.node-heading-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.node-heading-meta label { color: var(--muted); font-size: 13px; font-weight: 600; }
+.pid-modal { width: min(560px, calc(100vw - 32px)); }
 .node-list { overflow-x: auto; }
 .node-row { min-width: 410px; width: 100%; display: grid; grid-template-columns: minmax(130px,1.7fr) minmax(58px,.7fr) minmax(78px,1fr) 52px 17px; align-items: center; gap: 9px; text-align: left; border: 0; border-top: 1px solid var(--line); background: transparent; color: var(--ink); padding: 12px 4px; font-size: 13px; }
 .node-row:not(.node-labels):hover { background: var(--tint); }

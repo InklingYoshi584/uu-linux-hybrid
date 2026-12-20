@@ -101,12 +101,16 @@ export type Node = {
   total?: number
 }
 export type NodePage = Page<{ nodes: Node[]; sid: string; revision: number; can_auto_select: boolean }>
+export type ProcessInfo = { pid: number; name: string; command: string }
 
 export const platforms: Record<string, string> = {
   client: 'PC', ps4: 'PlayStation', ps_portal: 'PS Portal', switch: 'Nintendo Switch',
   xbox: 'Xbox', steam_deck: 'Steam Deck', oculus: 'Oculus', simulator: '模拟器', platform: '对战平台',
 }
-export const modes: Record<string, string> = { tun2proxy: '路由模式', localproxy: '进程模式', https: 'HTTPS' }
+export const modes: Record<string, string> = {
+  tun2proxy: '路由模式', proxy: '进程模式', socks5: '进程模式',
+  localproxy: '进程模式', https: 'HTTPS',
+}
 export const platformLabel = (platform: string) => platforms[platform] || platform || '未知平台'
 export const flight = (id: string, route: string) => `games/${encodeURIComponent(id)}/${route}`
 export const number = new Intl.NumberFormat('zh-CN')

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import type { AccountState, LocalComponent } from '../src/api'
+import type { AccountState, LocalComponent, Node } from '../src/api'
 
 const game = { id: 'steam', name: 'Steam 商店', subtitle: 'Steam 社区与商店', platform: 'client', free: true }
 const session = { id: 5, gid: 'steam', game: game.name, node: '华东 · 上海', ready: true, host_connected: true, stopping: false, component_build: 5263 }
@@ -19,6 +19,7 @@ type Fixture = {
   account: AccountState
   active: typeof session | null
   items?: LocalComponent[]
+  nodes?: Node[]
 }
 async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates = 0) {
   const state: Fixture = { build: 5263, account: { ...signedOut }, active: null, ...setup }
@@ -138,13 +139,28 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
       case 'games/steam/profile':
         zone = route.request().postDataJSON().sid
         return route.fulfill({ status: 204 })
-      case 'games/steam/nodes': return route.fulfill({ json: {
-        nodes: [{ index: 15, name: '华东 · 上海', location: '上海', mode: 'tun2proxy', rtt: 24, total: 100, online: 19 }],
-        sid: zone, revision: 16, can_auto_select: true, total: 1, page: 1, pages: 1,
-      } })
+      case 'games/steam/nodes': {
+        const all = state.nodes ?? [{ index: 15, name: '华东 · 上海', location: '上海', mode: 'tun2proxy', rtt: 24, total: 100, online: 19 }]
+        const sort = url.searchParams.get('sort') || 'default'
+        const rank = (a: Node, b: Node) => (a.rtt ?? Number.MAX_SAFE_INTEGER) - (b.rtt ?? Number.MAX_SAFE_INTEGER) || a.index - b.index
+        const load = (a: Node, b: Node) => {
+          const ra = a.total && a.online != null ? a.online / a.total : Number.POSITIVE_INFINITY
+          const rb = b.total && b.online != null ? b.online / b.total : Number.POSITIVE_INFINITY
+          return ra - rb || a.index - b.index
+        }
+        const process = (a: Node, b: Node) => Number(!['proxy', 'socks5'].includes(a.mode ?? '')) - Number(!['proxy', 'socks5'].includes(b.mode ?? '')) || rank(a, b)
+        const nodes = [...all].sort(sort === 'rtt' ? rank : sort === 'load' ? load : sort === 'process' ? process : () => 0)
+        return route.fulfill({ json: {
+          nodes, sid: zone, revision: 16, can_auto_select: true, total: nodes.length, page: 1, pages: 1,
+        } })
+      }
       case 'games/steam/nodes/15': return route.fulfill({ json: { type: 'tun2proxy', location: '上海' } })
+      case 'processes': return route.fulfill({ json: [
+        { pid: 4321, name: 'java', command: 'java -cp minecraft net.minecraft.client.main.Main' },
+        { pid: 9999, name: 'firefox', command: '/usr/bin/firefox' },
+      ] })
       case 'games/steam/start':
-        expect(route.request().postDataJSON()).toEqual({ sid: 'asia', revision: 16, node_index: 15 })
+        expect(route.request().postDataJSON()).toEqual({ sid: 'asia', revision: 16, node_index: 15, mode: 'route' })
         if (startGate) await startGate
         state.active = { ...session, ready: !startGate, host_connected: !startGate }
         return route.fulfill({ json: state.active })
@@ -745,6 +761,90 @@ test('会话监控显示历史，切换包速率并在停止后释放', async ({
   await expect(monitor).toContainText('00:02:30')
   await page.locator('.hero').getByText('停止加速').click()
   await expect(monitor).toHaveCount(0)
+})
+
+test('进程模式节点使用明确名称并可按延迟、负载和模式排序', async ({ page }) => {
+  const backend = await fixture(page, {
+    account: { ...signedOut, authenticated: true, persisted: true, account_label: 'test' },
+    nodes: [
+      { index: 1, name: '进程节点A', mode: 'socks5', rtt: 5, online: 90, total: 100 },
+      { index: 2, name: '路由节点', mode: 'tun2proxy', rtt: 10, online: 50, total: 100 },
+      { index: 3, name: '进程节点B', mode: 'proxy', rtt: 20, online: 10, total: 100 },
+    ],
+  })
+  await page.goto('/#game/steam')
+  const rows = page.locator('.node-list .node-row:not(.node-labels)')
+  await expect(rows).toHaveCount(3)
+  await expect(rows.nth(0)).toContainText('进程模式')
+  await expect(rows.nth(0)).not.toContainText('socks5')
+  await expect(rows.nth(1)).toContainText('路由模式')
+  await expect(rows.nth(2)).toContainText('进程模式')
+  await expect(rows.nth(2)).not.toContainText('proxy')
+  await expect(page.locator('#process-pid')).toHaveCount(0)
+  await expect(page.locator('#accel-mode')).toBeVisible()
+  const sort = page.locator('#node-sort')
+  await sort.click()
+  await page.getByText('进程模式优先', { exact: true }).last().click()
+  await expect.poll(async () => (await rows.allTextContents()).map(text => text.split(' ')[0]).join(','))
+    .toContain('进程节点A,进程节点B,路由节点')
+  await sort.click()
+  await page.getByText('负载从低到高', { exact: true }).last().click()
+  await expect.poll(async () => (await rows.allTextContents()).map(text => text.split(' ')[0]).join(','))
+    .toContain('进程节点B,路由节点,进程节点A')
+
+  let startBody: unknown
+  await page.route('**/api/games/steam/start', route => {
+    startBody = route.request().postDataJSON()
+    backend.state.active = { ...session, node: '进程节点A', ready: true, host_connected: true }
+    return route.fulfill({ json: backend.state.active })
+  })
+  await rows.nth(0).click()
+  await page.getByRole('button', { name: '使用此节点' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('目标游戏进程 PID')
+  await expect(dialog).toContainText('选择进程')
+  expect(startBody).toBeUndefined()
+  await dialog.locator('#process-pick').click()
+  await dialog.locator('#process-pick input').fill('minecraft')
+  await page.getByText(/java.*4321/).last().click()
+  await expect(dialog.locator('#process-pid input')).toHaveValue('4321')
+  await dialog.getByRole('button', { name: '连接' }).click()
+  await expect.poll(() => startBody).toMatchObject({ node_index: 1, target_pid: 4321, mode: 'process' })
+})
+
+test('自动连接进程模式时先询问 PID，路由模式不询问', async ({ page }) => {
+  const backend = await fixture(page, {
+    account: { ...signedOut, authenticated: true, persisted: true, account_label: 'test' },
+    nodes: [
+      { index: 1, name: '进程节点A', mode: 'proxy', rtt: 5, online: 90, total: 100 },
+      { index: 2, name: '路由节点', mode: 'tun2proxy', rtt: 10, online: 50, total: 100 },
+    ],
+  })
+  let startBody: unknown
+  await page.route('**/api/games/steam/start', route => {
+    startBody = route.request().postDataJSON()
+    backend.state.active = { ...session, node: '进程节点A', ready: true, host_connected: true }
+    return route.fulfill({ json: backend.state.active })
+  })
+  await page.goto('/#game/steam')
+  const mode = page.locator('#accel-mode')
+  await expect(mode).toContainText('路由模式')
+  await page.getByRole('button', { name: '自动加速' }).click()
+  await expect.poll(() => startBody).toMatchObject({ mode: 'route' })
+  expect(startBody).not.toHaveProperty('target_pid')
+  expect(await page.getByRole('dialog').count()).toBe(0)
+
+  backend.state.active = null
+  startBody = undefined
+  await page.reload()
+  await mode.click()
+  await page.getByText('进程模式', { exact: true }).last().click()
+  await page.getByRole('button', { name: '自动加速' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('目标游戏进程 PID')
+  await dialog.locator('#process-pid input').fill('5678')
+  await dialog.getByRole('button', { name: '连接' }).click()
+  await expect.poll(() => startBody).toMatchObject({ mode: 'process', target_pid: 5678 })
 })
 
 test('引擎异步失败后，详情与概览显示原因并可进入诊断', async ({ page }) => {

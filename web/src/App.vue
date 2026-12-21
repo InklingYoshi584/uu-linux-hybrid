@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { darkTheme, NButton, NConfigProvider } from 'naive-ui'
 import { Activity as ActivityIcon, ArrowRight, Gamepad2, Gauge, Github, Layers3, Menu, Moon, Network, Settings2, Sun, Terminal, X } from 'lucide-vue-next'
-import { accelerationPhase, canStopAcceleration, servicePhase, hostStatus, account, activity, activityLabel, components, componentBusy, installed, refresh, service, sessionBusy, stateError, stopAcceleration } from './state'
+import { accelerationPhase, canStopAcceleration, servicePhase, hostStatus, account, activity, gameRouting, activityLabel, components, componentBusy, installed, refresh, service, sessionBusy, stateError, stopAcceleration } from './state'
 import { message } from './api'
 import { repo } from './links'
 import AccountMenu from './AccountMenu.vue'
@@ -174,6 +174,7 @@ onUnmounted(() => {
                 <span class="hero-state"><span class="state-dot" :class="{ live: activity?.ready && !activity?.stopping }"></span>{{ accelerationPhase === 'starting' ? (activity ? '2/3 启动路由引擎' : '1/3 请求加速授权') : activityLabel }}</span>
                 <h2>{{ activity?.game || (accelerationPhase === 'starting' ? '准备加速' : '暂无加速会话') }}</h2>
                 <p>{{ activity ? activity.node + ' · 路由模式' : (accelerationPhase === 'starting' ? '正在建立加速连接。' : '从游戏库选择游戏，由客户端匹配合适的路由节点。') }}</p>
+                <small v-if="gameRouting">{{ gameRouting }}</small>
                 <NButton v-if="activity" color="#4e4786" :disabled="!canStopAcceleration" @click="stop">停止加速</NButton>
                 <NButton v-else tag="a" :href="catalogHash" type="primary">浏览游戏 <ArrowRight :size="17" /></NButton>
               </div>

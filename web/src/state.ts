@@ -163,3 +163,12 @@ export async function stopAcceleration() {
     void refreshActivity()
   }
 }
+
+export const gameRouting = computed(() => {
+  const a = activity.value
+  if (!a?.ready || !a.host_connected || a.stopping) return ''
+  if (!a.steam_id) return '按域名分流'
+  if (a.steam_status === 'bound') return '游戏分流已启用'
+  if (a.steam_status === 'waiting') return '等待 Steam 游戏启动'
+  return '游戏分组不可用，仅按域名分流'
+})

@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Test the host side of Steam routing with two isolated, distinguishable exits."""
+import os
+import select
+import shutil
+import socket
+import subprocess as sp
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+
+SCRIPT = [sys.executable, "-u", str(Path(__file__).resolve())]
+SCOPE = ["systemd-run", "--user", "--scope", "--quiet", "--slice=app.slice"]
+TARGET = ("198.51.100.91", 42001)
+OTHER = ("203.0.113.88", 42002)
+LAN = ("192.168.1.91", 42001)
+
+
+def ip(*args):
+    sp.run(["ip", *args], check=True)
+
+
+def peer(label):
+    # Wait until the parent has attached our veth. Both peers own the same IPs.
+    print("ready")
+    dev, address, gateway = input().split()
+    ip("link", "set", dev, "up")
+    ip("addr", "add", address, "dev", dev)
+    ip("route", "add", "default", "via", gateway)
+    ip("link", "set", "lo", "up")
+    sockets = [sys.stdin]
+    for addr in (TARGET, OTHER, LAN):
+        ip("addr", "add", addr[0] + "/32", "dev", "lo")
+        udp = socket.socket(type=socket.SOCK_DGRAM)
+        udp.bind(addr)
+        sockets.append(udp)
+    tcp = socket.socket()
+    tcp.bind(TARGET)
+    tcp.listen()
+    sockets.append(tcp)
+    print("listening")
+    while True:
+        for s in select.select(sockets, [], [])[0]:
+            if s == sys.stdin:
+                return
+            if s == tcp:
+                conn, _ = tcp.accept()
+                with conn:
+                    conn.sendall(label.encode())
+            else:
+                _, addr = s.recvfrom(64)
+                s.sendto(label.encode(), addr)
+
+
+def udp_path(sock, endpoint):
+    sock.sendto(b"?", endpoint)
+    data, source = sock.recvfrom(16)
+    if source != endpoint:
+        raise RuntimeError("UDP 回包地址不匹配")
+    return data.decode()
+
+
+def game(netns):
+    if os.readlink("/proc/self/ns/net") != netns:
+        raise RuntimeError("测试游戏未进入隔离网络")
+    with socket.socket(type=socket.SOCK_DGRAM) as s, socket.socket(type=socket.SOCK_DGRAM) as connected:
+        s.settimeout(2)
+        print(udp_path(s, TARGET))
+        connected.settimeout(2)
+        connected.connect(TARGET)
+        for line in sys.stdin:
+            command = line.strip()
+            if command == "tcp":
+                with socket.create_connection(TARGET, 2) as conn, conn.makefile("rb") as reply:
+                    print(reply.read().decode())
+            elif command == "connected":
+                connected.send(b"?")
+                print(connected.recv(16).decode())
+            elif command == "marked":
+                with socket.socket(type=socket.SOCK_DGRAM) as marked:
+                    marked.settimeout(2)
+                    marked.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 123)
+                    print(udp_path(marked, TARGET))
+            else:
+                print(udp_path(s, {"udp": TARGET, "new": OTHER, "lan": LAN}[command]))
+
+
+@contextmanager
+def process(*cmd):
+    with sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0) as child:
+        try:
+            yield child
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(timeout=3)
+            except sp.TimeoutExpired:
+                child.kill()
+                raise
+        if child.returncode:
+            raise sp.CalledProcessError(child.returncode, cmd)
+
+
+def read(child):
+    if not select.select([child.stdout], [], [], 4)[0]:
+        raise TimeoutError(f"{child.args[0]} 未响应")
+    line = child.stdout.readline()
+    if not line:
+        raise RuntimeError(f"{child.args[0]} 提前退出")
+    return line.decode().strip()
+
+
+def expect(child, wanted, command=None):
+    if command:
+        child.stdin.write((command + "\n").encode())
+    actual = read(child)
+    while actual.startswith("traffic ") and not wanted.startswith("traffic "):
+        actual = read(child)
+    if wanted.startswith("traffic "):
+        actual, _, timestamp = actual.rpartition(" ")
+        if not timestamp.isdigit():
+            raise RuntimeError("游戏流量采样时间缺失")
+    if actual != wanted:
+        raise RuntimeError(f"{command or child.args[0]} 预期 {wanted}，收到 {actual!r}")
+
+
+@contextmanager
+def session(binary, app, initial):
+    with process("unshare", "-n", *SCRIPT, "peer", "game") as engine:
+        expect(engine, "ready")
+        with process(binary, "--host-ingress-fixture-helper", str(engine.pid)) as helper:
+            expect(helper, "link_ready")
+            expect(engine, "listening", "uuingress0 198.18.0.2/30 198.18.0.1")
+            expect(helper, f"steam {initial}", f"activate {app}")
+            expect(helper, "host_ready")
+            yield helper
+            expect(helper, "host_stopped", "stop")
+
+
+def check(binary):
+    ip("link", "set", "lo", "up")
+    app = 80000000 + os.getpid()
+    netns = os.readlink("/proc/self/ns/net")
+
+    def launch(n):
+        return process(*SCOPE, f"--unit=app-steam-app{app}-{n}", *SCRIPT, "game", netns)
+
+    with process("unshare", "-n", *SCRIPT, "peer", "direct") as direct:
+        expect(direct, "ready")
+        ip("link", "add", "direct", "type", "veth", "peer", "name", "uplink", "netns", str(direct.pid))
+        ip("addr", "add", "192.0.2.1/30", "dev", "direct")
+        ip("link", "set", "direct", "up")
+        ip("route", "add", "default", "via", "192.0.2.2")
+        expect(direct, "listening", "uplink 192.0.2.2/30 192.0.2.1")
+
+        with session(binary, app, "waiting") as helper, socket.socket(type=socket.SOCK_DGRAM) as control:
+            control.settimeout(2)
+            for attempt in (1, 2):
+                with launch(1) as client:
+                    first = read(client)
+                    if first not in ("game", "direct"):
+                        raise RuntimeError("游戏首包未收到有效应答")
+                    path = "游戏分流" if first == "game" else "直连，请注意首包可能早于规则生效"
+                    print(f"第 {attempt} 次启动，首包出口为{path}。")
+                    expect(helper, "steam bound")
+                    for command in ("udp", "new", "connected", "tcp"):
+                        expect(client, "game", command)
+                    for command in ("lan", "marked"):
+                        expect(client, "direct", command)
+                    if udp_path(control, TARGET) != "direct":
+                        raise RuntimeError("同 UID 的其他程序被误接管")
+                    if attempt == 1:
+                        with launch(2) as duplicate:
+                            expect(helper, "steam unsupported")
+                            expect(duplicate, "direct")
+                            expect(duplicate, "direct", "udp")
+                            expect(client, "direct", "udp")
+                        expect(helper, "steam bound")
+                        expect(client, "game", "udp")
+                expect(helper, "steam waiting")
+
+        # Keep both UDP sockets open across activation and teardown.
+        with launch(1) as client:
+            expect(client, "direct")
+            expect(client, "direct", "connected")
+            with session(binary, app, "bound") as helper:
+                expect(helper, "traffic 0 0")
+                for command in ("udp", "new", "connected"):
+                    expect(client, "game", command)
+                for command in ("lan", "marked"):
+                    expect(client, "direct", command)
+                with socket.socket(type=socket.SOCK_DGRAM) as other:
+                    other.settimeout(2)
+                    if udp_path(other, TARGET) != "direct":
+                        raise RuntimeError("普通程序未走直连")
+                # Three IPv4 + UDP packets with one payload byte each.
+                expect(helper, "traffic 3 87")
+                expect(client, "game", "tcp")
+                sample = read(helper).split()
+                if len(sample) != 4 or sample[0] != "traffic" or int(sample[1]) <= 3 or int(sample[2]) <= 87:
+                    raise RuntimeError("TCP 未计入游戏出站流量")
+                with launch(2) as duplicate:
+                    expect(helper, "steam unsupported")
+                    expect(duplicate, "direct")
+                expect(helper, "steam bound")
+                expect(helper, "traffic 0 0")
+                print("已验证游戏计数、排除规则和重新绑定归零。")
+            expect(client, "direct", "udp")
+            expect(client, "direct", "connected")
+    print("已验证 Steam 游戏分流、同用户隔离、局域网和已有标记、重复分组、重启和停止回滚。")
+
+
+def run(binary):
+    if binary in ("-h", "--help"):
+        print("用法：check-steam-routing [uu-linux-hybrid-controld 路径]")
+        print("需要用户 systemd、cgroup v2、ip、nft、unshare 和 /dev/net/tun。无需登录。")
+        return
+    if os.getuid() == 0:
+        sys.exit("请在桌面用户会话中运行，无需 sudo。")
+    if not shutil.which(binary):
+        sys.exit(f"找不到 {binary}，请指定已构建或安装的控制端路径。")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("UU_")}
+    env["UU_TUN_PARENT_NETNS"] = os.readlink("/proc/self/ns/net")
+    sp.run(["timeout", "-k", "2", "30", "unshare", "-Urn", *SCRIPT, "check", binary],
+           env=env, check=True)
+    # The built-in TUN and crash recovery fixture recognises this test AppID.
+    sp.run([*SCOPE, f"--unit=app-steam-app99999999-{os.getpid()}", binary, "--check-host-link"],
+           env=env, check=True)
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) <= 1:
+        run(args[0] if args else "target/debug/uu-linux-hybrid-controld")
+        return
+    actions = {"peer": peer, "game": game, "check": check}
+    if len(args) != 2 or args[0] not in actions:
+        sys.exit("用法：check-steam-routing [uu-linux-hybrid-controld 路径]")
+    parent = os.environ.get("UU_TUN_PARENT_NETNS")
+    if not parent or os.readlink("/proc/self/ns/net") == parent:
+        raise RuntimeError("缺少独立网络命名空间")
+    actions[args[0]](args[1])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, sp.SubprocessError) as error:
+        sys.exit(f"分流检查失败，{error}")

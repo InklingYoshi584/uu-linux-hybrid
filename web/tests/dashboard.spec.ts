@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import type { AccountState, LocalComponent } from '../src/api'
 
 const game = { id: 'steam', name: 'Steam 商店', subtitle: 'Steam 社区与商店', platform: 'client', free: true }
-const session = { id: 5, gid: 'steam', game: game.name, node: '华东 · 上海', ready: true, host_connected: true, stopping: false, component_build: 5263 }
+const session = { steam_id: null as number | null, steam_status: null as string | null, id: 5, gid: 'steam', game: game.name, node: '华东 · 上海', ready: true, host_connected: true, stopping: false, component_build: 5263 }
 const signedOut = { authenticated: false, persisted: false, restoring: false, can_retry_restore: false, account_label: null, membership: null, notice: null }
 const localVersion = (build: number, active: boolean): LocalComponent => ({
   id: `fixture-${build}`, build, active, valid: true, compatibility: 'compatible',
@@ -198,7 +198,10 @@ test('空卷安装后可以浏览游戏并在详情完成登录', async ({ page 
   backend.state.active = { ...session, host_connected: false }
   await expect(page.getByText('隔离会话已就绪', { exact: false })).toContainText('3/3')
   await expect(page.getByText('宿主游戏和浏览器仍走原有网络。')).toBeVisible()
-  backend.state.active = { ...session }
+  backend.state.active = { ...session, steam_id: 730, steam_status: 'waiting' }
+  await expect(page.getByText('等待 Steam 游戏启动')).toBeVisible()
+  backend.state.active = { ...session, steam_id: 730, steam_status: 'bound' }
+  await expect(page.getByText('游戏分流已启用')).toBeVisible()
   await expect(page.getByText('已加速', { exact: false })).toContainText('3/3')
   await expect(page.getByRole('button', { name: '停止加速' })).toBeEnabled()
   await page.getByRole('button', { name: '停止加速' }).click()
@@ -714,6 +717,40 @@ test('活动会话禁用引擎自检和直连对照，保留会话检测', async
   await page.getByText('网络测试', { exact: true }).click()
   await expect(page.getByRole('button', { name: '检测直连' })).toBeDisabled()
   await expect(page.getByRole('button', { name: '检测当前会话' })).toBeEnabled()
+})
+
+test('游戏流量诊断区分零值和过期数据，只复制本次会话的统计', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  const bound = { ...session, steam_id: 730, steam_status: 'bound' }
+  const backend = await fixture(page, { active: bound, account: { ...signedOut, authenticated: true } })
+  let sample: { packets: number; bytes: number; sampled_at_ms: number } | null =
+    { packets: 0, bytes: 0, sampled_at_ms: Date.now() }
+  let id = session.id
+  await page.route('**/api/acceleration/metrics', route => route.fulfill({ json: {
+    id, game: sample, totals: { down: 4096, up: 1024, tx: 5, rx: 10 }, history: [],
+  } }))
+  await page.goto('/#debug')
+  const panel = page.getByLabel('游戏流量诊断')
+  await expect(panel).toContainText('0 包 · 0 B')
+  await expect(panel).toContainText('10 包 · 4.0 KiB')
+  sample = { packets: 3, bytes: 87, sampled_at_ms: Date.now() }
+  await expect(panel).toContainText('3 包 · 87 B')
+  await page.getByRole('button', { name: '复制诊断信息' }).click()
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain('游戏出站命中 3 包 · 87 B')
+  for (const width of [1320, 375]) {
+    await page.setViewportSize({ width, height: 840 })
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+    await panel.screenshot({ path: 'test-results/traffic-' + width + '.png' })
+  }
+  sample = null
+  await expect(panel).toContainText('暂无有效采样')
+  id++
+  await expect(panel).toContainText('暂时无法读取')
+  await expect(panel).not.toContainText('4.0 KiB')
+  backend.state.active = session
+  await expect(panel).not.toContainText('游戏出站命中')
+  backend.state.active = null
+  await expect(panel).toHaveCount(0)
 })
 
 test('会话监控显示历史，切换包速率并在停止后释放', async ({ page }) => {

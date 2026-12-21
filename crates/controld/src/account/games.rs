@@ -474,7 +474,14 @@ async fn start_game(
                         &profile,
                         node_index,
                         |grant| {
-                            crate::route::Namespace::prepare_route(grant, None, &component, capture)
+                            let mut session = crate::route::Namespace::prepare_route(
+                                grant, None, &component, capture,
+                            )?;
+                            session.steam_id = component
+                                .catalog
+                                .as_ref()
+                                .and_then(|c| c.steam_id(&control_game));
+                            Ok(session)
                         },
                         crate::route::Namespace::connect_node,
                     )

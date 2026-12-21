@@ -10,7 +10,7 @@
 | --- | --- |
 | 账号 | 支持手机号验证码登录和会话恢复，暂不支持微信扫码 |
 | 路由模式 | 按官方规则分流，Steam 商店与社区已验证真实流量。其他游戏需要分别验证 |
-| 进程模式 | 支持引擎加载自检，尚未接入真实流量，也不能按进程透明接管 Steam 或 Proton 游戏 |
+| 本地代理引擎 | `proxy` 和 `socks5` 节点仅做[离线研究](research.md#本地代理引擎)。网页只列路由节点。Steam 游戏分流仍使用路由引擎 |
 | 安装 | 支持容器、手动构建、Debian 13 amd64 与 Arch x86_64 原生包。见[发布流程](release.md) |
 
 ## 设计边界
@@ -34,7 +34,7 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 | `src/engine_run.rs`、`src/route.rs`、`src/wine.rs`、`engine/` | 引擎生命周期、跨进程参数和 Windows DLL 加载 |
 | [`src/wine/abi.rs`](../crates/controld/src/wine/abi.rs) | 检查 PE 接口和路由 ABI 指纹，识别已知样本 |
 | `src/tun.rs`、`src/host_dns.rs`、`src/host_link.rs` | 隔离工作进程的流量交接、DNS 网关和辅助服务连接 |
-| `crates/hostd/src/main.rs`、`crates/hostd/src/lib.rs`、`crates/hostd/src/dns.rs`、`packaging/` | 独立宿主程序、网络租约、DNS 分流、回滚和 systemd 单元 |
+| `crates/hostd/src/main.rs`、`crates/hostd/src/lib.rs`、`crates/hostd/src/dns.rs`、`crates/hostd/src/steam.rs`、`crates/hostd/src/traffic.rs`、`packaging/` | 独立宿主程序、网络租约、DNS 与 Steam 游戏分流、回滚和 systemd 单元 |
 | `src/diagnostics.rs`、`src/journal.rs`、`src/route/probe.rs`、`src/tun/fixture.rs` | 自检、脱敏日志与 Steam 连通性验收 |
 
 ## 网页状态
@@ -81,6 +81,12 @@ Rootless Podman 直接运行 Compose。keep-id 将宿主用户映射到镜像的
 网页和 Wine 以普通用户运行。宿主 systemd 套接字按连接启动辅助服务。系统套接字由 root 和 `uu-linux-hybrid` 组持有，权限 0660。原生控制端核对 root 对端，Rootless Podman 核对当前 UID 的私有中继。自动模式仅在系统套接字缺失时进入隔离模式，权限异常会阻止接入。宿主服务核对对端 UID、工作进程归属及独立网络命名空间，固定命名空间文件描述符，用 pidfd 监测退出。宿主一次只允许一个接入会话。
 
 选定路由节点后，控制端从游戏规则和该节点的 `sni_ip` 构造 [SniConfig](../crates/controld/src/acceleration/sni.rs)。Wine 加载器将域名规则、默认中继和端口交给官方 DLL。隔离出口从同一份配置提取允许连接的中继，宿主 DNS 仅在引擎返回有效映射后添加目标路由。
+
+PC 条目优先从 `launcher_gids.Steam.launcher_gid` 读取 AppID，缺失时尝试严格匹配 `steam://rungameid/<数字>`。冲突或无法识别时仅按域名分流。启动时从本次组件快照固定 AppID，控制端只传数字。[hostd](../crates/hostd/src/steam.rs) 在授权用户的 `app.slice` 下查找唯一匹配的 `app-steam-app<AppID>-<数字>.scope`，通过 inotify 监听变化并每秒复核。游戏退出时解除绑定，加速会话保留。容器与原生版共用宿主逻辑。
+
+新增规则按 UID 和套接字 cgroup 匹配 IPv4 TCP/UDP，跳过已有标记、DNS、非单播、常见私网和控制地址。已有 DNS 路由优先。游戏规则使用独立标记和策略表，经同一 veth 与 TUN 转发。工作进程优先本地投递，只允许经源地址转换的应答从 TUN 转回宿主。网页的「游戏分流已启用」表示规则已安装，实际流量仍需查看监控。发现 scope 前的首包、已建立连接、Steam 代发及 IPv6 不保证接管。
+
+诊断页的游戏出站计数来自当前 Steam 分流规则的 nftables 计数器，重新绑定后归零。绑定期间 hostd 每 3 秒读取一次，沿现有控制连接上报。控制端只保存最近一次结果，从宿主采样起满 9 秒就标为暂无数据。TUN 收发按整个加速会话累计，包含其他规则引入的流量。游戏命中说明出站包匹配了规则，无法单独证明对端收到或返回了数据。
 
 辅助服务先保存租约，再创建 veth、按用户分流 DNS 并添加策略路由。正常停止、控制连接断开和工作进程退出都会触发回收。辅助服务异常退出由 `ExecStopPost` 根据租约补清理。清理失败会保留租约，下次接入时持锁重试。若旧接口仍存在，需人工核对归属。收到 SIGTERM 后控制端取消更新和加速，HTTP 与后台任务共用 20 秒等待期限，Compose 预留 30 秒。
 

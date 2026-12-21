@@ -29,6 +29,22 @@ PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 
 辅助进程被杀时，测试程序直接调用租约清理函数。真实套接字授权和 systemd 的 `ExecStopPost` 需[单独验收](#systemd-授权与回滚)。
 
+### Steam 游戏分流
+
+在有用户 systemd 和 cgroup v2 的桌面上，用 Python 3 运行[离线分流检查](../scripts/check-steam-routing)。无需 sudo、Steam、网易账号或会员。脚本使用临时 scope 和独立网络命名空间，不连接正在运行的 hostd。下面两种方式选一种。
+
+```sh
+# 使用本地调试构建
+scripts/check-steam-routing
+
+# 使用原生包中的控制端
+python3 scripts/check-steam-routing /usr/bin/uu-linux-hybrid-controld
+```
+
+两个模拟出口在相同的 IP 和端口返回不同标记。先开加速时记录游戏首包的实际出口，首包直连会提示，绑定后的路径不符才算失败。再测游戏已运行时开启和停止加速，复用已连接和未连接的 UDP 套接字。检查游戏出站计数从零增至 3 包、87 字节，局域网、已有标记和无关进程不增加计数，TCP 命中后计数增长，重新绑定后归零。最后在测试 AppID 99999999 的 scope 中运行 `--check-host-link`，验证动态 UDP 经 TUN 往返、DNS 和异常回滚。
+
+离线测试使用控制端内置的 hostd 夹具和合成对端，未加载官方 DLL。真实桌面验收需同步更新 hostd 和控制端，分别测试先启动游戏、后启动游戏、退出再启动及无关应用访问同一目标。用 `ss -uapn --cgroup` 在本地确认对局套接字归属，对照诊断页的游戏出站计数、TUN 收发和停止后路由。请勿上传包含玩家地址的原始输出。
+
 ## 安装布局
 
 准备网页依赖后执行 `make build` 和 `scripts/check-install-layout`。脚本在临时根目录比对手动安装、发行版和自定义前缀的文件、权限及单元路径，测试仅安装宿主程序、重复安装及卸载。它会拦截构建、服务管理和系统用户管理命令，检查卸载后保留的用户数据和自定义单元配置。

@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 pub mod dns;
+mod steam;
+mod traffic;
 use std::{
     fmt::Write as _,
     fs,
@@ -181,9 +183,16 @@ impl PolicyRoutes {
     }
 
     fn remove_rule(table: &str, user: &str) -> io::Result<()> {
-        let result = ip(&[
-            "rule", "del", "pref", "15999", "uidrange", user, "lookup", table, "protocol", "242",
-        ]);
+        Self::delete_rule(
+            table,
+            &[
+                "rule", "del", "pref", "15999", "uidrange", user, "lookup", table, "protocol",
+                "242",
+            ],
+        )
+    }
+    fn delete_rule(table: &str, args: &[&str]) -> io::Result<()> {
+        let result = ip(args);
         if result.is_err() {
             let output = Command::new("/usr/sbin/ip")
                 .args(["-j", "rule", "show"])
@@ -392,10 +401,11 @@ fn cleanup_with(path: &Path, finish_link: impl FnOnce(&str) -> io::Result<()>) -
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    let game = steam::cleanup(id);
     let dns = DnsRedirect::remove(&DnsRedirect::table(id));
     let routes = PolicyRoutes::remove_rule(&PolicyRoutes::table(id), &format!("{uid}-{uid}"));
     let link = finish_link(&HostLink::name(pid));
-    dns.and(routes).and(link)?;
+    game.and(dns).and(routes).and(link)?;
     fs::remove_file(path)
 }
 
@@ -418,7 +428,7 @@ extern "C" fn end_lease(_: libc::c_int) {
     HELPER_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn watch_controller(worker: &OwnedFd) -> io::Result<()> {
+fn watch_controller(worker: &OwnedFd, mut game: Option<steam::GameRoutes>) -> io::Result<()> {
     use std::sync::atomic::Ordering;
     let mut events = [
         libc::pollfd {
@@ -431,9 +441,25 @@ fn watch_controller(worker: &OwnedFd) -> io::Result<()> {
             events: libc::POLLIN,
             revents: 0,
         },
+        libc::pollfd {
+            fd: game.as_ref().map_or(-1, steam::GameRoutes::watch_fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
     ];
     while !HELPER_STOP.load(Ordering::Relaxed) {
-        let result = unsafe { libc::poll(events.as_mut_ptr(), 2, 150) };
+        if let Some(game) = &mut game {
+            game.refresh()?;
+        }
+        let result = unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, 150) };
+        if result > 0
+            && events[0].revents == 0
+            && events[1].revents == 0
+            && let Some(game) = &mut game
+        {
+            game.changed();
+            continue;
+        }
         if result > 0 {
             if events[0].revents & libc::POLLIN != 0 {
                 let mut bytes = [0u8; 64];
@@ -570,15 +596,21 @@ pub fn lease(
     let _engine_dns = dns::Proxy::start_engine_resolver(resolvers.clone(), mark)?;
     println!("link_ready");
     let mut input = io::stdin().lock();
-    match read_command(&mut input) {
-        Ok(command) if command == "activate" => {}
+    let app = match read_command(&mut input) {
+        Ok(command) if command == "activate" => None,
+        Ok(command) if command.starts_with("activate ") => Some(
+            command[9..]
+                .parse::<std::num::NonZeroU32>()
+                .map_err(io::Error::other)?
+                .get(),
+        ),
         Ok(command) if command == "stop" => return close_inactive_link(&link, state),
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
             return close_inactive_link(&link, state);
         }
         Err(error) => return Err(error),
         _ => return Err(io::Error::other("缺少宿主机接入启动信号")),
-    }
+    };
     let routes = Arc::new(PolicyRoutes::start(id, &link, uid)?);
     let registered = routes.clone();
     let proxy = dns::Proxy::start(
@@ -587,14 +619,31 @@ pub fn lease(
         Arc::new(move |addresses| registered.add(addresses)),
     )?;
     let mut redirect = DnsRedirect::start(id, uid, mark, proxy.port, &resolvers)?;
+    let game = if let Some(app) = app {
+        match steam::GameRoutes::start(id, uid, app, &link, in_fixture) {
+            Ok(game) => Some(game),
+            Err(_) => {
+                steam::cleanup(id)?;
+                println!("steam unsupported");
+                None
+            }
+        }
+    } else {
+        None
+    };
     println!("host_ready");
     // stdin belongs to the controller. An unexpected controller exit also releases the lease.
-    let result = watch_controller(&worker);
+    let result = watch_controller(&worker, game);
+    let cleanup = if app.is_some() {
+        steam::cleanup(id)
+    } else {
+        Ok(())
+    };
     let dns = redirect.stop();
     drop(proxy);
     let rules = routes.stop();
     let link_result = link.remove();
-    let result = result.and(dns).and(rules).and(link_result);
+    let result = result.and(cleanup).and(dns).and(rules).and(link_result);
     if result.is_ok() {
         report_stopped(state)?;
     }

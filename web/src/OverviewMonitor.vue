@@ -1,40 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
-import { api, type SessionMetrics } from './api'
+import { computed, ref } from 'vue'
+import { bytes, useTraffic } from './traffic'
 
 const props = defineProps<{ id: number }>()
-const snapshot = shallowRef<SessionMetrics>()
+const { snapshot, offline } = useTraffic(() => props.id, 1000)
 const packets = ref(false)
 const hover = ref<number>()
-const offline = ref(false)
-const lifetime = new AbortController()
-let busy = false
-let timer: number
-async function refresh() {
-  if (busy || document.hidden) return
-  busy = true
-  try {
-    const data = await api<SessionMetrics | null>('acceleration/metrics', undefined, { signal: lifetime.signal, timeoutMs: 3000 })
-    offline.value = data?.id !== props.id
-    if (data && !offline.value) snapshot.value = data
-  } catch { offline.value = true }
-  finally { busy = false }
-}
-onMounted(() => {
-  void refresh()
-  timer = window.setInterval(refresh, 1000)
-  document.addEventListener('visibilitychange', refresh)
-})
-onUnmounted(() => {
-  lifetime.abort()
-  clearInterval(timer)
-  document.removeEventListener('visibilitychange', refresh)
-})
-
-function bytes(n: number) {
-  const i = Math.min(4, Math.floor(Math.log(Math.max(1,n)) / Math.log(1024)))
-  return (n / 1024 ** i).toFixed(i ? 1 : 0) + ' ' + ['B','KiB','MiB','GiB','TiB'][i]
-}
 function clock(ms: number) {
   return [ms / 3600000, ms / 60000 % 60, ms / 1000 % 60].map(n => String(Math.floor(n)).padStart(2,'0')).join(':')
 }

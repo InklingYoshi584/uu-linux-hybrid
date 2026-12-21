@@ -5,7 +5,7 @@ import { NButton, NModal, NPagination, NSelect } from 'naive-ui'
 import { ArrowLeft, ChevronRight, RefreshCw, Zap } from 'lucide-vue-next'
 import { api, flight, gameQuery, message, modes, number, platformLabel } from './api'
 import type { Activity, Game, Node, NodePage, Zone } from './api'
-import { account, activity, activityLabel, canStopAcceleration, canLogIn, canQueryNodes, canRestoreAccount, canStartAcceleration, pendingGame, refresh, stopAcceleration } from './state'
+import { account, activity, gameRouting, activityLabel, canStopAcceleration, canLogIn, canQueryNodes, canRestoreAccount, canStartAcceleration, pendingGame, refresh, stopAcceleration } from './state'
 
 const props = defineProps<{ id: string; back: string }>()
 const emit = defineEmits<{ login: [] }>()
@@ -164,6 +164,7 @@ function loadLabel(node: Node) {
             <div class="progress-heading"><strong>{{ phase.step }}/3</strong> {{ phase.label }}</div>
             <div class="progress-segments" aria-hidden="true"><span v-for="step in 3" :key="step" :class="{ filled: step <= phase.step }"></span></div>
             <small v-if="phase.step === 3 && activity?.node">{{ activity.node }}</small>
+            <small v-if="gameRouting">{{ gameRouting }}</small>
             <small v-if="phase.step === 3 && !activity?.host_connected">宿主游戏和浏览器仍走原有网络。</small>
           </div>
           <p v-if="feedback || (activeHere && !canStopAcceleration)" class="action-status" role="status">{{ feedback || '正在停止并恢复网络…' }}</p>

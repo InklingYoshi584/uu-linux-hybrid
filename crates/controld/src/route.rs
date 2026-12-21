@@ -53,6 +53,7 @@ fn ip_route(address: std::net::Ipv4Addr) -> io::Result<String> {
 
 pub struct Namespace {
     component_build: i32,
+    pub steam_id: Option<u32>,
     _component_lease: Option<std::sync::Arc<fs::File>>,
     worker: Child,
     uplink: Option<Child>,
@@ -156,6 +157,7 @@ impl Namespace {
             .spawn()?;
         let mut session = Self {
             component_build: component.build,
+            steam_id: None,
             _component_lease: component.lease.clone(),
             input: worker.stdin.take(),
             output: BufReader::new(worker.stdout.take().unwrap()),
@@ -257,7 +259,7 @@ impl Namespace {
             return Err(io::Error::other("Wine 路由引擎未返回就绪状态"));
         }
         if let Some(helper) = self.host.as_mut() {
-            helper.activate()?;
+            helper.activate(self.steam_id)?;
         }
         Ok(())
     }
@@ -266,6 +268,12 @@ impl Namespace {
         self.component_build
     }
 
+    pub fn game_traffic(&self) -> Option<crate::metrics::GameTraffic> {
+        self.host.as_ref()?.traffic
+    }
+    pub fn steam_status(&self) -> Option<&str> {
+        self.host.as_ref()?.steam.as_deref()
+    }
     pub fn host_connected(&self) -> bool {
         self.host.is_some()
     }
@@ -656,6 +664,7 @@ mod tests {
             .unwrap();
         let mut session = Namespace {
             component_build: 5263,
+            steam_id: None,
             _component_lease: None,
             input: None,
             output: BufReader::new(worker.stdout.take().unwrap()),
@@ -697,6 +706,7 @@ mod tests {
                     .unwrap();
                 let mut session = Namespace {
                     component_build: 5263,
+                    steam_id: None,
                     _component_lease: None,
                     input: None,
                     output: BufReader::new(worker.stdout.take().unwrap()),

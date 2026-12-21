@@ -28,6 +28,10 @@ struct Cache {
 #[derive(Deserialize)]
 struct CacheGame {
     gid: String,
+    #[serde(default)]
+    launcher_gids: serde_json::Value,
+    #[serde(default)]
+    path: serde_json::Value,
     name: String,
     subname: String,
     #[serde(rename = "type")]
@@ -44,6 +48,8 @@ struct CacheGame {
 
 #[derive(Serialize)]
 struct Game {
+    #[serde(skip)]
+    steam_id: Option<u32>,
     #[serde(skip_serializing)]
     logo: Option<String>,
     #[serde(skip_serializing)]
@@ -190,6 +196,46 @@ fn current_catalog(
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "暂无官方目录快照。"))
 }
 
+fn steam_id(launchers: &serde_json::Value, path: Option<&str>) -> Option<u32> {
+    fn parse(text: &str) -> Option<u32> {
+        let id = text.parse::<u32>().ok()?;
+        (id != 0 && id.to_string() == text).then_some(id)
+    }
+    let field = &launchers["Steam"]["launcher_gid"];
+    let primary = field.as_str().and_then(parse).or_else(|| {
+        field
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v != 0)
+    });
+    let fallback = path
+        .and_then(|p| p.strip_prefix("steam://rungameid/"))
+        .and_then(parse);
+    match (primary, fallback) {
+        (Some(a), Some(b)) if a != b => {
+            tracing::warn!(a, b, "Steam AppID 冲突，仅使用域名分流");
+            None
+        }
+        _ => primary.or(fallback),
+    }
+}
+
+#[test]
+fn steam_catalog_identity() {
+    use serde_json::json;
+    let field = json!({"Steam":{"launcher_gid":"2868840"}});
+    let path = Some("steam://rungameid/2868840");
+    assert_eq!(steam_id(&field, path), Some(2868840));
+    assert_eq!(steam_id(&json!(null), path), Some(2868840));
+    assert_eq!(steam_id(&field, Some("steam://rungameid/730")), None);
+    for bad in ["0", "+123", "99999999999", "123/", "123?x"] {
+        assert_eq!(
+            steam_id(&json!(null), Some(&format!("steam://rungameid/{bad}"))),
+            None
+        );
+    }
+}
+
 impl Catalog {
     pub fn list_timestamp(&self) -> &str {
         &self.list_timestamp
@@ -200,6 +246,10 @@ impl Catalog {
 
     pub fn name(&self, id: &str) -> Option<&str> {
         self.game(id).map(|game| game.name.as_str())
+    }
+
+    pub fn steam_id(&self, id: &str) -> Option<u32> {
+        self.game(id)?.steam_id
     }
 
     fn game(&self, id: &str) -> Option<&Game> {
@@ -275,6 +325,9 @@ impl Catalog {
                 Entry {
                     terms,
                     game: Game {
+                        steam_id: (game.platform == "client")
+                            .then(|| steam_id(&game.launcher_gids, game.path.as_str()))
+                            .flatten(),
                         id: game.gid,
                         logo: game.logo_url,
                         card: game.card_url,

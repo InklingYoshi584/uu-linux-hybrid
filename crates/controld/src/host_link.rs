@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use uu_linux_hybrid_hostd::{
@@ -29,8 +29,25 @@ pub(crate) fn forward_to_tun(tun_name: &str) -> io::Result<()> {
         "rule", "add", "pref", "100", "iif", PEER_LINK, "lookup", "101",
     ])?;
     fs::write("/proc/sys/net/ipv4/ip_forward", "1")?;
+    // Mark-based rerouting retains the game's original source IP. Return
+    // established replies via the host after local delivery has had priority.
+    ip(&[
+        "route", "add", "default", "via", HOST, "dev", PEER_LINK, "table", "102",
+    ])?;
+    ip(&[
+        "rule", "add", "pref", "101", "iif", tun_name, "lookup", "102",
+    ])?;
+    fs::write(
+        format!("/proc/sys/net/ipv4/conf/{PEER_LINK}/rp_filter"),
+        "0",
+    )?;
     let rule = format!(
         r#"table ip uu_linux_hybrid_host_ingress {{
+ chain replies {{
+  type filter hook forward priority filter; policy accept;
+  iifname "{tun_name}" oifname "{PEER_LINK}" ct direction reply ct status snat accept
+  iifname "{tun_name}" oifname "{PEER_LINK}" drop
+ }}
  chain nat_out {{
   type nat hook postrouting priority srcnat;
   iifname "{PEER_LINK}" oifname "{}" snat to {}
@@ -122,6 +139,10 @@ enum FixtureExit {
 pub fn fixture() -> Result<(), Box<dyn std::error::Error>> {
     crate::tun::require_isolation()?;
     ip(&["link", "set", "dev", "lo", "up"])?;
+    ip(&["link", "add", "direct", "type", "dummy"])?;
+    ip(&["addr", "add", "192.0.2.10/24", "dev", "direct"])?;
+    ip(&["link", "set", "direct", "up"])?;
+    ip(&["route", "add", "default", "dev", "direct"])?;
     spawn_fixture_dns(UdpSocket::bind((FIXTURE_DNS, 53))?, false);
     spawn_fixture_dns(UdpSocket::bind((BACKUP_DNS, 53))?, false);
     for exit in [
@@ -217,7 +238,26 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
     browser_dns.connect((FIXTURE_DNS, 53))?;
     browser_dns.set_read_timeout(Some(Duration::from_secs(2)))?;
     assert_udp_reuse(&browser_dns, 1, Ipv4Addr::new(127, 0, 0, 2))?;
-    helper.activate()?;
+    let steam =
+        fs::read_to_string("/proc/self/cgroup")?.contains("/app.slice/app-steam-app99999999-");
+    let game = UdpSocket::bind(("192.0.2.10", 0))?;
+    game.set_read_timeout(Some(Duration::from_secs(2)))?;
+    helper.activate(steam.then_some(99999999))?;
+    if steam {
+        if helper.steam.as_deref() != Some("bound") {
+            return Err(io::Error::other("测试游戏分组未绑定"));
+        }
+        for peer in ["198.51.100.91:42001", "203.0.113.88:42002"] {
+            game.send_to(b"uu-ingress", peer)?;
+            let mut data = [0; 32];
+            let (size, addr) = game
+                .recv_from(&mut data)
+                .map_err(|_| io::Error::other("动态游戏地址未回包"))?;
+            if &data[..size] != b"uu-ingress" || addr.to_string() != peer {
+                return Err(io::Error::other("动态游戏回包不匹配"));
+            }
+        }
+    }
     assert_udp_reuse(&browser_dns, 2, FIXTURE_ADDR)?;
     assert_dns("ordinary.example", false, &ordinary_addr)?;
     assert_dns("retry.example", false, &BACKUP_DNS.to_string())?;
@@ -281,6 +321,8 @@ fn assert_fixture_cleanup(record: &LeaseRecord) -> io::Result<()> {
         .args(["list", "tables"])
         .output()?;
     if link.status.success()
+        || String::from_utf8_lossy(&rules.stdout).contains("16000:")
+        || String::from_utf8_lossy(&firewall.stdout).contains("uu_linux_hybrid_steam_")
         || String::from_utf8_lossy(&rules.stdout).contains(&PolicyRoutes::table(record.id))
         || String::from_utf8_lossy(&firewall.stdout).contains(&DnsRedirect::table(record.id))
     {
@@ -390,6 +432,10 @@ pub fn fixture_peer() -> Result<(), Box<dyn std::error::Error>> {
         &tun.name,
     ])?;
     forward_to_tun(&tun.name)?;
+    fs::write(
+        format!("/proc/sys/net/ipv4/conf/{}/rp_filter", tun.name),
+        "0",
+    )?;
     configure_engine_resolver()?;
     let lookup = Command::new("getent")
         .args(["ahostsv4", "ordinary.example"])
@@ -414,7 +460,8 @@ pub fn fixture_peer() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         if frame[12..16] != crate::tun::BRIDGE_IP.parse::<Ipv4Addr>()?.octets()
-            || frame[16..20] != FIXTURE_ADDR.octets()
+            || ![FIXTURE_ADDR.octets(), [198, 51, 100, 91], [203, 0, 113, 88]]
+                .contains(&frame[16..20].try_into().unwrap())
         {
             return Err("进入 TUN 的数据包源或目的地址不符".into());
         }
@@ -426,7 +473,9 @@ pub fn fixture_peer() -> Result<(), Box<dyn std::error::Error>> {
         // A virtual interface can expose a partial outgoing UDP checksum.
         frame[26..28].fill(0);
         tun.inject(frame)?;
-        break;
+        if frame[12..16] == FIXTURE_ADDR.octets() {
+            break;
+        }
     }
     let mut unused = [0; 1];
     let _ = io::stdin().lock().read(&mut unused)?;
@@ -598,8 +647,11 @@ fn ping(mut stream: std::os::unix::net::UnixStream, uid: u32) -> io::Result<()> 
 pub struct HostHelper {
     child: Option<Child>,
     input: Option<Box<dyn Write + Send>>,
-    output: BufReader<std::fs::File>,
+    output: fs::File,
+    pending: Vec<u8>,
     stopped: bool,
+    pub steam: Option<String>,
+    pub traffic: Option<crate::metrics::GameTraffic>,
 }
 
 impl HostHelper {
@@ -629,8 +681,11 @@ impl HostHelper {
         let mut helper = Self {
             child,
             input: Some(Box::new(stream)),
-            output: BufReader::new(std::fs::File::from(fd)),
+            output: fs::File::from(fd),
+            pending: Vec::new(),
             stopped: false,
+            steam: None,
+            traffic: None,
         };
         helper.expect("link_ready", "无法创建宿主机接入链路")?;
         Ok(helper)
@@ -645,9 +700,12 @@ impl HostHelper {
         let fd = worker.stdout.take().unwrap().into_raw_fd();
         let mut helper = Self {
             input: Some(Box::new(worker.stdin.take().unwrap())),
-            output: BufReader::new(unsafe { std::fs::File::from_raw_fd(fd) }),
+            output: unsafe { fs::File::from_raw_fd(fd) },
+            pending: Vec::new(),
             child: Some(worker),
             stopped: false,
+            steam: None,
+            traffic: None,
         };
         helper.expect("link_ready", "无法创建测试宿主机接入链路")?;
         Ok(helper)
@@ -670,43 +728,89 @@ impl HostHelper {
         Self::from_socket(client, pid, Some(helper), unsafe { libc::geteuid() })
     }
 
-    pub fn activate(&mut self) -> io::Result<()> {
-        writeln!(self.input.as_mut().unwrap(), "activate")?;
+    pub fn activate(&mut self, app: Option<u32>) -> io::Result<()> {
+        let input = self.input.as_mut().unwrap();
+        match app {
+            Some(id) => writeln!(input, "activate {id}")?,
+            None => writeln!(input, "activate")?,
+        }
         self.expect("host_ready", "无法启用宿主机 DNS 分流")
     }
 
+    // Stream reads can split a line or return several events at once. Never
+    // block the running session waiting for the rest of a partial message.
+    fn event(&mut self, deadline: Instant) -> io::Result<Option<String>> {
+        let mut buf = [0; 128];
+        loop {
+            if let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
+                let mut line: Vec<_> = self.pending.drain(..=end).collect();
+                line.pop();
+                return String::from_utf8(line).map(Some).map_err(io::Error::other);
+            }
+            if self.pending.len() == buf.len() {
+                return Err(io::Error::other("宿主机事件过长"));
+            }
+            let mut fd = libc::pollfd {
+                fd: self.output.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as i32;
+            match unsafe { libc::poll(&mut fd, 1, timeout) } {
+                -1 => return Err(io::Error::last_os_error()),
+                0 => return Ok(None),
+                _ => {}
+            }
+            let room = buf.len() - self.pending.len();
+            let n = self.output.read(&mut buf[..room])?;
+            if n == 0 {
+                return Err(io::Error::other("宿主机辅助服务已断开"));
+            }
+            self.pending.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    fn steam_event(&mut self, line: &str) -> bool {
+        if let Some(counters) = line.strip_prefix("traffic ") {
+            if self.steam.as_deref() == Some("bound") {
+                self.traffic = crate::metrics::GameTraffic::parse(counters);
+            }
+            return true;
+        }
+        match line.strip_prefix("steam ") {
+            Some(state @ ("bound" | "waiting" | "unsupported")) => {
+                self.traffic = None;
+                self.steam = Some(state.to_owned());
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn expect(&mut self, ready: &str, error: &str) -> io::Result<()> {
-        let mut event = libc::pollfd {
-            fd: self.output.get_ref().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let result = unsafe { libc::poll(&mut event, 1, 5000) };
-        if result <= 0 {
-            return Err(io::Error::other(error.to_owned()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && let Some(line) = self.event(deadline)?
+        {
+            if line == ready {
+                return Ok(());
+            }
+            if !self.steam_event(&line) {
+                break;
+            }
         }
-        let mut line = String::new();
-        self.output.by_ref().take(64).read_line(&mut line)?;
-        if line.trim_end() != ready {
-            return Err(io::Error::other(error.to_owned()));
-        }
-        Ok(())
+        Err(io::Error::other(error.to_owned()))
     }
 
     pub fn running(&mut self) -> io::Result<bool> {
-        if let Some(child) = self.child.as_mut() {
-            return Ok(child.try_wait()?.is_none());
+        while let Some(line) = self.event(Instant::now())? {
+            if !self.steam_event(&line) {
+                return Ok(false);
+            }
         }
-        let mut event = libc::pollfd {
-            fd: self.output.get_ref().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let result = unsafe { libc::poll(&mut event, 1, 0) };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(result == 0)
+        Ok(true)
     }
 
     pub fn stop(&mut self) -> io::Result<()> {
@@ -789,6 +893,31 @@ mod endpoint_tests {
             endpoint.available(false).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn steam_events_can_be_split_or_coalesced_across_session_transitions() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server
+            .write_all(b"link_ready\nsteam bound\nhost_ready\ntraffic 3 ")
+            .unwrap();
+        let mut helper =
+            HostHelper::from_socket(client, 1, None, unsafe { libc::geteuid() }).unwrap();
+        helper.activate(Some(730)).unwrap();
+        assert!(helper.running().unwrap());
+        assert!(helper.traffic.is_none());
+        server.write_all(b"87 123456789\n").unwrap();
+        assert!(helper.running().unwrap());
+        assert!(helper.traffic.is_some());
+        server
+            .write_all(b"steam waiting\ntraffic 4 116 123456790\nsteam bound\n")
+            .unwrap();
+        assert!(helper.running().unwrap());
+        assert!(helper.traffic.is_none());
+        server
+            .write_all(b"traffic 0 0 123456791\nhost_stopped\n")
+            .unwrap();
+        helper.stop().unwrap();
     }
 
     #[test]

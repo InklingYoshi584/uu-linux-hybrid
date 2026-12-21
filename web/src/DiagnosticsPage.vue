@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { bytes, useTraffic } from './traffic'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { NButton, NInput } from 'naive-ui'
 import { ChevronDown } from 'lucide-vue-next'
-import { api, message } from './api'
-import { account, activity, componentBusy, components, hostStatus, installed, service, sessionBusy } from './state'
+import { api, message, number } from './api'
+import { account, activity, gameRouting, componentBusy, components, hostStatus, installed, service, sessionBusy } from './state'
 import { duration, formatRecord, labels, time, type Check, type OperationRecord } from './diagnostics'
 import OperationLog from './OperationLog.vue'
 
@@ -36,6 +37,25 @@ const checks = computed(() => groups.map(([key, name]): Check => {
   }
   return row
 }))
+const current = computed(() => activity.value?.ready && !activity.value.stopping ? activity.value : null)
+const { snapshot, offline } = useTraffic(() => current.value?.id, 3000, () => current.value?.steam_status)
+const traffic = computed(() => {
+  const data = offline.value ? undefined : snapshot.value
+  const game = data?.game
+  const totals = data?.totals
+  const rows: { label: string; value: string }[] = []
+  const count = (packets: number, size: number) => number.format(packets) + ' 包 · ' + bytes(size)
+  if (current.value?.steam_status === 'bound') {
+    rows.push({ label: '游戏出站命中', value: game ? count(game.packets, game.bytes) : '暂无有效采样' })
+  }
+  rows.push({ label: 'TUN 上传', value: totals ? count(totals.tx, totals.up) : '—' },
+    { label: 'TUN 下载', value: totals ? count(totals.rx, totals.down) : '—' })
+  return rows
+})
+const routing = computed(() => {
+  const id = current.value?.steam_id
+  return [gameRouting.value, id && 'Steam AppID ' + id].filter(Boolean).join(' · ')
+})
 const tools = [
   ['steam_direct','Steam 社区直连','diagnostics/steam-community'],
   ['steam_accelerated','Steam 社区加速链路','diagnostics/steam-accelerated'],
@@ -57,8 +77,9 @@ const buildInfo = ref<{version: string | null; commit: string | null; target: st
 void api<{ build: typeof buildInfo.value }>('settings').then(settings => { buildInfo.value = settings.build }).catch(() => {})
 async function copyChecks() {
   const build = buildInfo.value
+  const stats = current.value ? [routing.value, ...traffic.value.map(row => row.label + ' ' + row.value)] : []
   await copy(['uu-linux-hybrid', build?.version, build?.commit, build?.target,
-    '组件 ' + (components.value?.build ?? '未启用'), login.value, ...checks.value.map(formatRecord)].filter(Boolean).join('\n'))
+    '组件 ' + (components.value?.build ?? '未启用'), login.value, ...stats, ...checks.value.map(formatRecord)].filter(Boolean).join('\n'))
 }
 onUnmounted(() => clearTimeout(timer))
 let request: AbortController | undefined
@@ -99,6 +120,17 @@ onUnmounted(() => request?.abort())
       <NButton type="primary" :loading="action === 'probe' || offlineBusy" :disabled="engineBusy" @click="run('probe')">运行离线自检</NButton>
     </div>
   </div>
+  <section v-if="current" class="panel traffic" aria-label="游戏流量诊断">
+    <header><strong>{{ current.game }}</strong><span class="muted">{{ routing }}</span></header>
+    <dl>
+      <div v-for="row in traffic" :key="row.label"><dt>{{ row.label }}</dt><dd>{{ row.value }}</dd></div>
+    </dl>
+    <small v-if="offline" class="muted">暂时无法读取流量，正在重试。</small>
+    <small v-else class="muted">
+      <template v-if="current.steam_status === 'bound'">游戏命中按本次绑定累计<template v-if="snapshot?.game">（采样于 {{ time.format(snapshot.game.sampled_at_ms) }}）</template>。</template>
+      TUN 统计整个会话，每 3 秒刷新。
+    </small>
+  </section>
   <p v-if="feedback" class="copy-result panel" role="status">{{ feedback }}</p>
   <p v-if="error" class="notice error" role="alert">{{ error }}</p>
   <p v-if="sessionBusy || componentBusy" class="muted">请在加速或组件操作结束后运行离线自检。</p>
@@ -142,6 +174,11 @@ onUnmounted(() => request?.abort())
 </template>
 
 <style scoped>
+.traffic { padding:16px 18px; margin-bottom:16px; }
+.traffic header { display:flex; gap:6px 16px; flex-wrap:wrap; overflow-wrap:anywhere; }
+.traffic dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr)); gap:12px; margin:16px 0; }
+.traffic dt { color:var(--muted); font-size:13px; }
+.traffic dd { font-variant-numeric:tabular-nums; font-weight:600; margin:4px 0 0; overflow-wrap:anywhere; }
 .checks,.tools { padding:0 18px; }
 .checks details + details,.tools form { border-top:1px solid var(--line); }
 .diag-row { grid-template-columns:126px 70px 1fr 76px 16px; overflow-wrap:anywhere; }

@@ -7,7 +7,7 @@ use std::{
         unix::{net::UnixDatagram, process::CommandExt},
     },
     process::Command,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Default, Clone, Copy, Serialize, Deserialize)]
@@ -86,14 +86,43 @@ pub struct Sample {
     #[serde(flatten)]
     rate: Counters,
 }
+#[derive(Clone, Copy, Serialize)]
+pub struct GameTraffic {
+    packets: u64,
+    bytes: u64,
+    sampled_at_ms: u64,
+}
+impl GameTraffic {
+    pub fn parse(value: &str) -> Option<Self> {
+        let (packets, rest) = value.split_once(' ')?;
+        let (bytes, sampled_at_ms) = rest.split_once(' ')?;
+        Some(Self {
+            packets: packets.parse().ok()?,
+            bytes: bytes.parse().ok()?,
+            sampled_at_ms: sampled_at_ms.parse().ok()?,
+        })
+    }
+
+    fn fresh(&self) -> bool {
+        // A synchronous route check may have delayed reading the host socket.
+        let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+            return false;
+        };
+        (now.as_millis() as u64)
+            .checked_sub(self.sampled_at_ms)
+            .is_some_and(|age| age < 9000)
+    }
+}
 #[derive(Serialize)]
 pub struct Snapshot {
+    game: Option<GameTraffic>,
     id: u64,
     elapsed_ms: u64,
     totals: Counters,
     history: Vec<Sample>,
 }
 pub struct Metrics {
+    pub game: Option<GameTraffic>,
     start: Instant,
     ms: u64,
     totals: Counters,
@@ -102,6 +131,7 @@ pub struct Metrics {
 impl Metrics {
     pub fn new() -> Self {
         Self {
+            game: None,
             start: Instant::now(),
             ms: 0,
             totals: Counters::default(),
@@ -152,6 +182,7 @@ impl Metrics {
     pub fn snapshot(&self, id: u64) -> Snapshot {
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
         Snapshot {
+            game: self.game.filter(GameTraffic::fresh),
             id,
             elapsed_ms,
             totals: self.totals,
@@ -167,6 +198,19 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn game_samples_expire_without_fabricating_traffic() {
+        let mut m = Metrics::new();
+        assert!(GameTraffic::parse("0 ?").is_none());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        m.game = GameTraffic::parse(&format!("0 0 {now}"));
+        assert_eq!(m.snapshot(1).game.unwrap().packets, 0);
+        m.game = GameTraffic::parse(&format!("3 87 {}", now - 10_000));
+        assert!(m.snapshot(1).game.is_none());
+    }
     #[test]
     fn socket_reports_cumulative_data_and_tolerates_disconnect() {
         let (rx, tx) = UnixDatagram::pair().unwrap();

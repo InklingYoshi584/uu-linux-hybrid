@@ -53,6 +53,8 @@ pub struct Activity {
     pub revision: u64,
     pub ready: bool,
     pub host_connected: bool,
+    steam_id: Option<u32>,
+    steam_status: Option<String>,
     pub stopping: bool,
     #[serde(skip)]
     cancel: Arc<AtomicBool>,
@@ -120,6 +122,8 @@ impl EngineRun {
             component_build,
             ready: false,
             host_connected: false,
+            steam_id: None,
+            steam_status: None,
             stopping: false,
             cancel: Arc::clone(&cancel),
         });
@@ -277,7 +281,7 @@ impl Guard {
         }
         ready?;
         let host_connected = session.host_connected();
-        let Some(gid) = self.mark_ready(host_connected) else {
+        let Some(gid) = self.mark_ready(host_connected, session.steam_id) else {
             return Ok(());
         };
         if let Err(e) = crate::recent::record(&gid) {
@@ -307,7 +311,28 @@ impl Guard {
         );
         self.run.slot.lock().unwrap().receiver = session.metrics.take();
         while !self.cancel_flag().load(Ordering::Acquire) && session.running()? {
-            self.run.slot.lock().unwrap().sample();
+            let changed = {
+                let mut slot = self.run.slot.lock().unwrap();
+                slot.sample();
+                if let Some(metrics) = slot.metrics.as_mut() {
+                    metrics.game = session.game_traffic();
+                }
+                slot.active.as_mut().is_some_and(|active| {
+                    if active.steam_status.as_deref() == session.steam_status() {
+                        return false;
+                    }
+                    active.steam_status = session.steam_status().map(str::to_owned);
+                    true
+                })
+            };
+            if changed {
+                let (result, detail) = match session.steam_status() {
+                    Some("bound") => (Outcome::Passed, "游戏分流规则已安装"),
+                    Some("waiting") => (Outcome::Skipped, "等待 Steam 游戏启动"),
+                    _ => (Outcome::Skipped, "游戏分组不可用，仅按域名分流"),
+                };
+                op.step(Step::new("Steam 分流", result, detail));
+            }
             if let Ok(check) = self.checks.recv_timeout(Duration::from_millis(120))
                 && !check.reply.is_closed()
             {
@@ -328,7 +353,7 @@ impl Guard {
         Ok(())
     }
 
-    fn mark_ready(&self, host_connected: bool) -> Option<String> {
+    fn mark_ready(&self, host_connected: bool, steam_id: Option<u32>) -> Option<String> {
         let mut slot = self.run.slot.lock().unwrap();
         let active = slot.active.as_mut()?;
         if active.stopping || active.ready || self.cancel.load(Ordering::Acquire) {
@@ -336,6 +361,7 @@ impl Guard {
         }
         active.ready = true;
         active.host_connected = host_connected;
+        active.steam_id = steam_id;
         let gid = active.gid.clone();
         slot.metrics = Some(crate::metrics::Metrics::new());
         Some(gid)
@@ -366,7 +392,7 @@ mod tests {
         let guard = run
             .begin("a".into(), "A".into(), "node".into(), 0, 1, 5264)
             .unwrap();
-        guard.mark_ready(true);
+        guard.mark_ready(true, None);
         let (rx, tx) = std::os::unix::net::UnixDatagram::pair().unwrap();
         rx.set_nonblocking(true).unwrap();
         run.slot.lock().unwrap().receiver = Some(rx);
@@ -411,8 +437,8 @@ mod tests {
             .begin("a".into(), "First".into(), "Node".into(), 0, 1, 5264)
             .unwrap();
         assert!(run.metrics().is_none());
-        assert_eq!(guard.mark_ready(true).as_deref(), Some("a"));
-        assert!(guard.mark_ready(true).is_none());
+        assert_eq!(guard.mark_ready(true, None).as_deref(), Some("a"));
+        assert!(guard.mark_ready(true, None).is_none());
         assert!(run.metrics().is_some());
         drop(guard);
         assert!(run.metrics().is_none());
@@ -420,7 +446,7 @@ mod tests {
             .begin("b".into(), "Next".into(), "Node".into(), 0, 1, 5264)
             .unwrap();
         run.stop(cancelled.id());
-        assert!(cancelled.mark_ready(false).is_none());
+        assert!(cancelled.mark_ready(false, None).is_none());
     }
 
     #[test]

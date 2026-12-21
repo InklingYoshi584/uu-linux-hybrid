@@ -14,6 +14,27 @@ system_files=("$system/$host.socket" "$system/$host@.service" "/usr/local/lib/sy
 action=${1:-}
 case $action in install|uninstall) ;; *) fail '请指定 install 或 uninstall。' ;; esac
 
+# Check before prompting, then again in the privileged process under the lock.
+check_native() {
+    local path package
+    for path in /usr/libexec/"$host" /{usr/lib,etc}/sysusers.d/"$group.conf" \
+        /usr/{,local/}lib/systemd/system/{"$host.socket","$host@.service"}; do
+        [[ ! -e $path && ! -L $path ]] && continue
+        echo "容器版不能管理已有的宿主文件 $path" >&2
+        if [[ $action == uninstall && ! -e $system_manifest && ! -L $system_manifest && ! -e $manifest ]]; then
+            fail "未发现容器版安装清单。只使用原生包时无需运行容器卸载器。"
+        fi
+        if [[ $(dpkg-query -S "$path" 2>/dev/null) == "$group: $path" ]]; then
+            echo "如需继续，先停止加速并移除原生包：sudo apt remove $group" >&2
+        elif package=$(pacman -Qqo "$path" 2>/dev/null) && [[ $package == "$group" || $package == "$group-bin" ]]; then
+            echo "如需继续，先停止加速并移除原生包：sudo pacman -R $package" >&2
+        else
+            fail "请核对文件归属。手动安装请按原安装路径卸载，自定义文件请先检查，勿直接删除。"
+        fi
+        fail "移除原生包后，重新运行本次容器 $action 命令。无需清除个人数据。"
+    done
+}
+
 confirm() {
     local verb=安装 answer
     if [[ $action == uninstall ]]; then verb=卸载; fi
@@ -59,10 +80,7 @@ if [[ $uid == 0 ]]; then
     dirs=(/usr/local/lib /usr/local/lib/uu-linux-hybrid /usr/local/lib/sysusers.d /usr/local/libexec)
     files=("${system_files[@]}")
     sources=("$dir/$socket" "$dir/$service" "$dir/sysusers.d/$group.conf" "$dir/$host")
-    for path in /usr/libexec/"$host" /{usr/lib,etc}/sysusers.d/"$group.conf" \
-        /usr/{,local/}lib/systemd/system/{"$socket","$service"}; do
-        [[ ! -e $path && ! -L $path ]] || fail "检测到其他安装，请通过原安装方式管理 $path"
-    done
+    check_native
 else
     [[ $# == 1 ]] || fail '只接受一个操作。'
     owner=$uid
@@ -77,6 +95,7 @@ else
     dirs=("$config" "$config/systemd" "$units")
     files=("$units/$socket" "$units/$service")
     sources=("$dir/$socket" "$dir/$service")
+    check_native
     confirm
     echo '[1/4] 检查系统环境和安装清单'
     # Hold the lock across both sudo and user operations, never while prompting.

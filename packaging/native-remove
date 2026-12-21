@@ -5,12 +5,12 @@ group=uu-linux-hybrid
 socket=$group-hostd.socket
 exec 9</usr/local
 flock -n 9 || { echo '授权操作进行中，请稍后重试。' >&2; exit 1; }
-if [[ -e /etc/systemd/system/$socket || -e /usr/local/lib/$group/hostd.state ]]; then
-    echo '发现独立安装的 hostd，保留其服务和授权。'
-    exit 0
-fi
+external=false
+for path in /usr/local/lib/$group/hostd.state /etc/systemd/system/{"$socket","$group-hostd@.service"}; do
+    if [[ -e $path || -L $path ]]; then external=true; break; fi
+done
 if [[ -d /run/systemd/system ]]; then
-    systemctl stop "$socket"
+    if ! $external; then systemctl stop "$socket"; fi
     # Include lingering user managers. Contact each bus as its owner.
     for bus in /run/user/[0-9]*/bus; do
         [[ -S $bus ]] || continue
@@ -24,6 +24,19 @@ if [[ -d /run/systemd/system ]]; then
             "${userctl[@]}" stop "$group.service"
         fi
     done
+fi
+if $external; then
+    # A custom service template alone can still be using the package's socket.
+    if [[ $path == /etc/systemd/system/$group-hostd@.service && -d /run/systemd/system ]]; then
+        fragment=$(systemctl show "$socket" -p FragmentPath --value)
+        if [[ $fragment == /usr/lib/systemd/system/$socket ]]; then
+            systemctl disable --now "$socket"
+        fi
+    fi
+    echo "检测到 $path，保留外部管理的 hostd 文件和组授权。"
+    exit 0
+fi
+if [[ -d /run/systemd/system ]]; then
     systemctl stop "$group-hostd@*.service"
     for lease in /run/uu-linux-hybrid-host-*/lease; do
         [[ ! -e $lease ]] || { echo "网络回滚未完成，请检查 $lease。" >&2; exit 1; }

@@ -80,6 +80,19 @@ def check(root, prefix, overrides=None):
     run("install-host", host_files | control_files)
     run("uninstall", set())
     run("uninstall", set())
+    if prefix == "/usr/local":
+        # A missing socket does not make the container's shared binary ours.
+        staged(host).write_text("container")
+        for path in ("/usr/local/lib/uu-linux-hybrid/hostd.state",
+                     "/etc/systemd/system/uu-linux-hybrid-hostd@.service"):
+            conflict = staged(path)
+            conflict.parent.mkdir(parents=True, exist_ok=True)
+            conflict.symlink_to("missing")
+            for target in (["install-host"], ["uninstall-host"], ["PREFIX=/usr/local/", "install-host"]):
+                result = subprocess.run([*args, *target], env=env, capture_output=True, text=True)
+                assert result.returncode and path in result.stderr
+                assert staged(host).read_text() == "container"
+            conflict.unlink()
     print(f"{prefix}: installation, unit paths and removal OK")
 
 

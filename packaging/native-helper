@@ -9,9 +9,20 @@ user=$(id -un)
 group=uu-linux-hybrid
 socket=$group-hostd.socket
 unit=$group.service
-for path in /usr/local/lib/$group/hostd.state /etc/systemd/system/{"$socket","$group-hostd@.service"}; do
-    [[ ! -e $path && ! -L $path ]] || fail "检测到独立安装或自定义单元 $path，请先用原安装方式处理。"
-done
+check_hostd() {
+    local path manifest=/usr/local/lib/$group/hostd.state
+    if [[ -f $manifest && ! -L $manifest ]]; then
+        fail "检测到容器版 hostd 安装清单 $manifest
+两种安装方式共用同一个系统套接字。请先停止加速。若已安装原生包，用包管理器移除原生包。
+要换成原生版，请再停止容器，用原账号运行容器安装器的 uninstall，然后安装原生版。
+无需删除安装清单或个人数据。详见 https://github.com/Scarecrow928/uu-linux-hybrid/blob/main/docs/container.md#切换安装方式"
+    fi
+    for path in "$manifest" /etc/systemd/system/{"$socket","$group-hostd@.service"}; do
+        [[ ! -e $path && ! -L $path ]] || fail "检测到自定义配置或不完整的安装 $path
+请先检查文件归属和 systemctl cat $socket $group-hostd@.service 的输出，勿直接删除。"
+    done
+}
+check_hostd
 
 # Group membership on disk and the running user manager can differ until logout.
 record=$(getent group "$group") || fail "找不到 $group 组，请检查软件包或运行 systemd-sysusers。"
@@ -115,6 +126,7 @@ if $changes; then
     # Serialize changes with the container installer, outside the prompt.
     exec 9</usr/local
     flock -n 9 || fail '已有安装或卸载任务，请稍后重试。'
+    check_hostd
     [[ $(getent group "$group") == "$record" ]] || fail '授权组已变化，请重试。'
     apply=true
     plan

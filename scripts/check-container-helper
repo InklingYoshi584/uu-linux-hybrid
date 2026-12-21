@@ -3,7 +3,8 @@
 set -euo pipefail
 image=${1:?请指定本地镜像}
 podman run --pull=never --rm --network=none "$image" helper export |
-podman run --pull=never --rm -i --network=none --user 0 --entrypoint bash "$image" -ec "$(cat <<'FIXTURE'
+podman run --pull=never --rm -i --network=none --user 0 --entrypoint bash \
+    -v "$PWD/packaging:/test:ro" "$image" -ec "$(cat <<'FIXTURE'
 cd /tmp || exit 1
 cat >installer
 bash -n installer
@@ -32,6 +33,7 @@ if [[ $1 == --user ]]; then base=$XDG_CONFIG_HOME/systemd/user; shift; fi
 unit=${!#}
 link=$base/sockets.target.wants/$unit
 case $1 in
+  show) echo "${TEST_FRAGMENT:?}";;
   is-enabled) test -L "$link";;
   is-active) test -e "/tmp/$unit.active";;
   enable) mkdir -p "$(dirname "$link")"; ln -s "$base/$unit" "$link";;
@@ -90,8 +92,12 @@ test ! -e "$binary" && test ! -e "$HOME/.config" || exit 1
 package=/usr/lib/systemd/system/$host.socket
 mkdir -p /usr/lib/systemd/system /etc/systemd/system
 echo native >"$package"
+: >events
 reject run install
+grep -Fq "请核对文件归属" failure
 reject run uninstall
+grep -Fq "无需运行容器卸载器" failure
+test ! -s events
 grep -qx native "$package"
 rm "$package"
 clean() {
@@ -108,6 +114,49 @@ clean() {
 run install installer YES
 cmp "$binary" "$payload/$host"
 grep -q tester < <(getent group "$group")
+# Reproduce installing a native package over the container's existing hostd.
+echo native >"$package"
+: >events
+for action in install uninstall status purge; do
+    reject setpriv --reuid=1000 --regid=1000 --clear-groups bash /test/native-helper "$action"
+    grep -Fq "用包管理器移除原生包" failure
+done
+printf '%s\n' '#!/bin/bash' 'echo "uu-linux-hybrid: $2"' >mocks/dpkg-query
+chmod +x mocks/dpkg-query
+reject run uninstall
+grep -Fq "sudo apt remove $group" failure
+rm mocks/dpkg-query
+printf '%s\n' '#!/bin/bash' 'echo uu-linux-hybrid-bin' >mocks/pacman
+chmod +x mocks/pacman
+reject run install
+grep -Fq "sudo pacman -R $group-bin" failure
+rm mocks/pacman
+test ! -s events
+# The removal hook must stop the packaged controller, never a custom user
+# unit or the container socket. The mock only needs a socket inode for discovery.
+mkdir -p /run/systemd/system /run/user/1000
+perl -MSocket -e 'socket(my $s, AF_UNIX, SOCK_STREAM, 0) or die; bind($s, sockaddr_un("/run/user/1000/bus")) or die'
+chmod 666 events
+TEST_FRAGMENT=/usr/lib/systemd/user/$group.service bash /test/native-remove
+test "$(cat events)" = "$(printf 'show %s.service -p FragmentPath --value\nstop %s.service' "$group" "$group")"
+: >events
+TEST_FRAGMENT=/etc/systemd/user/$group.service bash /test/native-remove
+test "$(cat events)" = "show $group.service -p FragmentPath --value"
+rm /run/user/1000/bus
+chmod 644 events
+mv "$manifest" saved-manifest
+mv "$socket" saved-socket
+: >events
+TEST_FRAGMENT="$package" bash /test/native-remove
+grep -qx "disable --now $host.socket" events
+: >events
+TEST_FRAGMENT="/usr/local/lib/systemd/system/$host.socket" bash /test/native-remove
+test "$(cat events)" = "show $host.socket -p FragmentPath --value"
+mv saved-socket "$socket"
+mv saved-manifest "$manifest"
+test -f "$manifest" && test -f "$socket" && test -f "$relay" || exit 1
+grep -q tester < <(getent group "$group")
+rm "$package"
 echo keep >"$binary.new"
 echo keep >"$manifest.tmp"
 reject run uninstall installer ""

@@ -9,6 +9,17 @@
 - 安装器需要 Bash、sudo、GNU coreutils、tar、gzip、flock、awk、getent、usermod、gpasswd、groupdel、systemd-sysusers 和 systemd-run。Wine 在镜像里。
 - 已在 Debian 13 虚拟机上用 Podman 5.4.2 和 podman-compose 1.3.0 验证两份配置的启动与文件权限。
 
+## 切换安装方式
+
+容器和原生包共用同一个 `uu-linux-hybrid-hostd.socket`。切换前先停止加速。以下操作会保留个人数据，容器的 `data/` 和原生版的用户目录各自独立。
+
+- **容器换原生包**。先按[卸载步骤](#更新和卸载)停掉容器、卸载宿主辅助服务，再安装原生包。只执行 `compose down` 会留下 hostd。
+- **原生包换容器**。先用包管理器卸载原生包，再安装容器版 hostd。`uu-linux-hybrid-helper uninstall` 只撤销授权，包文件仍在。
+
+**两边都提示冲突时，先移除原生包。** Debian 用 `sudo apt remove uu-linux-hybrid`，Arch 按已安装的包名用 `sudo pacman -R uu-linux-hybrid-bin` 或 `sudo pacman -R uu-linux-hybrid`。卸载钩子会保留容器管理的 hostd 和授权。要继续用容器，到这里就可以了。要用原生包，再按上面的「容器换原生包」操作。
+
+如果是[手动安装](manual-install.md#停止与卸载)，请按原安装路径卸载。遇到自定义单元时，用 `systemctl cat uu-linux-hybrid-hostd.socket uu-linux-hybrid-hostd@.service` 查看来源。请保留安装清单，卸载器需要用它核对文件和权限。
+
 ## 获取配置文件
 
 在专用目录里保存 [推荐版](../compose.yaml) 或 [完整版](../compose.full.yaml)。也可以用下面的命令从镜像里取出匹配的配置，适合在本地构建或无法访问 GitHub 原始文件时使用。请在空目录中操作，以免覆盖已有配置。

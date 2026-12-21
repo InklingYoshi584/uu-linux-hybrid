@@ -182,6 +182,56 @@ pub struct ProfileSummary {
 }
 
 impl Profile {
+    // Only the final game profile, never launch reminders or kill lists.
+    pub fn routing_targets(&self, app: Option<u32>) -> uu_linux_hybrid_hostd::protocol::Targets {
+        use uu_linux_hybrid_hostd::protocol::{MAX_NAMES, Targets, exact_name};
+        let game = self.fields.get("game").unwrap_or(&Value::Null);
+        let raw = game["proc_name"].as_str().unwrap_or_default();
+        let mut result = Targets {
+            app,
+            manual: app.is_some() || !raw.trim().is_empty(),
+            names: Vec::new(),
+        };
+        // Do not guess the semantics of additional identity requirements.
+        if [
+            "publisher",
+            "fuzzy_publisher",
+            "fuzzy_proc_name",
+            "overlap_proc_name",
+        ]
+        .iter()
+        .any(|&key| match &game[key] {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(text) => !text.trim().is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            _ => true,
+        }) {
+            return result;
+        }
+        let whitelist = match &game["proc_name_whitelist"] {
+            Value::Null => None,
+            Value::String(s) if s.trim().is_empty() => None,
+            Value::String(s) => Some(
+                s.split(';')
+                    .map(str::trim)
+                    .collect::<std::collections::BTreeSet<_>>(),
+            ),
+            _ => return result,
+        };
+        for name in raw.split(';').map(str::trim) {
+            if exact_name(name)
+                && whitelist.as_ref().is_none_or(|w| w.contains(name))
+                && !result.names.iter().any(|n| n.eq_ignore_ascii_case(name))
+            {
+                result.names.push(name.to_owned());
+                if result.names.len() == MAX_NAMES {
+                    break;
+                }
+            }
+        }
+        result
+    }
+
     pub fn matching_domain_fields(&self, host: &str) -> Vec<(String, bool)> {
         fn matches_host(text: &str, host: &str) -> Option<bool> {
             let text = text.replace(r"\.", ".").to_ascii_lowercase();
@@ -634,6 +684,36 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_targets_use_exact_names_and_preserve_domain_only_profiles() {
+        let hints = |game: Value| {
+            let fields = serde_json::json!({"result":200,"game":game,"proc_name":"extra.exe"});
+            Profile::from_reply(fields.as_object().unwrap().clone(), "game", "zone", 1)
+                .unwrap()
+                .routing_targets(None)
+        };
+        let targets = hints(
+            serde_json::json!({"proc_name":" Alpha.exe;ALPHA.exe;javaw.exe;f*.exe;app;../test.exe;"}),
+        );
+        assert_eq!(targets.names, ["Alpha.exe", "app"]);
+        assert!(targets.manual);
+        assert!(!hints(serde_json::json!({"killlist":[{"proc_name":"other.exe"}]})).enabled());
+        assert_eq!(
+            hints(
+                serde_json::json!({"proc_name":"a.exe;b.exe","proc_name_whitelist":"b.exe;c.exe"})
+            )
+            .names,
+            ["b.exe"]
+        );
+        assert!(
+            hints(serde_json::json!({"proc_name":"a.exe","publisher":"vendor"}))
+                .names
+                .is_empty()
+        );
+        let java = hints(serde_json::json!({"proc_name":"java.exe;javaw.exe"}));
+        assert!(java.names.is_empty() && java.manual);
+    }
 
     #[test]
     fn node_login_falls_back_when_localized_name_is_incomplete() {

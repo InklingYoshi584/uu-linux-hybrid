@@ -11,6 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use uu_linux_hybrid_hostd::protocol::{self, Event, Frames, Request, Routing, State, Targets};
 
 use uu_linux_hybrid_hostd::{
     DnsRedirect, HOST, HostLink, LeaseRecord, PEER, PEER_LINK, PolicyRoutes, cleanup_lease, ip,
@@ -217,11 +218,10 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
     let record: LeaseRecord = serde_json::from_slice(&fs::read(&state)?)?;
     if matches!(exit, FixtureExit::StartupAborted) {
         drop(helper.input.take());
-        helper.expect("host_stopped", "启动中断后未收到回滚结果")?;
+        helper.expect(Event::HostStopped, "启动中断后未收到回滚结果")?;
         if !helper.child.as_mut().unwrap().wait()?.success() {
             return Err(io::Error::other("启动中断后辅助进程退出失败"));
         }
-        helper.stopped = true;
         assert_dns("route.example", false, &FIXTURE_DNS.to_string())?;
         return assert_fixture_cleanup(&record);
     }
@@ -242,9 +242,12 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
         fs::read_to_string("/proc/self/cgroup")?.contains("/app.slice/app-steam-app99999999-");
     let game = UdpSocket::bind(("192.0.2.10", 0))?;
     game.set_read_timeout(Some(Duration::from_secs(2)))?;
-    helper.activate(steam.then_some(99999999))?;
+    helper.activate(Targets {
+        app: steam.then_some(99999999),
+        ..Targets::default()
+    })?;
     if steam {
-        if helper.steam.as_deref() != Some("bound") {
+        if helper.routing.map(|r| r.state) != Some(State::Bound) {
             return Err(io::Error::other("测试游戏分组未绑定"));
         }
         for peer in ["198.51.100.91:42001", "203.0.113.88:42002"] {
@@ -288,20 +291,18 @@ fn fixture_exchange(child: &mut Child, exit: FixtureExit) -> io::Result<()> {
     } else if matches!(exit, FixtureExit::WorkerKilled) {
         child.kill()?;
         child.wait()?;
-        helper.expect("host_stopped", "引擎进程退出后未收到回滚结果")?;
+        helper.expect(Event::HostStopped, "引擎进程退出后未收到回滚结果")?;
         if !helper.child.as_mut().unwrap().wait()?.success() {
             return Err(io::Error::other("引擎退出后辅助进程未正常结束"));
         }
-        helper.stopped = true;
     } else if matches!(exit, FixtureExit::ControllerLost) {
         drop(helper.input.take());
-        helper.expect("host_stopped", "控制管道意外关闭后未收到回滚结果")?;
+        helper.expect(Event::HostStopped, "控制管道意外关闭后未收到回滚结果")?;
         if let Some(child) = helper.child.as_mut()
             && !child.wait()?.success()
         {
             return Err(io::Error::other("控制管道意外关闭后辅助进程退出失败"));
         }
-        helper.stopped = true;
     } else {
         helper.stop()?;
     }
@@ -322,7 +323,7 @@ fn assert_fixture_cleanup(record: &LeaseRecord) -> io::Result<()> {
         .output()?;
     if link.status.success()
         || String::from_utf8_lossy(&rules.stdout).contains("16000:")
-        || String::from_utf8_lossy(&firewall.stdout).contains("uu_linux_hybrid_steam_")
+        || String::from_utf8_lossy(&firewall.stdout).contains("uu_linux_hybrid_game_")
         || String::from_utf8_lossy(&rules.stdout).contains(&PolicyRoutes::table(record.id))
         || String::from_utf8_lossy(&firewall.stdout).contains(&DnsRedirect::table(record.id))
     {
@@ -411,6 +412,7 @@ pub fn fixture_helper(pid: u32) -> Result<(), Box<dyn std::error::Error>> {
         vec![FIXTURE_DNS, BACKUP_DNS],
         true,
         state.as_deref(),
+        Frames::default(),
     )?)
 }
 
@@ -636,9 +638,11 @@ fn ping(mut stream: std::os::unix::net::UnixStream, uid: u32) -> io::Result<()> 
     let timeout = Some(Duration::from_secs(3));
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
-    stream.write_all(b"ping\n")?;
-    let mut reply = [0; 5];
-    if stream.read_exact(&mut reply).is_err() || &reply != b"pong\n" {
+    protocol::send(&mut stream, &Request::Ping)?;
+    if !matches!(
+        Frames::default().receive(stream.as_raw_fd(), Instant::now() + Duration::from_secs(3)),
+        Ok(Some(Event::Pong))
+    ) {
         return Err(io::Error::other("hostd 未正确响应，请检查服务状态和版本。"));
     }
     Ok(())
@@ -648,9 +652,9 @@ pub struct HostHelper {
     child: Option<Child>,
     input: Option<Box<dyn Write + Send>>,
     output: fs::File,
-    pending: Vec<u8>,
+    pending: Frames,
     stopped: bool,
-    pub steam: Option<String>,
+    pub routing: Option<Routing>,
     pub traffic: Option<crate::metrics::GameTraffic>,
 }
 
@@ -676,18 +680,25 @@ impl HostHelper {
                 "宿主机辅助服务身份无效",
             ));
         }
-        writeln!(stream, "{pid}")?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+        protocol::send(&mut stream, &Request::Open { pid })?;
         let fd: OwnedFd = stream.try_clone()?.into();
         let mut helper = Self {
             child,
             input: Some(Box::new(stream)),
             output: fs::File::from(fd),
-            pending: Vec::new(),
+            pending: Frames::default(),
             stopped: false,
-            steam: None,
+            routing: None,
             traffic: None,
         };
-        helper.expect("link_ready", "无法创建宿主机接入链路")?;
+        helper
+            .expect(Event::LinkReady, "无法创建宿主机接入链路")
+            .map_err(|_| {
+                io::Error::other(
+                    "无法创建宿主机接入链路，请检查 hostd 服务并同步更新控制端和 hostd。",
+                )
+            })?;
         Ok(helper)
     }
 
@@ -701,13 +712,13 @@ impl HostHelper {
         let mut helper = Self {
             input: Some(Box::new(worker.stdin.take().unwrap())),
             output: unsafe { fs::File::from_raw_fd(fd) },
-            pending: Vec::new(),
+            pending: Frames::default(),
             child: Some(worker),
             stopped: false,
-            steam: None,
+            routing: None,
             traffic: None,
         };
-        helper.expect("link_ready", "无法创建测试宿主机接入链路")?;
+        helper.expect(Event::LinkReady, "无法创建测试宿主机接入链路")?;
         Ok(helper)
     }
 
@@ -728,100 +739,85 @@ impl HostHelper {
         Self::from_socket(client, pid, Some(helper), unsafe { libc::geteuid() })
     }
 
-    pub fn activate(&mut self, app: Option<u32>) -> io::Result<()> {
-        let input = self.input.as_mut().unwrap();
-        match app {
-            Some(id) => writeln!(input, "activate {id}")?,
-            None => writeln!(input, "activate")?,
-        }
-        self.expect("host_ready", "无法启用宿主机 DNS 分流")
+    pub fn activate(&mut self, targets: Targets) -> io::Result<()> {
+        self.send(&Request::Activate(targets))?;
+        self.expect(Event::HostReady, "无法启用宿主机 DNS 分流")
+    }
+    fn send(&mut self, req: &Request) -> io::Result<()> {
+        protocol::send(self.input.as_mut().ok_or(io::ErrorKind::BrokenPipe)?, req)
     }
 
-    // Stream reads can split a line or return several events at once. Never
-    // block the running session waiting for the rest of a partial message.
-    fn event(&mut self, deadline: Instant) -> io::Result<Option<String>> {
-        let mut buf = [0; 128];
-        loop {
-            if let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
-                let mut line: Vec<_> = self.pending.drain(..=end).collect();
-                line.pop();
-                return String::from_utf8(line).map(Some).map_err(io::Error::other);
+    // Drain asynchronous events while waiting for a synchronous reply.
+    fn event(&mut self, deadline: Instant) -> io::Result<Option<Event>> {
+        while let Some(event) = self.pending.receive(self.output.as_raw_fd(), deadline)? {
+            match event {
+                Event::Routing(status) => {
+                    self.traffic = None;
+                    self.routing = Some(status);
+                }
+                Event::Traffic(sample) => {
+                    if self
+                        .routing
+                        .is_some_and(|s| s.state == State::Bound && s.revision == sample.revision)
+                    {
+                        self.traffic = Some(sample);
+                    }
+                }
+                Event::HostStopped => {
+                    // The worker can exit before the controller requests a stop.
+                    self.stopped = true;
+                    return Ok(Some(Event::HostStopped));
+                }
+                other => return Ok(Some(other)),
             }
-            if self.pending.len() == buf.len() {
-                return Err(io::Error::other("宿主机事件过长"));
-            }
-            let mut fd = libc::pollfd {
-                fd: self.output.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let timeout = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as i32;
-            match unsafe { libc::poll(&mut fd, 1, timeout) } {
-                -1 => return Err(io::Error::last_os_error()),
-                0 => return Ok(None),
-                _ => {}
-            }
-            let room = buf.len() - self.pending.len();
-            let n = self.output.read(&mut buf[..room])?;
-            if n == 0 {
-                return Err(io::Error::other("宿主机辅助服务已断开"));
-            }
-            self.pending.extend_from_slice(&buf[..n]);
         }
+        Ok(None)
     }
 
-    fn steam_event(&mut self, line: &str) -> bool {
-        if let Some(counters) = line.strip_prefix("traffic ") {
-            if self.steam.as_deref() == Some("bound") {
-                self.traffic = crate::metrics::GameTraffic::parse(counters);
-            }
-            return true;
-        }
-        match line.strip_prefix("steam ") {
-            Some(state @ ("bound" | "waiting" | "unsupported")) => {
-                self.traffic = None;
-                self.steam = Some(state.to_owned());
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn expect(&mut self, ready: &str, error: &str) -> io::Result<()> {
+    fn expect(&mut self, ready: Event, error: &str) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline
-            && let Some(line) = self.event(deadline)?
+        let mut reply = self.event(deadline)?;
+        // Only one group command can be outstanding when shutdown begins.
+        if ready == Event::HostStopped
+            && matches!(
+                reply,
+                Some(Event::Selection(_) | Event::Applied | Event::Rejected { .. })
+            )
         {
-            if line == ready {
-                return Ok(());
-            }
-            if !self.steam_event(&line) {
-                break;
-            }
+            reply = self.event(deadline)?;
         }
-        Err(io::Error::other(error.to_owned()))
+        if reply == Some(ready) {
+            Ok(())
+        } else {
+            Err(io::Error::other(error.to_owned()))
+        }
     }
 
+    pub fn request(&mut self, command: Request) -> io::Result<Event> {
+        self.send(&command)?;
+        match self.event(Instant::now() + Duration::from_secs(4))? {
+            Some(reply @ (Event::Selection(_) | Event::Applied | Event::Rejected { .. })) => {
+                Ok(reply)
+            }
+            None => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "宿主分组操作响应超时",
+            )),
+            _ => Err(io::Error::other("宿主分组操作响应异常")),
+        }
+    }
     pub fn running(&mut self) -> io::Result<bool> {
-        while let Some(line) = self.event(Instant::now())? {
-            if !self.steam_event(&line) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(!self.stopped && self.event(Instant::now())?.is_none())
     }
-
     pub fn stop(&mut self) -> io::Result<()> {
         if self.stopped {
             return Ok(());
         }
         self.stopped = true;
         if let Some(mut input) = self.input.take() {
-            let _ = writeln!(input, "stop");
+            let _ = protocol::send(&mut input, &Request::Stop);
         }
-        self.expect("host_stopped", "等待宿主机网络配置回滚失败")?;
+        self.expect(Event::HostStopped, "等待宿主机网络配置回滚失败")?;
         if let Some(child) = self.child.as_mut()
             && !child.wait()?.success()
         {
@@ -896,45 +892,112 @@ mod endpoint_tests {
     }
 
     #[test]
-    fn steam_events_can_be_split_or_coalesced_across_session_transitions() {
+    fn routing_events_can_be_split_or_coalesced_across_rebinds() {
         let (client, mut server) = UnixStream::pair().unwrap();
-        server
-            .write_all(b"link_ready\nsteam bound\nhost_ready\ntraffic 3 ")
-            .unwrap();
+        let mut routing = Routing {
+            state: State::Bound,
+            source: Some(protocol::Source::Steam),
+            groups: 1,
+            revision: 1,
+        };
+        protocol::send(&server, &Event::LinkReady).unwrap();
+        protocol::send(&server, &Event::Routing(routing)).unwrap();
+        protocol::send(&server, &Event::HostReady).unwrap();
+        let mut sample = Vec::new();
+        protocol::send(
+            &mut sample,
+            &Event::Traffic(protocol::Traffic {
+                packets: 3,
+                bytes: 87,
+                sampled_at_ms: 1234,
+                revision: 1,
+            }),
+        )
+        .unwrap();
+        server.write_all(&sample[..10]).unwrap();
         let mut helper =
             HostHelper::from_socket(client, 1, None, unsafe { libc::geteuid() }).unwrap();
-        helper.activate(Some(730)).unwrap();
+        helper
+            .activate(Targets {
+                app: Some(730),
+                ..Targets::default()
+            })
+            .unwrap();
         assert!(helper.running().unwrap());
         assert!(helper.traffic.is_none());
-        server.write_all(b"87 123456789\n").unwrap();
+        server.write_all(&sample[10..]).unwrap();
         assert!(helper.running().unwrap());
         assert!(helper.traffic.is_some());
-        server
-            .write_all(b"steam waiting\ntraffic 4 116 123456790\nsteam bound\n")
-            .unwrap();
+        routing.revision = 2;
+        protocol::send(&server, &Event::Routing(routing)).unwrap();
+        server.write_all(&sample).unwrap();
         assert!(helper.running().unwrap());
         assert!(helper.traffic.is_none());
-        server
-            .write_all(b"traffic 0 0 123456791\nhost_stopped\n")
-            .unwrap();
+        protocol::send(&server, &Event::HostStopped).unwrap();
         helper.stop().unwrap();
     }
 
     #[test]
+    fn group_replies_share_the_stream_with_routing_events() {
+        let (client, server) = UnixStream::pair().unwrap();
+        protocol::send(&server, &Event::LinkReady).unwrap();
+        let mut helper =
+            HostHelper::from_socket(client, 1, None, unsafe { libc::geteuid() }).unwrap();
+        let status = Routing {
+            state: State::Bound,
+            source: Some(protocol::Source::Steam),
+            groups: 2,
+            revision: 2,
+        };
+        protocol::send(&server, &Event::Routing(status)).unwrap();
+        let rejected = Event::Rejected {
+            reason: "stale".into(),
+        };
+        protocol::send(&server, &rejected).unwrap();
+        let bind = Request::Bind {
+            revision: 1,
+            group_ids: vec![1],
+        };
+        assert_eq!(helper.request(bind).unwrap(), rejected);
+        assert_eq!(helper.routing, Some(status));
+        assert!(helper.running().unwrap());
+        protocol::send(&server, &Event::HostStopped).unwrap();
+        helper.stop().unwrap();
+    }
+
+    #[test]
+    fn rollback_ack_survives_early_delivery_or_a_late_group_reply() {
+        for early in [true, false] {
+            let (client, server) = UnixStream::pair().unwrap();
+            protocol::send(&server, &Event::LinkReady).unwrap();
+            let mut helper =
+                HostHelper::from_socket(client, 1, None, unsafe { libc::geteuid() }).unwrap();
+            if !early {
+                protocol::send(&server, &Event::Applied).unwrap();
+            }
+            protocol::send(&server, &Event::HostStopped).unwrap();
+            server.shutdown(std::net::Shutdown::Write).unwrap();
+            if early {
+                assert!(!helper.running().unwrap());
+            }
+            helper.stop().unwrap();
+        }
+    }
+
+    #[test]
     fn diagnostic_ping_does_not_send_a_worker_pid() {
-        use std::os::unix::net::UnixStream;
-        for reply in [b"pong\n", b"oops\n"] {
-            let (client, mut server) = UnixStream::pair().unwrap();
+        for reply in [Event::Pong, Event::HostReady] {
+            let (client, server) = UnixStream::pair().unwrap();
+            let valid = reply == Event::Pong;
             let thread = thread::spawn(move || {
-                let mut request = [0; 5];
-                server.read_exact(&mut request).unwrap();
-                assert_eq!(&request, b"ping\n");
-                server.write_all(reply).unwrap();
+                assert!(matches!(
+                    Frames::default()
+                        .receive(server.as_raw_fd(), Instant::now() + Duration::from_secs(2)),
+                    Ok(Some(Request::Ping))
+                ));
+                protocol::send(server, &reply).unwrap();
             });
-            assert_eq!(
-                ping(client, unsafe { libc::geteuid() }).is_ok(),
-                reply == b"pong\n"
-            );
+            assert_eq!(ping(client, unsafe { libc::geteuid() }).is_ok(), valid);
             thread.join().unwrap();
         }
     }

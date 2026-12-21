@@ -1,6 +1,10 @@
 use std::collections::BTreeSet;
+mod discovery;
 pub mod dns;
-mod steam;
+mod game_routes;
+pub mod protocol;
+use protocol::{Event, Frames, Request, Routing, State};
+use std::time::{Duration, Instant};
 mod traffic;
 use std::{
     fmt::Write as _,
@@ -300,24 +304,30 @@ pub fn helper(in_fixture: bool) -> io::Result<()> {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
     }
-    request_timeout(5)?;
+    write_timeout(5)?;
     let uid = peer_uid(libc::STDIN_FILENO)?;
-    let command = read_command(&mut io::stdin().lock())?;
-    if command == "ping" {
-        return writeln!(io::stdout().lock(), "pong");
-    }
-    let pid = command.parse::<u32>().map_err(io::Error::other)?;
-    // Wine can take several seconds to initialise while the veth is still inactive.
-    request_timeout(60)?;
+    let mut frames = Frames::default();
+    let pid = match frames.receive(libc::STDIN_FILENO, Instant::now() + Duration::from_secs(5))? {
+        Some(Request::Ping) => return Event::Pong.report(),
+        Some(Request::Open { pid }) if pid > 0 => pid,
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
     let state = if in_fixture {
         None
     } else {
         Some(service_state()?)
     };
-    lease(pid, uid, system_resolvers()?, in_fixture, state.as_deref())
+    lease(
+        pid,
+        uid,
+        system_resolvers()?,
+        in_fixture,
+        state.as_deref(),
+        frames,
+    )
 }
 
-fn request_timeout(seconds: libc::time_t) -> io::Result<()> {
+fn write_timeout(seconds: libc::time_t) -> io::Result<()> {
     let timeout = libc::timeval {
         tv_sec: seconds,
         tv_usec: 0,
@@ -326,7 +336,7 @@ fn request_timeout(seconds: libc::time_t) -> io::Result<()> {
         libc::setsockopt(
             libc::STDIN_FILENO,
             libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
+            libc::SO_SNDTIMEO,
             (&timeout as *const libc::timeval).cast(),
             std::mem::size_of_val(&timeout) as _,
         )
@@ -401,7 +411,7 @@ fn cleanup_with(path: &Path, finish_link: impl FnOnce(&str) -> io::Result<()>) -
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    let game = steam::cleanup(id);
+    let game = game_routes::cleanup(id);
     let dns = DnsRedirect::remove(&DnsRedirect::table(id));
     let routes = PolicyRoutes::remove_rule(&PolicyRoutes::table(id), &format!("{uid}-{uid}"));
     let link = finish_link(&HostLink::name(pid));
@@ -428,7 +438,11 @@ extern "C" fn end_lease(_: libc::c_int) {
     HELPER_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn watch_controller(worker: &OwnedFd, mut game: Option<steam::GameRoutes>) -> io::Result<()> {
+fn watch_controller(
+    worker: &OwnedFd,
+    mut game: Option<game_routes::GameRoutes>,
+    mut frames: Frames,
+) -> io::Result<()> {
     use std::sync::atomic::Ordering;
     let mut events = [
         libc::pollfd {
@@ -442,7 +456,7 @@ fn watch_controller(worker: &OwnedFd, mut game: Option<steam::GameRoutes>) -> io
             revents: 0,
         },
         libc::pollfd {
-            fd: game.as_ref().map_or(-1, steam::GameRoutes::watch_fd),
+            fd: game.as_ref().map_or(-1, game_routes::GameRoutes::watch_fd),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -451,23 +465,32 @@ fn watch_controller(worker: &OwnedFd, mut game: Option<steam::GameRoutes>) -> io
         if let Some(game) = &mut game {
             game.refresh()?;
         }
-        let result = unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, 150) };
-        if result > 0
-            && events[0].revents == 0
-            && events[1].revents == 0
+        let timeout = if frames.complete() { 0 } else { 150 };
+        let result = unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, timeout) };
+        if events[1].revents != 0
+            || events[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        {
+            break;
+        }
+        if events[0].revents & libc::POLLIN != 0 || frames.complete() {
+            match frames.receive(libc::STDIN_FILENO, Instant::now()) {
+                Ok(Some(Request::Stop)) => break,
+                Ok(Some(cmd)) => match &mut game {
+                    Some(game) => game.command(cmd)?.report()?,
+                    None => Event::Rejected {
+                        reason: "当前会话不支持该操作".into(),
+                    }
+                    .report()?,
+                },
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+                Ok(None) => {}
+            }
+        }
+        if events[2].revents != 0
             && let Some(game) = &mut game
         {
             game.changed();
-            continue;
-        }
-        if result > 0 {
-            if events[0].revents & libc::POLLIN != 0 {
-                let mut bytes = [0u8; 64];
-                let _ = unsafe {
-                    libc::read(libc::STDIN_FILENO, bytes.as_mut_ptr().cast(), bytes.len())
-                };
-            }
-            break;
         }
         if result < 0 {
             let error = io::Error::last_os_error();
@@ -549,6 +572,7 @@ pub fn lease(
     resolvers: Vec<IpAddr>,
     in_fixture: bool,
     state: Option<&Path>,
+    mut frames: Frames,
 ) -> io::Result<()> {
     if resolvers.is_empty() {
         return Err(io::Error::other("无法读取原系统 DNS 解析器"));
@@ -594,23 +618,38 @@ pub fn lease(
     drop(namespace);
     let mark = 0x554c_0000 | (id & 0xffff);
     let _engine_dns = dns::Proxy::start_engine_resolver(resolvers.clone(), mark)?;
-    println!("link_ready");
-    let mut input = io::stdin().lock();
-    let app = match read_command(&mut input) {
-        Ok(command) if command == "activate" => None,
-        Ok(command) if command.starts_with("activate ") => Some(
-            command[9..]
-                .parse::<std::num::NonZeroU32>()
-                .map_err(io::Error::other)?
-                .get(),
-        ),
-        Ok(command) if command == "stop" => return close_inactive_link(&link, state),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+    Event::LinkReady.report()?;
+    // The worker may exit while Wine is starting or the activation frame
+    // is incomplete. Never let a partial request hold the network lease.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut worker_exit = libc::pollfd {
+        fd: worker.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let targets = loop {
+        if HELPER_STOP.load(std::sync::atomic::Ordering::Relaxed)
+            || unsafe { libc::poll(&mut worker_exit, 1, 0) } != 0
+            || Instant::now() >= deadline
+        {
             return close_inactive_link(&link, state);
         }
-        Err(error) => return Err(error),
-        _ => return Err(io::Error::other("缺少宿主机接入启动信号")),
+        match frames.receive(
+            libc::STDIN_FILENO,
+            Instant::now() + Duration::from_millis(150),
+        ) {
+            Ok(Some(Request::Activate(targets))) if targets.valid() => break targets,
+            Ok(None) => continue,
+            Ok(Some(Request::Stop)) => return close_inactive_link(&link, state),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return close_inactive_link(&link, state);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+            _ => return Err(io::Error::other("缺少宿主机接入启动信号")),
+        }
     };
+    let enabled = targets.enabled();
     let routes = Arc::new(PolicyRoutes::start(id, &link, uid)?);
     let registered = routes.clone();
     let proxy = dns::Proxy::start(
@@ -619,23 +658,31 @@ pub fn lease(
         Arc::new(move |addresses| registered.add(addresses)),
     )?;
     let mut redirect = DnsRedirect::start(id, uid, mark, proxy.port, &resolvers)?;
-    let game = if let Some(app) = app {
-        match steam::GameRoutes::start(id, uid, app, &link, in_fixture) {
+    let game = if enabled {
+        match game_routes::GameRoutes::start(id, uid, targets, &link, in_fixture) {
             Ok(game) => Some(game),
             Err(_) => {
-                steam::cleanup(id)?;
-                println!("steam unsupported");
+                game_routes::cleanup(id)?;
+                Event::Routing(Routing {
+                    state: State::Unsupported,
+                    source: None,
+                    groups: 0,
+                    revision: 1,
+                })
+                .report()?;
                 None
             }
         }
     } else {
         None
     };
-    println!("host_ready");
+
     // stdin belongs to the controller. An unexpected controller exit also releases the lease.
-    let result = watch_controller(&worker, game);
-    let cleanup = if app.is_some() {
-        steam::cleanup(id)
+    let result = Event::HostReady
+        .report()
+        .and_then(|_| watch_controller(&worker, game, frames));
+    let cleanup = if enabled {
+        game_routes::cleanup(id)
     } else {
         Ok(())
     };
@@ -660,6 +707,6 @@ fn report_stopped(state: Option<&Path>) -> io::Result<()> {
         fs::remove_file(state)?;
     }
     // The controller may have already exited.
-    let _ = writeln!(io::stdout().lock(), "host_stopped");
+    let _ = Event::HostStopped.report();
     Ok(())
 }

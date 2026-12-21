@@ -86,32 +86,15 @@ pub struct Sample {
     #[serde(flatten)]
     rate: Counters,
 }
-#[derive(Clone, Copy, Serialize)]
-pub struct GameTraffic {
-    packets: u64,
-    bytes: u64,
-    sampled_at_ms: u64,
-}
-impl GameTraffic {
-    pub fn parse(value: &str) -> Option<Self> {
-        let (packets, rest) = value.split_once(' ')?;
-        let (bytes, sampled_at_ms) = rest.split_once(' ')?;
-        Some(Self {
-            packets: packets.parse().ok()?,
-            bytes: bytes.parse().ok()?,
-            sampled_at_ms: sampled_at_ms.parse().ok()?,
-        })
-    }
-
-    fn fresh(&self) -> bool {
-        // A synchronous route check may have delayed reading the host socket.
-        let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-            return false;
-        };
-        (now.as_millis() as u64)
-            .checked_sub(self.sampled_at_ms)
-            .is_some_and(|age| age < 9000)
-    }
+pub use uu_linux_hybrid_hostd::protocol::Traffic as GameTraffic;
+fn fresh(sample: &GameTraffic) -> bool {
+    // A synchronous route check may have delayed reading the host socket.
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    (now.as_millis() as u64)
+        .checked_sub(sample.sampled_at_ms)
+        .is_some_and(|age| age < 9000)
 }
 #[derive(Serialize)]
 pub struct Snapshot {
@@ -182,7 +165,7 @@ impl Metrics {
     pub fn snapshot(&self, id: u64) -> Snapshot {
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
         Snapshot {
-            game: self.game.filter(GameTraffic::fresh),
+            game: self.game.filter(fresh),
             id,
             elapsed_ms,
             totals: self.totals,
@@ -201,14 +184,24 @@ mod tests {
     #[test]
     fn game_samples_expire_without_fabricating_traffic() {
         let mut m = Metrics::new();
-        assert!(GameTraffic::parse("0 ?").is_none());
+
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis();
-        m.game = GameTraffic::parse(&format!("0 0 {now}"));
+        m.game = Some(GameTraffic {
+            revision: 1,
+            packets: 0,
+            bytes: 0,
+            sampled_at_ms: now as u64,
+        });
         assert_eq!(m.snapshot(1).game.unwrap().packets, 0);
-        m.game = GameTraffic::parse(&format!("3 87 {}", now - 10_000));
+        m.game = Some(GameTraffic {
+            revision: 1,
+            packets: 3,
+            bytes: 87,
+            sampled_at_ms: now as u64 - 10000,
+        });
         assert!(m.snapshot(1).game.is_none());
     }
     #[test]

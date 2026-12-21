@@ -38,14 +38,22 @@ const checks = computed(() => groups.map(([key, name]): Check => {
   return row
 }))
 const current = computed(() => activity.value?.ready && !activity.value.stopping ? activity.value : null)
-const { snapshot, offline } = useTraffic(() => current.value?.id, 3000, () => current.value?.steam_status)
+const binding = computed(() => {
+  const session = current.value
+  return session?.host_connected && session.routing?.state === 'bound' ? session.routing.revision : undefined
+})
+const { snapshot, offline } = useTraffic(() => current.value?.id, 3000, () => binding.value)
+const gameSample = computed(() => {
+  const game = snapshot.value?.game
+  return !offline.value && game && game.revision === binding.value ? game : null
+})
 const traffic = computed(() => {
   const data = offline.value ? undefined : snapshot.value
-  const game = data?.game
+  const game = gameSample.value
   const totals = data?.totals
   const rows: { label: string; value: string }[] = []
   const count = (packets: number, size: number) => number.format(packets) + ' 包 · ' + bytes(size)
-  if (current.value?.steam_status === 'bound') {
+  if (binding.value != null) {
     rows.push({ label: '游戏出站命中', value: game ? count(game.packets, game.bytes) : '暂无有效采样' })
   }
   rows.push({ label: 'TUN 上传', value: totals ? count(totals.tx, totals.up) : '—' },
@@ -127,7 +135,7 @@ onUnmounted(() => request?.abort())
     </dl>
     <small v-if="offline" class="muted">暂时无法读取流量，正在重试。</small>
     <small v-else class="muted">
-      <template v-if="current.steam_status === 'bound'">游戏命中按本次绑定累计<template v-if="snapshot?.game">（采样于 {{ time.format(snapshot.game.sampled_at_ms) }}）</template>。</template>
+      <template v-if="binding != null">游戏命中按本次绑定累计<template v-if="gameSample">（采样于 {{ time.format(gameSample.sampled_at_ms) }}）</template>。</template>
       TUN 统计整个会话，每 3 秒刷新。
     </small>
   </section>

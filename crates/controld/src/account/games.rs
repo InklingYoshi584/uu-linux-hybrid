@@ -97,6 +97,7 @@ pub(super) fn routes() -> Router<Shared> {
             get(|Extension(run): Extension<EngineRun>| async move { Json(run.metrics()) }),
         )
         .route("/api/acceleration/stop", post(stop_game))
+        .route("/api/acceleration/groups", post(application_groups))
         .route("/api/diagnostics/steam-accelerated", post(verify_steam))
         .route("/api/diagnostics/route-check", post(verify_route))
 }
@@ -473,14 +474,15 @@ async fn start_game(
                     control.authorize_route_with(
                         &profile,
                         node_index,
-                        |grant| {
+                        |grant, active_profile| {
                             let mut session = crate::route::Namespace::prepare_route(
                                 grant, None, &component, capture,
                             )?;
-                            session.steam_id = component
+                            session.targets = component
                                 .catalog
                                 .as_ref()
-                                .and_then(|c| c.steam_id(&control_game));
+                                .map(|c| c.targets(&control_game, active_profile))
+                                .unwrap_or_default();
                             Ok(session)
                         },
                         crate::route::Namespace::connect_node,
@@ -574,6 +576,61 @@ async fn start_game(
         }
     });
     Ok((StatusCode::OK, Json(active)))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum GroupAction {
+    Inspect {
+        id: u64,
+        query: String,
+    },
+    Bind {
+        id: u64,
+        revision: u64,
+        group_ids: Vec<usize>,
+    },
+    Auto {
+        id: u64,
+    },
+}
+
+async fn application_groups(
+    Extension(run): Extension<EngineRun>,
+    Json(action): Json<GroupAction>,
+) -> Result<Json<Value>, HttpError> {
+    use uu_linux_hybrid_hostd::protocol::{Event, MAX_SELECT, Request};
+    let (id, request) = match action {
+        GroupAction::Inspect { id, query } if !query.trim().is_empty() && query.len() <= 64 => {
+            (id, Request::Inspect { query })
+        }
+        GroupAction::Bind {
+            id,
+            revision,
+            group_ids,
+        } if (1..=MAX_SELECT).contains(&group_ids.len()) && !group_ids.contains(&0) => (
+            id,
+            Request::Bind {
+                revision,
+                group_ids,
+            },
+        ),
+        GroupAction::Auto { id } => (id, Request::Auto),
+        _ => return Err((StatusCode::BAD_REQUEST, "无效的应用分组。".into())),
+    };
+    let reply = run
+        .group_command(id, request)
+        .map_err(|e| (StatusCode::CONFLICT, e.into()))?;
+    match tokio::time::timeout(std::time::Duration::from_secs(6), reply).await {
+        Ok(Ok(Event::Selection(selection))) => Ok(Json(serde_json::json!(selection))),
+        Ok(Ok(Event::Applied)) => Ok(Json(serde_json::json!({}))),
+        Ok(Ok(Event::Rejected { reason })) => Err((StatusCode::CONFLICT, reason)),
+        Ok(_) => Err((StatusCode::CONFLICT, "会话已结束，请刷新后重试。".into())),
+        Err(_) => Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            "当前会话繁忙，请稍后重试。".into(),
+        )),
+    }
 }
 
 async fn verify_steam(

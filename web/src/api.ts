@@ -64,6 +64,12 @@ export type AccountState = {
   membership: string | null
   notice: string | null
 }
+export type Routing = {
+  state: 'waiting' | 'bound' | 'unsupported'
+  source: 'steam' | 'process' | 'manual' | null
+  groups: number
+  revision: number
+}
 export type Activity = {
   id: number
   gid: string
@@ -73,7 +79,7 @@ export type Activity = {
   stopping: boolean
   host_connected: boolean
   steam_id?: number | null
-  steam_status?: 'waiting' | 'bound' | 'unsupported' | null
+  routing?: Routing | null
   component_build: number
 }
 export type ServiceState = {
@@ -122,7 +128,7 @@ export function gameQuery<T>(query: () => Promise<T>) {
 
 type Traffic = { up: number; down: number; tx: number; rx: number }
 export type SessionMetrics = {
-  game?: { packets: number; bytes: number; sampled_at_ms: number } | null
+  game?: { revision: number; packets: number; bytes: number; sampled_at_ms: number } | null
   id: number
   elapsed_ms: number
   totals: Traffic

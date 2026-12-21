@@ -21,7 +21,7 @@ impl Sampler {
         }
     }
 
-    pub fn tick(&mut self, table: &str) {
+    pub fn tick(&mut self, table: &str, revision: u64) {
         let now = Instant::now();
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
@@ -31,10 +31,16 @@ impl Sampler {
                         && let Some((packets, bytes)) = parse(std::io::BufReader::new(output))
                         && let Ok(time) = SystemTime::now().duration_since(UNIX_EPOCH)
                     {
-                        publish(
-                            libc::STDOUT_FILENO,
-                            format!("traffic {packets} {bytes} {}\n", time.as_millis()).as_bytes(),
-                        );
+                        let event = crate::protocol::Event::Traffic(crate::protocol::Traffic {
+                            packets,
+                            bytes,
+                            sampled_at_ms: time.as_millis() as u64,
+                            revision,
+                        });
+                        let mut buf = Vec::new();
+                        if crate::protocol::send(&mut buf, &event).is_ok() {
+                            publish(libc::STDOUT_FILENO, &buf);
+                        }
                     }
                     self.child = None;
                 }
@@ -46,7 +52,7 @@ impl Sampler {
         } else if now >= self.next {
             self.next = now + PERIOD;
             self.child = Command::new("/usr/sbin/nft")
-                .args(["-jn", "list", "chain", "inet", table, "out"])
+                .args(["-jn", "list", "chain", "inet", table, "hits"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -132,7 +138,7 @@ mod tests {
         let mut sampler = Sampler::new();
         sampler.child = Some(Command::new("sleep").arg("20").spawn().unwrap());
         sampler.next = Instant::now() + PERIOD - TIMEOUT;
-        sampler.tick("unused");
+        sampler.tick("unused", 1);
         assert!(!sampler.child.as_mut().unwrap().wait().unwrap().success());
     }
 }

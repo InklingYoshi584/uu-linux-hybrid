@@ -31,7 +31,7 @@ PLAYWRIGHT_CHROMIUM_PATH=/usr/bin/chromium npm --prefix web test -- --workers=1
 
 ### Steam 游戏分流
 
-在有用户 systemd 和 cgroup v2 的桌面上，用 Python 3 运行[离线分流检查](../scripts/check-steam-routing)。无需 sudo、Steam、网易账号或会员。脚本使用临时 scope 和独立网络命名空间，不连接正在运行的 hostd。下面两种方式选一种。
+在有用户 systemd 和 cgroup v2 的桌面上，用 Python 3 运行[离线分流检查](../scripts/check-steam-routing)。无需 sudo、Steam、网易账号或会员。脚本用临时用户 scope 和 service 模拟游戏与启动器，借助 `unshare` 和 `nsenter` 隔离网络，不连接正在运行的 hostd。下面两种方式选一种。
 
 ```sh
 # 使用本地调试构建
@@ -41,9 +41,11 @@ scripts/check-steam-routing
 python3 scripts/check-steam-routing /usr/bin/uu-linux-hybrid-controld
 ```
 
-两个模拟出口在相同的 IP 和端口返回不同标记。先开加速时记录游戏首包的实际出口，首包直连会提示，绑定后的路径不符才算失败。再测游戏已运行时开启和停止加速，复用已连接和未连接的 UDP 套接字。检查游戏出站计数从零增至 3 包、87 字节，局域网、已有标记和无关进程不增加计数，TCP 命中后计数增长，重新绑定后归零。最后在测试 AppID 99999999 的 scope 中运行 `--check-host-link`，验证动态 UDP 经 TUN 往返、DNS 和异常回滚。
+两个模拟出口在相同的 IP 和端口返回不同标记。检查 Steam 多实例、相似 AppID 隔离、游戏先启动和后启动、已有 UDP 套接字与新建 TCP 连接。首包直连会提示，绑定后的路径不符才算失败。检查多组共用计数、重新绑定归零，以及局域网、已有标记和无关进程保持直连。
 
-离线测试使用控制端内置的 hostd 夹具和合成对端，未加载官方 DLL。真实桌面验收需同步更新 hostd 和控制端，分别测试先启动游戏、后启动游戏、退出再启动及无关应用访问同一目标。用 `ss -uapn --cgroup` 在本地确认对局套接字归属，对照诊断页的游戏出站计数、TUN 收发和停止后路由。请勿上传包含玩家地址的原始输出。
+原生进程用临时可执行文件测试。自动匹配跳过共享组。手动匹配检查同组聚合、多选、过期及重复编号、恢复自动和半条消息期间引擎退出。用带转义字符的用户服务模拟启动器，检查先绑定再启动、按游戏 PID 找到整组、退出重启后计数连续、组销毁后解绑和同名重建。最后运行 `--check-host-link` 检查动态 UDP、DNS、TUN 和异常回滚。脚本使用控制端内置的 hostd 夹具与合成对端，未加载官方 DLL。
+
+真实桌面验收需同步更新 hostd 和控制端。选有路由节点的游戏，从网页启动并进入实际对局。分别检查 Steam / Proton 自动匹配、非 Steam 独立分组匹配和手动恢复自动。用 `ss -uapn --cgroup` 在本地确认套接字归属，对照诊断页的匹配来源、分组数、游戏出站和 TUN 收发。若测试 Minecraft Java 版，先绑定启动器分组再启动游戏，核对 Java 是否仍在同一组。只重启游戏时绑定应保留，整个分组销毁后应恢复自动匹配。检查无关应用不受影响。停止加速后检查网络回滚。请勿上传包含玩家地址的原始输出。
 
 ## 安装布局
 

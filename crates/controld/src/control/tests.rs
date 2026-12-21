@@ -382,7 +382,7 @@ fn queries_two_games_on_one_restored_stream() {
     assert!(grant.node_session.is_none());
     assert!(grant.node_login.is_none());
     assert!(grant.password.is_empty());
-    let prepare = |grant: &RouteGrant| {
+    let prepare = |grant: &RouteGrant, _: &Profile| {
         assert!(grant.password.is_empty());
         assert!(grant.node_login.is_none());
         let mut local = grant.clone();
@@ -438,7 +438,7 @@ fn queries_two_games_on_one_restored_stream() {
             &mut grant,
             &profile,
             1,
-            |_| -> io::Result<()> { panic!("start authorization rejected") },
+            |_, _| -> io::Result<()> { panic!("start authorization rejected") },
             |_| Ok(()),
         )
         .unwrap_err();

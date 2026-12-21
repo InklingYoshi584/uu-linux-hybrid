@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
+use uu_linux_hybrid_hostd::protocol::{Event, Request, Routing, Source, State};
 
 use serde::Serialize;
 
@@ -38,7 +39,7 @@ struct Slot {
     last_id: u64,
     metrics: Option<crate::metrics::Metrics>,
     active: Option<Activity>,
-    checks: Option<SyncSender<CheckRequest>>,
+    commands: Option<SyncSender<SessionCommand>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -54,7 +55,7 @@ pub struct Activity {
     pub ready: bool,
     pub host_connected: bool,
     steam_id: Option<u32>,
-    steam_status: Option<String>,
+    routing: Option<Routing>,
     pub stopping: bool,
     #[serde(skip)]
     cancel: Arc<AtomicBool>,
@@ -69,16 +70,22 @@ pub enum Stop {
 
 type ProbeResult = io::Result<(u16, usize)>;
 
-struct CheckRequest {
-    host: String,
-    reply: oneshot::Sender<ProbeResult>,
+enum SessionCommand {
+    Check {
+        host: String,
+        reply: oneshot::Sender<ProbeResult>,
+    },
+    Group {
+        request: Request,
+        reply: oneshot::Sender<Event>,
+    },
 }
 
 pub struct Guard {
     run: EngineRun,
     id: u64,
     cancel: Arc<AtomicBool>,
-    checks: Receiver<CheckRequest>,
+    commands: Receiver<SessionCommand>,
 }
 
 impl Slot {
@@ -110,8 +117,8 @@ impl EngineRun {
         slot.failure = None;
         slot.last_id += 1;
         let cancel = Arc::new(AtomicBool::new(false));
-        let (checks, receiver) = mpsc::sync_channel(1);
-        slot.checks = Some(checks);
+        let (commands, receiver) = mpsc::sync_channel(1);
+        slot.commands = Some(commands);
         slot.active = Some(Activity {
             id: slot.last_id,
             gid,
@@ -123,7 +130,7 @@ impl EngineRun {
             ready: false,
             host_connected: false,
             steam_id: None,
-            steam_status: None,
+            routing: None,
             stopping: false,
             cancel: Arc::clone(&cancel),
         });
@@ -131,7 +138,7 @@ impl EngineRun {
             run: self.clone(),
             id: slot.last_id,
             cancel,
-            checks: receiver,
+            commands: receiver,
         })
     }
 
@@ -163,12 +170,38 @@ impl EngineRun {
             });
         }
         let (reply, result) = oneshot::channel();
-        slot.checks
+        slot.commands
             .as_ref()
             .unwrap()
-            .try_send(CheckRequest { host, reply })
+            .try_send(SessionCommand::Check { host, reply })
             .map_err(|_| "路由会话正在处理检测。")?;
         Ok(result)
+    }
+
+    pub fn group_command(
+        &self,
+        id: u64,
+        request: Request,
+    ) -> Result<oneshot::Receiver<Event>, &'static str> {
+        let slot = self.slot.lock().unwrap();
+        let status = slot
+            .active
+            .as_ref()
+            .filter(|s| s.id == id && s.ready && s.host_connected && !s.stopping)
+            .and_then(|s| s.routing)
+            .ok_or("当前会话无法选择应用分组。")?;
+        match request {
+            Request::Inspect { .. } | Request::Bind { .. } if status.state == State::Waiting => {}
+            Request::Auto if status.source == Some(Source::Manual) => {}
+            _ => return Err("分流状态已变化，请刷新后重试。"),
+        }
+        let (reply, rx) = oneshot::channel();
+        slot.commands
+            .as_ref()
+            .unwrap()
+            .try_send(SessionCommand::Group { request, reply })
+            .map_err(|_| "当前会话正在处理其他操作。")?;
+        Ok(rx)
     }
 
     pub fn shutdown(&self) {
@@ -281,7 +314,7 @@ impl Guard {
         }
         ready?;
         let host_connected = session.host_connected();
-        let Some(gid) = self.mark_ready(host_connected, session.steam_id) else {
+        let Some(gid) = self.mark_ready(host_connected, session.targets.app) else {
             return Ok(());
         };
         if let Err(e) = crate::recent::record(&gid) {
@@ -311,46 +344,57 @@ impl Guard {
         );
         self.run.slot.lock().unwrap().receiver = session.metrics.take();
         while !self.cancel_flag().load(Ordering::Acquire) && session.running()? {
-            let changed = {
-                let mut slot = self.run.slot.lock().unwrap();
-                slot.sample();
-                if let Some(metrics) = slot.metrics.as_mut() {
-                    metrics.game = session.game_traffic();
-                }
-                slot.active.as_mut().is_some_and(|active| {
-                    if active.steam_status.as_deref() == session.steam_status() {
-                        return false;
-                    }
-                    active.steam_status = session.steam_status().map(str::to_owned);
-                    true
-                })
+            self.publish_routing(session, op);
+            let Ok(command) = self.commands.recv_timeout(Duration::from_millis(120)) else {
+                continue;
             };
-            if changed {
-                let (result, detail) = match session.steam_status() {
-                    Some("bound") => (Outcome::Passed, "游戏分流规则已安装"),
-                    Some("waiting") => (Outcome::Skipped, "等待 Steam 游戏启动"),
-                    _ => (Outcome::Skipped, "游戏分组不可用，仅按域名分流"),
-                };
-                op.step(Step::new("Steam 分流", result, detail));
+            if self.cancel_flag().load(Ordering::Acquire) {
+                break;
             }
-            if let Ok(check) = self.checks.recv_timeout(Duration::from_millis(120))
-                && !check.reply.is_closed()
-            {
-                let result = session.verify(&check.host, self.cancel_flag());
-                let out_of_sync = result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut);
-                let _ = check.reply.send(result);
-                if out_of_sync {
-                    return Err(io::Error::other("路由检测响应超时，已关闭当前会话"));
+            match command {
+                SessionCommand::Check { host, reply } if !reply.is_closed() => {
+                    let result = session.verify(&host, self.cancel_flag());
+                    let out_of_sync = result
+                        .as_ref()
+                        .is_err_and(|err| err.kind() == io::ErrorKind::TimedOut);
+                    let _ = reply.send(result);
+                    if out_of_sync {
+                        return Err(io::Error::other("路由检测响应超时，已关闭当前会话"));
+                    }
                 }
+                SessionCommand::Group { request, reply } if !reply.is_closed() => {
+                    let event = session.request(request)?;
+                    self.publish_routing(session, op);
+                    let _ = reply.send(event);
+                }
+                _ => {}
             }
-        }
-        if !self.cancel_flag().load(Ordering::Acquire) {
-            return Err(io::Error::other("路由引擎或隔离出口已退出"));
         }
         Ok(())
+    }
+    fn publish_routing(&self, session: &Namespace, op: &Operation) {
+        let changed = {
+            let mut slot = self.run.slot.lock().unwrap();
+            slot.sample();
+            if let Some(metrics) = slot.metrics.as_mut() {
+                metrics.game = session.game_traffic();
+            }
+            slot.active.as_mut().is_some_and(|active| {
+                if active.routing == session.routing() {
+                    return false;
+                }
+                active.routing = session.routing();
+                true
+            })
+        };
+        if changed {
+            let (result, detail) = match session.routing().map(|r| r.state) {
+                Some(State::Bound) => (Outcome::Passed, "游戏分流规则已安装"),
+                Some(State::Waiting) => (Outcome::Skipped, "等待游戏启动"),
+                _ => (Outcome::Skipped, "游戏分组不可用，仅按域名分流"),
+            };
+            op.step(Step::new("游戏分流", result, detail));
+        }
     }
 
     fn mark_ready(&self, host_connected: bool, steam_id: Option<u32>) -> Option<String> {
@@ -378,13 +422,44 @@ impl Drop for Guard {
         slot.active = None;
         slot.receiver = None;
         slot.metrics = None;
-        slot.checks = None;
+        slot.commands = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_requests_follow_the_live_host_session() {
+        let run = EngineRun::default();
+        let guard = run
+            .begin("a".into(), "A".into(), "node".into(), 0, 1, 5264)
+            .unwrap();
+        let id = guard.id();
+        let inspect = || Request::Inspect {
+            query: "sample".into(),
+        };
+        assert!(run.group_command(id, inspect()).is_err());
+        guard.mark_ready(true, None);
+        assert!(run.group_command(id, inspect()).is_err());
+        run.slot.lock().unwrap().active.as_mut().unwrap().routing = Some(Routing {
+            state: State::Waiting,
+            source: None,
+            groups: 0,
+            revision: 1,
+        });
+        assert!(run.group_command(id + 1, inspect()).is_err());
+        assert!(run.group_command(id, Request::Stop).is_err());
+        assert!(run.group_command(id, Request::Auto).is_err());
+        let _pending = run.group_command(id, inspect()).unwrap();
+        assert!(run.group_command(id, inspect()).is_err());
+        drop(guard.commands.try_recv().unwrap());
+        run.stop(id);
+        assert!(run.group_command(id, inspect()).is_err());
+        drop(guard);
+        assert!(run.activity().is_none());
+    }
 
     #[test]
     fn metrics_endpoint_drains_samples_while_session_thread_is_busy() {

@@ -6,7 +6,7 @@ export function bytes(n: number) {
   return (n / 1024 ** i).toFixed(i ? 1 : 0) + ' ' + ['B','KiB','MiB','GiB','TiB'][i]
 }
 
-export function useTraffic(session: () => number | undefined, interval: number, binding: () => string | null | undefined = () => undefined) {
+export function useTraffic(session: () => number | undefined, interval: number, binding: () => number | undefined = () => undefined) {
   const snapshot = shallowRef<SessionMetrics>()
   const offline = ref(false)
   watch([session, binding], ([id], _, onCleanup) => {

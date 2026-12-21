@@ -9,8 +9,8 @@
 | 功能 | 状态 |
 | --- | --- |
 | 账号 | 支持手机号验证码登录和会话恢复，暂不支持微信扫码 |
-| 路由模式 | 按官方规则分流，Steam 商店与社区已验证真实流量。其他游戏需要分别验证 |
-| 本地代理引擎 | `proxy` 和 `socks5` 节点仅做[离线研究](research.md#本地代理引擎)。网页只列路由节点。Steam 游戏分流仍使用路由引擎 |
+| 路由模式 | Steam 商店与社区已验证访问。Arch 实测《杀戮尖塔 2》自动匹配和 Minecraft Java 版手动绑定均有[游戏出站记录](research.md) |
+| 本地代理引擎 | `proxy` 和 `socks5` 节点仅做[离线研究](research.md#本地代理引擎)。网页只列路由节点。按进程定位游戏也使用路由引擎 |
 | 安装 | 支持容器、手动构建、Debian 13 amd64 与 Arch x86_64 原生包。见[发布流程](release.md) |
 
 ## 设计边界
@@ -34,7 +34,8 @@ Rust 管理服务负责账号与会话恢复、游戏目录、区服与节点选
 | `src/engine_run.rs`、`src/route.rs`、`src/wine.rs`、`engine/` | 引擎生命周期、跨进程参数和 Windows DLL 加载 |
 | [`src/wine/abi.rs`](../crates/controld/src/wine/abi.rs) | 检查 PE 接口和路由 ABI 指纹，识别已知样本 |
 | `src/tun.rs`、`src/host_dns.rs`、`src/host_link.rs` | 隔离工作进程的流量交接、DNS 网关和辅助服务连接 |
-| `crates/hostd/src/main.rs`、`crates/hostd/src/lib.rs`、`crates/hostd/src/dns.rs`、`crates/hostd/src/steam.rs`、`crates/hostd/src/traffic.rs`、`packaging/` | 独立宿主程序、网络租约、DNS 与 Steam 游戏分流、回滚和 systemd 单元 |
+| `crates/hostd/src/{main,lib,protocol,dns}.rs`、`packaging/` | 宿主服务、会话消息、网络租约、DNS、回滚和 systemd 单元 |
+| `crates/hostd/src/{discovery,game_routes,traffic}.rs` | 识别现有游戏分组、更新策略路由和统计出站流量 |
 | `src/diagnostics.rs`、`src/journal.rs`、`src/route/probe.rs`、`src/tun/fixture.rs` | 自检、脱敏日志与 Steam 连通性验收 |
 
 ## 网页状态
@@ -82,11 +83,23 @@ Rootless Podman 直接运行 Compose。keep-id 将宿主用户映射到镜像的
 
 选定路由节点后，控制端从游戏规则和该节点的 `sni_ip` 构造 [SniConfig](../crates/controld/src/acceleration/sni.rs)。Wine 加载器将域名规则、默认中继和端口交给官方 DLL。隔离出口从同一份配置提取允许连接的中继，宿主 DNS 仅在引擎返回有效映射后添加目标路由。
 
-PC 条目优先从 `launcher_gids.Steam.launcher_gid` 读取 AppID，缺失时尝试严格匹配 `steam://rungameid/<数字>`。冲突或无法识别时仅按域名分流。启动时从本次组件快照固定 AppID，控制端只传数字。[hostd](../crates/hostd/src/steam.rs) 在授权用户的 `app.slice` 下查找唯一匹配的 `app-steam-app<AppID>-<数字>.scope`，通过 inotify 监听变化并每秒复核。游戏退出时解除绑定，加速会话保留。容器与原生版共用宿主逻辑。
+控制端的会话线程独占与 hostd 的连接。启动、应用分组预览、绑定、恢复自动和停止共用[按行分隔的 JSON 消息](../crates/hostd/src/protocol.rs)，单条最多 32 KiB。状态与采样可在应答前到达。分组选择失败只拒绝本次操作。容器和原生版使用同一宿主协议，升级时需[同步更新两端](container.md#更新和卸载)。
+
+### 游戏分流
+
+[hostd](../crates/hostd/src/discovery.rs) 只复用授权用户已有的 cgroup v2，不移动 PID，不修改启动参数。分流单位是整个分组。按以下顺序选择目标。
+
+1. 从本次组件快照的 PC 条目取 `launcher_gids.Steam.launcher_gid`，缺失时尝试 `steam://rungameid/<数字>`。两者冲突时跳过 Steam 匹配。按 AppID 收集用户 `app.slice` 下所有相符的 `app-steam-app<AppID>-<数字>.scope`。
+2. 没有匹配的 Steam 组时，尝试本次授权最终采用的 [Profile](../crates/controld/src/acceleration.rs) 中的确切进程名。通用运行时、模糊名称、发布者等条件不作自动匹配依据。宿主核对 UID、网络命名空间、可执行文件和分组成员。Wine 还需核对映射文件和同组 wineserver。共享组、含子组或无法确认成员的组不自动接入。
+3. 有 AppID 或进程名线索且正在等待匹配时，可在游戏详情页展开「手动绑定应用」，按进程名或 PID 搜索。结果按应用分组合并，展开可看成员，最多选 16 组。网页只提交会话、预览和分组编号，hostd 复核命中进程与原分组。没有任何线索的条目只按域名分流。
+
+手动绑定覆盖所选分组中当前及之后加入的进程。游戏退出、重启或启动器增减成员时，原组仍在就保留绑定和计数。分组销毁或不再是叶子组时解除绑定，同名重建不会继承手动选择。可随时恢复自动匹配，最后一个手动分组失效时也会自动恢复。
+
+每秒复核一次，Steam 目录变化时提前检查。按路径和 inode 比较分组集合，集合变化时按层更新 nftables 规则。游戏退出不停止引擎和 DNS。规则替换失败时撤销旧游戏规则，无法确认清理成功则回滚整个租约。
 
 新增规则按 UID 和套接字 cgroup 匹配 IPv4 TCP/UDP，跳过已有标记、DNS、非单播、常见私网和控制地址。已有 DNS 路由优先。游戏规则使用独立标记和策略表，经同一 veth 与 TUN 转发。工作进程优先本地投递，只允许经源地址转换的应答从 TUN 转回宿主。网页的「游戏分流已启用」表示规则已安装，实际流量仍需查看监控。发现 scope 前的首包、已建立连接、Steam 代发及 IPv6 不保证接管。
 
-诊断页的游戏出站计数来自当前 Steam 分流规则的 nftables 计数器，重新绑定后归零。绑定期间 hostd 每 3 秒读取一次，沿现有控制连接上报。控制端只保存最近一次结果，从宿主采样起满 9 秒就标为暂无数据。TUN 收发按整个加速会话累计，包含其他规则引入的流量。游戏命中说明出站包匹配了规则，无法单独证明对端收到或返回了数据。
+诊断页的游戏出站计数来自当前全部游戏分组共用的 nftables 计数器，重新绑定后归零。绑定期间 hostd 每 3 秒读取一次，沿现有控制连接上报。控制端只保存最近一次结果，从宿主采样起满 9 秒就标为暂无数据。TUN 收发按整个加速会话累计，包含其他规则引入的流量。游戏命中说明出站包匹配了规则，无法单独证明对端收到或返回了数据。
 
 辅助服务先保存租约，再创建 veth、按用户分流 DNS 并添加策略路由。正常停止、控制连接断开和工作进程退出都会触发回收。辅助服务异常退出由 `ExecStopPost` 根据租约补清理。清理失败会保留租约，下次接入时持锁重试。若旧接口仍存在，需人工核对归属。收到 SIGTERM 后控制端取消更新和加速，HTTP 与后台任务共用 20 秒等待期限，Compose 预留 30 秒。
 

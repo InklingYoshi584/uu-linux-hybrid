@@ -1,3 +1,4 @@
+use uu_linux_hybrid_hostd::protocol::{Event, Request};
 pub mod probe;
 use std::{
     fs,
@@ -53,7 +54,7 @@ fn ip_route(address: std::net::Ipv4Addr) -> io::Result<String> {
 
 pub struct Namespace {
     component_build: i32,
-    pub steam_id: Option<u32>,
+    pub targets: uu_linux_hybrid_hostd::protocol::Targets,
     _component_lease: Option<std::sync::Arc<fs::File>>,
     worker: Child,
     uplink: Option<Child>,
@@ -157,7 +158,7 @@ impl Namespace {
             .spawn()?;
         let mut session = Self {
             component_build: component.build,
-            steam_id: None,
+            targets: Default::default(),
             _component_lease: component.lease.clone(),
             input: worker.stdin.take(),
             output: BufReader::new(worker.stdout.take().unwrap()),
@@ -259,7 +260,7 @@ impl Namespace {
             return Err(io::Error::other("Wine 路由引擎未返回就绪状态"));
         }
         if let Some(helper) = self.host.as_mut() {
-            helper.activate(self.steam_id)?;
+            helper.activate(self.targets.clone())?;
         }
         Ok(())
     }
@@ -271,8 +272,14 @@ impl Namespace {
     pub fn game_traffic(&self) -> Option<crate::metrics::GameTraffic> {
         self.host.as_ref()?.traffic
     }
-    pub fn steam_status(&self) -> Option<&str> {
-        self.host.as_ref()?.steam.as_deref()
+    pub fn routing(&self) -> Option<uu_linux_hybrid_hostd::protocol::Routing> {
+        self.host.as_ref()?.routing
+    }
+    pub fn request(&mut self, request: Request) -> io::Result<Event> {
+        self.host
+            .as_mut()
+            .ok_or_else(|| io::Error::other("宿主链路未连接"))?
+            .request(request)
     }
     pub fn host_connected(&self) -> bool {
         self.host.is_some()
@@ -664,7 +671,7 @@ mod tests {
             .unwrap();
         let mut session = Namespace {
             component_build: 5263,
-            steam_id: None,
+            targets: Default::default(),
             _component_lease: None,
             input: None,
             output: BufReader::new(worker.stdout.take().unwrap()),
@@ -706,7 +713,7 @@ mod tests {
                     .unwrap();
                 let mut session = Namespace {
                     component_build: 5263,
-                    steam_id: None,
+                    targets: Default::default(),
                     _component_lease: None,
                     input: None,
                     output: BufReader::new(worker.stdout.take().unwrap()),

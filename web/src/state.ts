@@ -95,7 +95,7 @@ const refreshAccount = refreshState('账号', account, async () => {
     throw error
   }
 })
-const refreshActivity = refreshState('加速', activity, async () => {
+export const refreshActivity = refreshState('加速', activity, async () => {
   try { return await api<Activity | null>('acceleration') }
   catch (error) {
     if (error instanceof ApiError && error.status === 404) return null
@@ -167,8 +167,10 @@ export async function stopAcceleration() {
 export const gameRouting = computed(() => {
   const a = activity.value
   if (!a?.ready || !a.host_connected || a.stopping) return ''
-  if (!a.steam_id) return '按域名分流'
-  if (a.steam_status === 'bound') return '游戏分流已启用'
-  if (a.steam_status === 'waiting') return '等待 Steam 游戏启动'
-  return '游戏分组不可用，仅按域名分流'
+  const routing = a.routing
+  if (!routing) return '按域名分流'
+  if (routing.state === 'waiting') return '等待自动匹配游戏'
+  if (routing.state === 'unsupported') return '游戏分组不可用，仅按域名分流'
+  const sources = { steam: 'Steam 自动匹配', process: '进程自动匹配', manual: '手动绑定' }
+  return ['游戏分流已启用', routing.source && sources[routing.source], `${routing.groups} 个分组`].filter(Boolean).join(' · ')
 })

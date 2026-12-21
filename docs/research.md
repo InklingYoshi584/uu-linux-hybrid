@@ -46,15 +46,76 @@ Linux 隔离网络联测使用构建 5264 和已保存的账号会话。Steam �
 
 **Linux 分流对照。** 在独立网络命名空间内设置两个模拟出口。对指定 cgroup v2 的 UDP 套接字用 nftables 在 output 路由链打标，再按标记选择路由表。规则生效前已创建的套接字向两个测试 IP 发包，启用后均切换出口，撤销后恢复直连。同 UID 另一 scope 访问相同目标仍直连。该对照独立于 hostd。
 
-**Arch 桌面实测。** 《杀戮尖塔 2》运行时，用户的 systemd 实例显示独立的 `app-steam-app2868840-*.scope`，`ss -uapn --cgroup` 在该组下列出 30 个 UDP 套接字。5264 目录中该游戏的 PC 条目同时提供 `launcher_gids.Steam.launcher_gid` 和 `path`（`steam://rungameid/2868840`），均与 scope 的 AppID 一致。用户另在强制 Proton 启动时确认 scope 下有 Proton、wineserver 和游戏进程。主界面卡住，未验收对局流量。
-
-5264 快照中，7,052 个 `type=client` 条目有 5,506 个带有效数字形式的 Steam launcher_gid。严格匹配上述启动路径可再识别 115 个。两处数字冲突的有 5 个，不能假设总是一致。统计按条目计，未去重 AppID。
+**Arch 桌面实测。** 《杀戮尖塔 2》运行时，用户的 systemd 实例显示独立的 `app-steam-app2868840-*.scope`，`ss -uapn --cgroup` 在该组下列出 30 个 UDP 套接字。5264 目录中该游戏的 PC 条目同时提供 `launcher_gids.Steam.launcher_gid` 和 `path`（`steam://rungameid/2868840`），均与 scope 的 AppID 一致。用户另在强制 Proton 启动时确认 scope 下有 Proton、wineserver 和游戏进程。后续使用临时包 `20261221.2-1` 时，用户观察到游戏出站和 TUN 均有流量，全球排名可以刷新。未单独核实排名请求路径或多人对局。
 
 **联合验证。** Kali 断网环境中临时扩展 5264 桥接夹具，按 cgroup 标记，经 veth、TUN 和官方 DLL 访问两个 UDP 对端和一个 TCP 服务，原 HTTP 与 UDP 自检同时通过。重选路由时源 IP 仍可能是原网卡地址，需要在工作进程为 TUN 回包提供返回宿主的路径。将这条规则置于本地投递之前会导致 HTTP 自检超时。
 
-[宿主夹具](verification.md#隔离网络回归)使用合成引擎验证动态 UDP 与 DNS 共存及异常回滚。[双出口对照](verification.md#steam-游戏分流)在 Kali 上使用 Arch 测试包 `20261220.1-1` 的控制端。同一用户访问相同地址和端口时，目标游戏进入游戏出口，普通程序、局域网目标和已有标记的包仍直连。游戏启动和重开时首包均进入游戏出口，不保证所有调度条件下都能赶上首包。出现两个同 AppID 的 scope 时两者都直连，恢复唯一后重新绑定。先运行游戏时，两种 UDP 套接字均可随会话启停切换出口。未经过真实游戏节点，未验证未经请求的公网入站包或 P2P 打洞。
+[宿主夹具](verification.md#隔离网络回归)使用合成引擎验证动态 UDP 与 DNS 共存及异常回滚。[双出口对照](verification.md#steam-游戏分流)在 Kali 上使用 Arch 测试包 `20261220.1-1` 的控制端。同一用户访问相同地址和端口时，目标游戏进入游戏出口，普通程序、局域网目标和已有标记的包仍直连。游戏启动和重开时首包均进入游戏出口，不保证所有调度条件下都能赶上首包。先运行游戏时，两种 UDP 套接字均可随会话启停切换出口。未经过真实游戏节点，未验证未经请求的公网入站包或 P2P 打洞。
 
 **策略路由对照。** Kali 隔离测试中，nftables 按套接字 UID 和 cgroup 打标后，按标记查表可命中游戏出口。在同一条策略路由上再限定 `uidrange`，已绑定游戏的 UDP 包仍从直连出口发出。撤销该条件后恢复正常。保留 nftables 对 UID 的检查。
+
+### 游戏身份与进程规则
+
+**离线目录。** 5264 的 `cache.data`（SHA-256 前缀 `9c5e97b8340c7e9c`）含 7,052 个 PC 条目。按 [目录读取逻辑](../crates/controld/src/catalog.rs) 排除 `forbid_search` 后，对 7,015 个可见条目核对 Steam AppID。以下按条目计，不能推算实际启动平台或流量覆盖率。
+
+| 目录依据 | 条目数 |
+| --- | ---: |
+| `launcher_gids.Steam.launcher_gid` 有效，且与启动路径无冲突 | 5,500 |
+| 仅能从 `path` 的 `steam://rungameid/<数字>` 取值 | 115 |
+| 两处有效但冲突 | 5 |
+| 两处均无有效值 | 1,395 |
+
+5,615 个可用条目对应 5,588 个 AppID。其中 27 个 AppID 各被两个条目共用，例如 DOTA2 国服和国际服。先固定用户选中的游戏和区服，再用 AppID 查找本机实例。不能由 AppID 反选区服。另有 17 个缺少 AppID 的条目在 `launch_platform` 或 `multi_launch_platform` 内带 Steam 启动链接，其中两个各有两个不同的链接，暂未用作匹配依据。
+
+5256、5264 两份快照的 PC 条目顶层均无 `proc_name`。5264 可见条目中有 11 个带 `launch_reminder_conf[].proc_name`，35 条提醒的 `gid` 全部指向其他条目，例如 EA 条目中有 Apex 英雄的记录。此字段和动态配置中的 `killlist[].proc_name` 都不能当作本游戏的进程清单。
+
+**5264 主程序静态分析。** `uu.exe` 在 `0x92db9f` 取应答的 `game`，于 `0x92dbda` 调用 `0x925a50`。以下地址均为此解析函数中的虚拟地址。5256、5263 也能找到这些进程名和流量字段的读取点，未逐版本验证执行语义。
+
+| `game` 内的字段 | 5264 读取位置和观察 |
+| --- | --- |
+| `proc_name`、`publisher` | `0x92604b`、`0x9260dd`，分别保存进程名与发布者 |
+| `proc_name_whitelist` | `0x9261a7` 起，值非 `null` 时按分号拆分两份名单，从白名单移除未出现在 `proc_name` 中的项，再拼回单独字段。原 `proc_name` 仍保留 |
+| `fuzzy_publisher`、`fuzzy_proc_name`、`overlap_proc_name` | `0x927c4a`、`0x927cca`、`0x927f0e` 分开读取。尚未确认模糊匹配算法或优先级 |
+| `tproxy_config`、`process_domain_restriction`、`main_traffic_rules` | `0x9270e9`、`0x9273ed`、`0x927a1d`。流量限制与进程名分开解析，各模式的生效条件待验证 |
+
+**运行样本与边界。** 5264 目录中「我的世界Java版」的 `launcher_gids` 只有 Xbox。[PR #1 作者的智能匹配记录](https://github.com/InklingYoshi584/uu-linux-hybrid/blob/0c38e527c9318a2d7b63fc30c14547eec9b3ae05/docs/process-mode-research.md#profile-facts-我的世界java版-智能匹配)中，`game.proc_name` 包含 `java.exe` 和 `javaw.exe`，代理节点的 ACL 还按进程列出了端口限制。该样本未经本项目复测。仅凭 Java 进程名无法区分游戏和其他 JVM 应用，也不能据此推断路由节点采用同一套规则。
+
+[控制端](../crates/controld/src/control.rs)按游戏和区服查询配置，启动时可能重新查询并复核所选节点。进程线索取自本次启动最终采用的 [Profile](../crates/controld/src/acceleration.rs) 中的 `game`，避免复用详情页旧值。`array[].type` 只描述节点类型。路由链路将节点 ACL 交给官方 DLL。Linux 端单独用进程名定位现有分组。尚无足够运行样本统计动态字段覆盖率。
+
+### Linux 游戏实例与套接字归属
+
+**隔离实验。** Kali，Linux 7.2.15，systemd 262，nftables 1.1.7。用临时用户 scope、自编程序和独立网络命名空间，未使用真实游戏、账号或节点。要分别确认哪个进程属于所选游戏，以及匹配该进程所在的 cgroup 会覆盖哪些套接字。
+
+| 样本 | 观察 | 识别边界 |
+| --- | --- | --- |
+| 原生 ELF | 两个文件名的前 15 字节相同，[`comm`](https://man7.org/linux/man-pages/man5/proc_pid_comm.5.html) 相同，`/proc/<pid>/exe` 可区分。另一个程序也能使用相同的 [`argv[0]`](https://man7.org/linux/man-pages/man5/proc_pid_cmdline.5.html) | 优先核对可执行文件。不能从 Windows 文件名去掉 `.exe` 就认定是对应的 Linux 版本 |
+| Wine 11.0 | 在同一新前缀、两个独立 scope 中分别启动 32、64 位 PE，交换顺序复测。两者 `exe` 均指向 Wine，`comm` 被截成相同前缀。测试进程的 `argv[0]` 和文件映射能区分两个 PE，映射中带文件名的段未必有执行权限 | 32 位样本的启动 PID 属于 `start.exe`。两次均由先启动一方的 scope 承载 wineserver 和多个服务。不能按启动 PID、共享前缀或 wineserver 归并实例 |
+| OpenJDK 25 | 用空测试类模拟普通客户端、[Prism](https://github.com/PrismLauncher/PrismLauncher/blob/develop/launcher/minecraft/launch/LauncherPartLaunch.cpp#L97-L119)、[Fabric](https://github.com/FabricMC/fabric-loader/blob/master/src/main/java/net/fabricmc/loader/impl/launch/knot/KnotClient.java) 的入口。`exe` 和 `comm` 都是 java。长类路径使主类名出现在距开头 18,025 字节处，`-jar` 和 `@参数文件` 均未露出主类，普通应用也能把游戏类名作为参数 | 主类位置明确时可辅助识别。不能搜索整条命令行命中任意字符串就绑定，也不应读取参数文件或记录原始命令行 |
+
+**多实例。** 复用[双出口夹具](../scripts/check-steam-routing)的模拟对端，在独立实验中将同一 AppID 的两个 scope 路径放入一条 `socket cgroupv2 level N { "路径一", "路径二" }` 规则，共用一个计数器。两实例的 TCP、已连接和未连接 UDP 均走游戏出口。AppID 末尾多一位的第三个 scope、局域网目标、已有标记的包仍直连。移除一个匹配项后仅另一个实例走游戏出口，撤销后全部直连。另用回环 UDP 验证，同名 scope 重建后 inode 改变，旧规则未命中新实例，重新装载后恢复。两个不同应用共用同一个 scope 时，两者都命中按组设置的规则。
+
+**移动 PID。** 在 `Delegate=yes` 的临时 scope 内，依次在父组、子组、移回父组后创建 UDP 套接字，每次向回环发送并用 `ss --cgroup` 和子组 nftables 计数交叉核对。最终三个套接字分别属于父、子、父组，只有第二个命中。移动进程不会迁移已打开的这些套接字。已有独立 scope 时直接匹配原组可保留旧套接字的归属。
+
+**从 PID 定位现有分组。** 在同一 Kali 环境用临时用户服务模拟启动器，分别让测试进程继承服务分组、由 systemd 放入嵌套 slice 下的两个独立 scope。用隔离网络内的回环 UDP 和 nftables 计数器验证。实验只覆盖分组布局，未测试具体启动器。
+
+- 从宿主视角读取 [`/proc/<pid>/cgroup` 的 `0::` 行](https://docs.kernel.org/admin-guide/cgroup-v2.html)，按路径实际深度匹配。两个 scope 可独立命中，选父 slice 则两者都命中。无需解析启动器名称，也不应向上扩大匹配范围。
+- 测试进程使用独立 cgroup 命名空间时，自身看到 `/`，外部仍能读到完整路径。另一个进程与启动器同组但使用独立网络命名空间，其本地发包未命中启动器所在网络的 output 规则。PID、分组和网络归属需要由宿主侧核对。
+- 游戏与启动器共用一个服务分组时，规则同时覆盖启动器和后加入的同组进程。游戏退出后组仍然存在，其他进程继续命中。仅凭 `.scope`、`.service` 后缀或一次进程计数无法证明分组专用。自动匹配仍需检查成员，手动确认整组后按分组生命周期管理。
+
+**Minecraft Java 版实机分组。** 用户在 Arch KDE 桌面启动游戏后，检查 Java 所在的 `app-minecraft\x2dlauncher@….service`，其中有 11 个启动器进程、1 个 `plasma-browser-…` 进程及 1 个 Java 进程。分组由启动器与游戏共享，搜索 Java 可以定位整组。使用临时 Arch 包 `20261221.3-1` 时，用户两次重启启动器并进入游戏，每次手动绑定均生效，网页可见游戏出站流量。该计数覆盖整个分组，未单独确认 Java 与多人服务器之间的往返流量。
+
+### 游戏分流的会话与权限边界
+
+**离线对照。** 在上述 Kali 环境复用当前控制端的隔离夹具，另用临时用户分组验证规则。未连接官方节点或宿主服务。
+
+| 实验 | 结果 |
+| --- | --- |
+| 同 UID 的测试进程，从普通用户环境和 `unshare -UrC` 内分别查看 | 后者能读 `stat` 和 `comm`，但 `exe`、`ns/net`、`maps` 返回 EACCES，cgroup 路径相对化。只模拟命名空间差异，未覆盖实际容器 |
+| 第 5、6 层共三个分组，按层匹配后用 `goto` 进入同一计数链 | 三个 UDP 包合计 87 字节，同层无关组未命中。含不存在路径的替换事务失败，旧规则仍命中。成功重建后移除的组不再命中，计数归零 |
+
+**会话与多实例回归。** Kali 使用临时 Arch 包 `20261221.3-1` 解出的控制端，按[双出口夹具](verification.md#steam-游戏分流)验证同一 AppID 的多组同时分流、原生进程识别、手动多选与过期预览。自动识别跳过共享组。模拟启动器的用户服务经手动绑定后，新启动的游戏使用游戏出口。通过游戏 PID 重新选中整组后，游戏退出并再次启动不重置计数，同名新服务保持直连。启动和运行阶段分别发送不完整的消息后结束工作进程，均能回收网络。夹具复用 hostd 的租约代码，未启动系统服务。
+
+**Wine 套接字归属。** 在同一隔离网络用 Wine 11 和自行编译的 32 位、64 位 UDP 程序对照。程序和 wineserver 位于同一独立 scope 时，按进程名绑定前、绑定后、停止后，原套接字依次走直连、游戏、直连出口。预先在组外启动 wineserver 时，两种程序均保持等待和直连。因此 [自动进程匹配](project.md#游戏分流)不追踪组外的 wineserver。这组结果未覆盖实际启动器、Proton 对局或真实加速节点。
 
 ### Arch 纯 WoW64 的 DNS 捕获故障
 

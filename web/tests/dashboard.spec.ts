@@ -1,8 +1,10 @@
 import { expect, test, type Page } from '@playwright/test'
-import type { AccountState, LocalComponent } from '../src/api'
+import type { AccountState, Activity, LocalComponent, Routing } from '../src/api'
 
 const game = { id: 'steam', name: 'Steam 商店', subtitle: 'Steam 社区与商店', platform: 'client', free: true }
-const session = { steam_id: null as number | null, steam_status: null as string | null, id: 5, gid: 'steam', game: game.name, node: '华东 · 上海', ready: true, host_connected: true, stopping: false, component_build: 5263 }
+const session: Activity = { steam_id: null, routing: null, id: 5, gid: 'steam', game: game.name, node: '华东 · 上海', ready: true, host_connected: true, stopping: false, component_build: 5263 }
+const waiting: Routing = { state: 'waiting', source: null, groups: 0, revision: 1 }
+const steamBound: Routing = { state: 'bound', source: 'steam', groups: 1, revision: 2 }
 const signedOut = { authenticated: false, persisted: false, restoring: false, can_retry_restore: false, account_label: null, membership: null, notice: null }
 const localVersion = (build: number, active: boolean): LocalComponent => ({
   id: `fixture-${build}`, build, active, valid: true, compatibility: 'compatible',
@@ -198,9 +200,9 @@ test('空卷安装后可以浏览游戏并在详情完成登录', async ({ page 
   backend.state.active = { ...session, host_connected: false }
   await expect(page.getByText('隔离会话已就绪', { exact: false })).toContainText('3/3')
   await expect(page.getByText('宿主游戏和浏览器仍走原有网络。')).toBeVisible()
-  backend.state.active = { ...session, steam_id: 730, steam_status: 'waiting' }
-  await expect(page.getByText('等待 Steam 游戏启动')).toBeVisible()
-  backend.state.active = { ...session, steam_id: 730, steam_status: 'bound' }
+  backend.state.active = { ...session, steam_id: 730, routing: waiting }
+  await expect(page.getByText('等待自动匹配游戏')).toBeVisible()
+  backend.state.active = { ...session, steam_id: 730, routing: steamBound }
   await expect(page.getByText('游戏分流已启用')).toBeVisible()
   await expect(page.getByText('已加速', { exact: false })).toContainText('3/3')
   await expect(page.getByRole('button', { name: '停止加速' })).toBeEnabled()
@@ -721,10 +723,10 @@ test('活动会话禁用引擎自检和直连对照，保留会话检测', async
 
 test('游戏流量诊断区分零值和过期数据，只复制本次会话的统计', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'])
-  const bound = { ...session, steam_id: 730, steam_status: 'bound' }
+  const bound = { ...session, steam_id: 730, routing: steamBound }
   const backend = await fixture(page, { active: bound, account: { ...signedOut, authenticated: true } })
-  let sample: { packets: number; bytes: number; sampled_at_ms: number } | null =
-    { packets: 0, bytes: 0, sampled_at_ms: Date.now() }
+  let sample: { revision: number; packets: number; bytes: number; sampled_at_ms: number } | null =
+    { revision: steamBound.revision, packets: 0, bytes: 0, sampled_at_ms: Date.now() }
   let id = session.id
   await page.route('**/api/acceleration/metrics', route => route.fulfill({ json: {
     id, game: sample, totals: { down: 4096, up: 1024, tx: 5, rx: 10 }, history: [],
@@ -733,7 +735,7 @@ test('游戏流量诊断区分零值和过期数据，只复制本次会话的�
   const panel = page.getByLabel('游戏流量诊断')
   await expect(panel).toContainText('0 包 · 0 B')
   await expect(panel).toContainText('10 包 · 4.0 KiB')
-  sample = { packets: 3, bytes: 87, sampled_at_ms: Date.now() }
+  sample = { revision: steamBound.revision, packets: 3, bytes: 87, sampled_at_ms: Date.now() }
   await expect(panel).toContainText('3 包 · 87 B')
   await page.getByRole('button', { name: '复制诊断信息' }).click()
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toContain('游戏出站命中 3 包 · 87 B')
@@ -742,6 +744,9 @@ test('游戏流量诊断区分零值和过期数据，只复制本次会话的�
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
     await panel.screenshot({ path: 'test-results/traffic-' + width + '.png' })
   }
+  backend.state.active = { ...bound, routing: { state: 'bound', source: 'manual', groups: 2, revision: 3 } }
+  await expect(panel).toContainText('手动绑定 · 2 个分组')
+  await expect(panel).not.toContainText('3 包 · 87 B')
   sample = null
   await expect(panel).toContainText('暂无有效采样')
   id++
@@ -806,4 +811,79 @@ test('引擎异步失败后，详情与概览显示原因并可进入诊断', as
   await expect(page.getByRole('alert')).toContainText('126')
   await page.getByRole('link', { name: '查看诊断' }).click()
   await expect(page).toHaveURL(/#debug$/)
+})
+
+test('从游戏详情手动绑定应用并恢复自动匹配', async ({ page }) => {
+  const backend = await fixture(page, { active: { ...session, routing: waiting }, account: { ...signedOut, authenticated: true } })
+  let rejectBinding = true
+  await page.route('**/api/acceleration/groups', route => {
+    const body = route.request().postDataJSON()
+    expect(body.id).toBe(backend.state.active?.id)
+    if (body.action === 'inspect') {
+      expect(['game', '51']).toContain(body.query)
+      const groups = [
+        { id: 1, unit: 'app-minecraft\\x2dlauncher@3c508d78a74843f9a7e905fd0d298e23.service',
+          members: [{ pid: 51, name: 'game' }, { pid: 73, name: 'java' }, { pid: 92, name: 'launcher' }] },
+        { id: 2, unit: 'app-helper.scope', members: [{ pid: 52, name: 'game-helper' }] },
+      ]
+      return route.fulfill({ json: { revision: 81, groups: body.query === '51' ? groups.slice(0, 1) : groups } })
+    }
+    if (body.action === 'bind') {
+      expect(body).toEqual({ id: session.id, action: 'bind', revision: 81, group_ids: rejectBinding ? [1] : [1, 2] })
+      if (rejectBinding) return route.fulfill({ status: 409, body: '搜索结果已过期，请重新搜索分组。' })
+      backend.state.active = { ...session, routing: { state: 'bound', source: 'manual', groups: 2, revision: 2 } }
+    } else {
+      expect(body).toEqual({ id: session.id, action: 'auto' })
+      backend.state.active = { ...session, routing: { ...waiting, revision: 3 } }
+    }
+    return route.fulfill({ json: {} })
+  })
+
+  await page.setViewportSize({ width: 375, height: 840 })
+  await page.goto('/#game/steam')
+  const entry = page.getByText('手动绑定应用', { exact: true })
+  const input = page.getByRole('textbox', { name: '进程名或 PID' })
+  const search = page.getByRole('button', { name: '搜索分组' })
+  const bind = page.getByRole('button', { name: '确认绑定' })
+  await expect(entry).toBeVisible()
+  await expect(input).toBeHidden()
+  await entry.click()
+  await input.fill('游'.repeat(22))
+  await expect(search).toBeDisabled()
+  for (const query of ['51', 'game']) {
+    await input.fill(query)
+    await search.click()
+    await expect(page.getByRole('checkbox')).toHaveCount(query === '51' ? 1 : 2)
+    await expect(page.getByText('java', { exact: true })).toBeHidden()
+    await page.getByText('3 个进程', { exact: true }).click()
+    await expect(page.getByText('java', { exact: true })).toBeVisible()
+    await expect(page.getByText(/app-minecraft/)).toBeVisible()
+    await expect(bind).toBeDisabled()
+    await page.getByRole('checkbox', { name: /PID 51/ }).check()
+    if (query === 'game') await page.getByRole('checkbox', { name: /PID 52/ }).check()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375)
+    await bind.click()
+    if (rejectBinding) {
+      await expect(page.getByRole('alert')).toContainText('搜索结果已过期')
+      await expect(bind).toHaveCount(0)
+      rejectBinding = false
+    }
+  }
+  await expect(page.getByText('游戏分流已启用 · 手动绑定 · 2 个分组')).toBeVisible()
+  await page.getByText('管理手动绑定').click()
+  await page.getByRole('button', { name: '恢复自动匹配' }).click()
+  await expect(entry).toBeVisible()
+  await entry.click()
+  await input.fill('game')
+  await search.click()
+  await page.getByRole('checkbox', { name: /PID 51/ }).check()
+  backend.state.active = { ...session, id: session.id + 1, routing: waiting }
+  await expect(bind).toHaveCount(0)
+  await entry.click()
+  await input.fill('game')
+  await search.click()
+  await page.getByRole('checkbox', { name: /PID 51/ }).check()
+  backend.state.active = { ...session, id: session.id + 1, routing: steamBound }
+  await expect(entry).toHaveCount(0)
+  await expect(bind).toHaveCount(0)
 })

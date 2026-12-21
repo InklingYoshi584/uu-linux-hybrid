@@ -213,7 +213,7 @@ fn steam_id(launchers: &serde_json::Value, path: Option<&str>) -> Option<u32> {
         .and_then(parse);
     match (primary, fallback) {
         (Some(a), Some(b)) if a != b => {
-            tracing::warn!(a, b, "Steam AppID 冲突，仅使用域名分流");
+            tracing::warn!(a, b, "Steam AppID 冲突，跳过 Steam 自动匹配");
             None
         }
         _ => primary.or(fallback),
@@ -248,8 +248,15 @@ impl Catalog {
         self.game(id).map(|game| game.name.as_str())
     }
 
-    pub fn steam_id(&self, id: &str) -> Option<u32> {
-        self.game(id)?.steam_id
+    pub fn targets(
+        &self,
+        id: &str,
+        profile: &uu_linux_hybrid::acceleration::Profile,
+    ) -> uu_linux_hybrid_hostd::protocol::Targets {
+        match self.game(id) {
+            Some(game) if game.platform == "client" => profile.routing_targets(game.steam_id),
+            _ => Default::default(),
+        }
     }
 
     fn game(&self, id: &str) -> Option<&Game> {

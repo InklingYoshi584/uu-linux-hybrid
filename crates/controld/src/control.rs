@@ -334,7 +334,7 @@ impl GameControl {
         profile: &Profile,
         index: usize,
     ) -> io::Result<Option<RouteGrant>> {
-        self.authorize_route_with(profile, index, |_| Ok(()), |_| Ok(()))
+        self.authorize_route_with(profile, index, |_, _| Ok(()), |_| Ok(()))
             .map(|result| result.map(|(grant, ())| grant))
     }
 
@@ -342,7 +342,7 @@ impl GameControl {
         &mut self,
         profile: &Profile,
         index: usize,
-        prepare_node: impl FnOnce(&RouteGrant) -> io::Result<T>,
+        prepare_node: impl FnOnce(&RouteGrant, &Profile) -> io::Result<T>,
         connect_node: impl FnOnce(&mut T) -> io::Result<()>,
     ) -> io::Result<Option<(RouteGrant, T)>> {
         let refreshed;
@@ -377,7 +377,7 @@ impl GameControl {
         grant: &mut RouteGrant,
         profile: &Profile,
         index: usize,
-        prepare_node: impl FnOnce(&RouteGrant) -> io::Result<T>,
+        prepare_node: impl FnOnce(&RouteGrant, &Profile) -> io::Result<T>,
         connect_node: impl FnOnce(&mut T) -> io::Result<()>,
     ) -> io::Result<T> {
         grant.password.clear();
@@ -438,7 +438,7 @@ impl GameControl {
             result: u16,
             list: Option<serde_json::Value>,
         }
-        let mut pending = prepare_node(grant)?;
+        let mut pending = prepare_node(grant, profile)?;
         let mut session = self
             .session
             .take()

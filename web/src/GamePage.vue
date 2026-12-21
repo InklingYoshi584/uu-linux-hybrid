@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import GameImage from './GameImage.vue'
+import GroupRouting from './GroupRouting.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NButton, NModal, NPagination, NSelect } from 'naive-ui'
 import { ArrowLeft, ChevronRight, RefreshCw, Zap } from 'lucide-vue-next'
@@ -22,6 +23,12 @@ const detailText = ref('')
 const canCopy = ref(false)
 const starting = computed(() => pendingGame.value === props.id)
 const activeHere = computed(() => activity.value?.gid === props.id)
+const groupSession = computed(() => {
+  const current = activity.value
+  if (!activeHere.value || !current?.ready || !current.host_connected || current.stopping || !current.routing) return null
+  const { state, source } = current.routing
+  return state === 'waiting' || (state === 'bound' && source === 'manual') ? current : null
+})
 const phase = computed(() => {
   if (starting.value) return { step: 1, label: '请求加速授权' }
   if (!activeHere.value || !canStopAcceleration.value) return null
@@ -170,6 +177,9 @@ function loadLabel(node: Node) {
           <p v-if="feedback || (activeHere && !canStopAcceleration)" class="action-status" role="status">{{ feedback || '正在停止并恢复网络…' }}</p>
         </template>
         <template v-else><p class="muted">{{ account?.restoring ? '正在恢复登录会话。' : '登录后查询节点并启动加速。' }}</p><NButton type="primary" :disabled="!canLogIn && !canRestoreAccount" @click="emit('login')">{{ canRestoreAccount ? '恢复会话' : '登录网易账号' }}</NButton></template>
+        <GroupRouting v-if="groupSession?.routing"
+          :key="`${groupSession.id}/${groupSession.routing.revision}/${groupSession.routing.state}/${groupSession.routing.source}`"
+          :id="groupSession.id" :manual="groupSession.routing.state === 'bound'" />
       </section>
       <section class="panel node-panel">
         <header class="list-heading"><h2>候选节点</h2><span class="muted">{{ nodes ? `${number.format(nodes.total)} 个节点` : '' }}</span></header>

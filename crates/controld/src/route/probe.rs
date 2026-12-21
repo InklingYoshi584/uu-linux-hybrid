@@ -19,7 +19,7 @@ pub fn run(client: Client) -> Result<()> {
         .authorize_route_with(
             &profile,
             index,
-            |grant| Namespace::prepare_route(grant, Some(client), &component, capture),
+            |grant, _| Namespace::prepare_route(grant, Some(client), &component, capture),
             Namespace::connect_node,
         )?
         .ok_or("联测期间节点配置已变更")?;

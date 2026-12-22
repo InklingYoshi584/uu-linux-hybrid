@@ -32,24 +32,27 @@ export async function api<T = void>(
 
 export const message = (error: unknown) => error instanceof Error ? error.message : '操作失败，请重试。'
 
+export type EngineCompatibility = { status: 'compatible' | 'unsupported' | 'failed'; detail: string }
 export type ComponentState = {
   revision: string
   active_id: string | null
-  task: 'idle' | 'checking' | 'downloading' | 'installing' | 'validating' | 'switching' | 'cleaning'
+  task: 'initializing' | 'rechecking' | 'idle' | 'checking' | 'downloading' | 'installing' | 'validating' | 'switching' | 'cleaning'
   build: number | null
   error: string | null
   managed: boolean
   updating: boolean
   catalog_ready: boolean
+  acceleration_ready: boolean
   update_stage: string | null
   update_step?: number | null
+  validation_step: 1 | 2 | 3 | null
+  engines: { route: EngineCompatibility; process: EngineCompatibility } | null
 }
 export type LocalComponent = {
   id: string
   build: number
   active: boolean
   valid: boolean
-  compatibility: 'compatible' | 'unsupported' | 'failed' | 'broken'
   installed_at: number
   path: string
   files: { name: string; size: number }[]

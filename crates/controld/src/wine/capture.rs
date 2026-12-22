@@ -61,7 +61,7 @@ fn library(dir: &Path) -> io::Result<std::path::PathBuf> {
     Ok(path)
 }
 
-pub(super) fn detect(cancel: &AtomicBool) -> io::Result<Mode> {
+pub(crate) fn detect(cancel: &AtomicBool) -> io::Result<Mode> {
     let mut cached = VERIFIED.lock().unwrap();
     if let Some(mode) = *cached {
         return Ok(mode);

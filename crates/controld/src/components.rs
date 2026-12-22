@@ -1,5 +1,7 @@
 mod installer;
 mod storage;
+mod validation;
+use validation::EngineChecks;
 
 pub(crate) use installer::run as run_update_command;
 
@@ -29,27 +31,11 @@ use crate::{
     wine,
 };
 
-pub(crate) const X86_FILES: &[&str] = &[
-    "tun2proxy.dll",
-    "uu_fp.dll",
-    "uu_dp.dll",
-    "msvcp140.dll",
-    "vcruntime140.dll",
-];
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Compatibility {
-    Compatible,
-    Unsupported,
-    Failed,
-    Broken,
-}
+pub(crate) const X86_FILES: &[&str] =
+    &["uu_fp.dll", "uu_dp.dll", "msvcp140.dll", "vcruntime140.dll"];
 
 #[derive(Deserialize, Serialize)]
 struct Manifest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    route_issue: Option<Compatibility>,
     #[serde(default)]
     installed_at_ns: u64,
     build: i32,
@@ -78,7 +64,9 @@ impl Stamp {
         })
     }
 }
+#[derive(Clone)]
 pub struct Component {
+    engines: Option<EngineChecks>,
     stamps: Vec<Stamp>,
     pub build: i32,
     pub directory: PathBuf,
@@ -87,26 +75,61 @@ pub struct Component {
 }
 
 impl Component {
+    pub fn supports(&self, engine: Engine) -> bool {
+        self.engines
+            .as_ref()
+            .is_some_and(|checks| checks.supports(engine))
+    }
+
+    // Offline process compatibility does not yet imply a usable node transport.
+    pub fn can_accelerate(&self) -> bool {
+        self.supports(Engine::Tun2Proxy)
+    }
+
+    fn unchanged(&self) -> bool {
+        self.stamps
+            .iter()
+            .all(|stamp| Stamp::read(&self.directory, &stamp.name).is_ok_and(|now| now == *stamp))
+    }
+
+    fn checked(mut self, checks: EngineChecks) -> io::Result<Arc<Self>> {
+        if !self.unchanged() {
+            return Err(invalid("检测期间组件文件发生变化，请重新启用。"));
+        }
+        self.engines = Some(checks);
+        Ok(Arc::new(self))
+    }
+
     pub fn configure_worker(&self, command: &mut std::process::Command) {
         command
             .env("UU_ENGINE_DIR", &self.directory)
             .env("UU_ENGINE_BUILD", self.build.to_string());
     }
 
-    fn load(directory: PathBuf, build: i32, lease: Arc<File>) -> Arc<Self> {
+    fn load(directory: PathBuf, build: i32, lease: Arc<File>) -> Self {
         let catalog = catalog::load(&directory).ok();
-        Arc::new(Self {
+        Self {
+            engines: None,
             stamps: vec![],
             build,
             directory,
             catalog,
             lease: Some(lease),
-        })
+        }
     }
 }
 
 #[derive(Clone)]
+struct Runtime {
+    ready: watch::Receiver<bool>,
+    journal: Journal,
+}
+
+#[derive(Clone)]
 pub struct Components {
+    runtime: Option<Runtime>,
+    #[cfg(test)]
+    fixture_check: Option<fn(i32) -> EngineChecks>,
     root: PathBuf,
     override_dir: Option<PathBuf>,
     override_build: Option<i32>,
@@ -151,6 +174,7 @@ fn update_failure(error: impl std::fmt::Display) -> (StatusCode, String) {
 #[derive(Default)]
 struct Update {
     revision: u64,
+    validation_step: Option<u8>,
     local_task: Option<&'static str>,
     stage: Option<UpdateStage>,
     running: Option<(UpdateMode, UpdateWatch)>,
@@ -171,6 +195,9 @@ impl Components {
     pub fn configured() -> io::Result<Self> {
         let settings = config::get()?;
         Ok(Self {
+            runtime: None,
+            #[cfg(test)]
+            fixture_check: None,
             root: settings.components_dir.clone(),
             override_dir: settings.engine_dir.clone(),
             override_build: settings.engine_build,
@@ -181,12 +208,10 @@ impl Components {
         })
     }
 
-    pub fn current(&self) -> io::Result<Option<Arc<Component>>> {
-        let mut selected = lock(&self.selected);
+    // CLI helpers read the pinned files directly. The server only hands out
+    // snapshots that have completed its own checks, never a lazy unchecked load.
+    fn source(&self) -> io::Result<Option<Component>> {
         if let Some(path) = &self.override_dir {
-            if let Some(component) = selected.as_ref() {
-                return Ok(Some(component.clone()));
-            }
             let lease = pin_directory(path)?;
             let build = match read_manifest(path) {
                 Ok(manifest) => {
@@ -196,12 +221,15 @@ impl Components {
                     {
                         return Err(invalid("配置构建号与本地组件清单不一致"));
                     }
+                    if self.runtime.is_some() {
+                        return read_candidate(path.clone(), manifest.build).map(Some);
+                    }
                     manifest.build
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     match self.override_build {
                         Some(build) if build > 0 => {
-                            verify_claimed_build(build, &hash_file(&path.join("tun2proxy.dll"))?)?;
+                            verify_source_build(path, build)?;
                             build
                         }
                         Some(_) => return Err(invalid("组件构建号无效")),
@@ -210,26 +238,117 @@ impl Components {
                 }
                 Err(error) => return Err(error),
             };
-            let component = Component::load(path.clone(), build, lease);
-            *selected = Some(component.clone());
-            return Ok(Some(component));
+            return Ok(Some(Component::load(path.clone(), build, lease)));
         }
-        let component = match self.active_version()? {
-            Some((build, path)) => {
-                if let Some(component) = selected.as_ref().filter(|item| item.directory == path)
-                    && component
-                        .stamps
-                        .iter()
-                        .all(|stamp| Stamp::read(&path, &stamp.name).is_ok_and(|now| now == *stamp))
-                {
-                    return Ok(Some(component.clone()));
-                }
-                Some(load_managed(path, build)?)
-            }
-            None => None,
+        self.active_version()?
+            .map(|(build, path)| read_candidate(path, build))
+            .transpose()
+    }
+
+    pub fn current(&self) -> io::Result<Option<Arc<Component>>> {
+        let current = self.snapshot()?;
+        if let Some(checks) = current.as_ref().and_then(|c| c.engines.as_ref()) {
+            checks.require_usable()?;
+        }
+        Ok(current)
+    }
+
+    fn snapshot(&self) -> io::Result<Option<Arc<Component>>> {
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| !*runtime.ready.borrow())
+        {
+            return Ok(None);
+        }
+        let mut selected = lock(&self.selected);
+        let active = match &self.override_dir {
+            Some(path) => Some(path.clone()),
+            None => self.active_version()?.map(|(_, path)| path),
         };
+        let Some(path) = active else {
+            *selected = None;
+            return Ok(None);
+        };
+        if let Some(component) = selected
+            .as_ref()
+            .filter(|c| c.directory == path && c.unchanged())
+        {
+            return Ok(Some(component.clone()));
+        }
+        *selected = None;
+        if self.runtime.is_some() {
+            return Err(invalid("启用的组件不可用或文件已变更，请重新启用或修复。"));
+        }
+        let component = self.source()?.map(Arc::new);
         *selected = component.clone();
         Ok(component)
+    }
+
+    pub fn initialize(&mut self, journal: Journal) {
+        let (ready, receiver) = watch::channel(false);
+        self.runtime = Some(Runtime {
+            ready: receiver,
+            journal: journal.clone(),
+        });
+        lock(&self.update).local_task = Some("initializing");
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let op = journal.begin("服务", "组件", "初始化客户端组件");
+            let result = store.restore();
+            {
+                let mut update = lock(&store.update);
+                update.local_task = None;
+                update.validation_step = None;
+                update.revision += 1;
+                ready.send_replace(true);
+            }
+            store.refresh_checks(&op);
+            match result {
+                Ok(Some(build)) => op.finish(Outcome::Passed, format!("已恢复构建 {build}。")),
+                Ok(None) => op.finish(Outcome::Skipped, "尚未安装官方组件。"),
+                Err(error) => op.finish(Outcome::Failed, error.to_string()),
+            }
+        });
+    }
+
+    fn restore(&self) -> io::Result<Option<i32>> {
+        let _guard = lock(&self.engine_gate);
+        if self.override_dir.is_some() {
+            self.recheck_active()
+        } else if self.active_version()?.is_some() {
+            self.with_store_lock(|| self.recheck_active())
+        } else {
+            Ok(None)
+        }
+    }
+
+    // Unlike a rejected replacement, a failed recheck must invalidate stale
+    // capabilities. Keep the selection so a later launch can retry in place.
+    fn recheck_active(&self) -> io::Result<Option<i32>> {
+        self.progress(1);
+        let Some(component) = self.source()? else {
+            return Ok(None);
+        };
+        let build = component.build;
+        let checks = self.validate(&component.directory, build)?;
+        let result = checks.require_usable();
+        let checked = component.checked(checks)?;
+        let mut selected = lock(&self.selected);
+        if !selected.as_ref().is_some_and(|old| {
+            old.directory == checked.directory
+                && old.stamps == checked.stamps
+                && old.engines == checked.engines
+        }) {
+            *selected = Some(checked);
+        }
+        result.map(|_| Some(build))
+    }
+
+    pub async fn wait_initialized(&self) {
+        if let Some(runtime) = &self.runtime {
+            let _ = runtime.ready.clone().wait_for(|ready| *ready).await;
+        }
     }
 
     pub fn require(&self) -> io::Result<Arc<Component>> {
@@ -269,12 +388,19 @@ impl Components {
     fn refresh_checks(&self, op: &Operation) {
         let started = Instant::now();
         let current = self.current();
+        if let Ok(Some(component)) = &current
+            && let Some(checks) = &component.engines
+        {
+            checks.log(op);
+        }
         op.check("catalog", started, catalog_check(&current), vec![]);
     }
 
     fn verified_active(&self) -> Option<Arc<Component>> {
-        let (build, path) = self.active_version().ok().flatten()?;
-        load_managed(path, build).ok()
+        self.current()
+            .ok()
+            .flatten()
+            .filter(|c| c.engines.is_some())
     }
 
     fn with_update_lock<T>(&self, update: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
@@ -327,14 +453,12 @@ impl Components {
         build: i32,
         mode: UpdateMode,
         extract: impl FnOnce(&Path) -> io::Result<()>,
-        validate: impl FnOnce(&Path) -> io::Result<()>,
+        validate: impl FnOnce(&Path) -> io::Result<EngineChecks>,
     ) -> io::Result<UpdateResult> {
         let versions = trusted_dir(&self.root.join("versions"))?;
         reclaim(&versions, &["stage"])?;
-        if let Some(current) = self
-            .verified_active()
-            .filter(|current| current.build >= build)
-        {
+        let active = self.verified_active();
+        if let Some(current) = active.as_ref().filter(|current| current.build >= build) {
             if mode == UpdateMode::Check {
                 return Ok(UpdateResult {
                     build: current.build,
@@ -345,52 +469,56 @@ impl Components {
                 return Err(invalid("官网当前提供的是较旧版本，已保留本地组件"));
             }
         }
-        // An intact but unsupported download can be tested by a newer
-        // controller without fetching the installer again.
+        // A previously downloaded copy must pass the running loader's checks again.
         let recovered = if mode == UpdateMode::Check {
             storage::copies(&versions)?
                 .into_iter()
                 .filter(|item| item.build == build)
-                .find_map(|item| read_candidate(item.path, build).ok())
+                .find_map(|item| {
+                    self.progress(1);
+                    read_candidate(item.path, build).ok()
+                })
         } else {
             None
         };
-        let component = if let Some((candidate, manifest)) = recovered {
-            if manifest.route_issue.is_some() {
-                let check = validate(&candidate.directory);
-                self.record_check(&candidate.directory, manifest, &check)?;
-                check.map_err(|error| retained(build, error))?;
-            }
+        let candidate = if let Some(candidate) = recovered {
             candidate
         } else {
+            lock(&self.update).validation_step = None;
             let stage = Scratch::new(&versions, "stage")?;
             let image = stage.0.join("component");
             private_dir(&image)?;
             extract(&image)?;
+            self.progress(1);
             write_manifest(&image, build)?;
-            let (candidate, manifest) = read_candidate(image.clone(), build)?;
-            let result = validate(&image);
-            self.record_check(&image, manifest, &result)?;
+            let mut candidate = read_candidate(image.clone(), build)?;
             installer::check_cancelled(&self.shutting_down)?;
             sync_component(&image)?;
             let destination = versions.join(format!("{build}-{}", random_suffix()?));
             fs::rename(&image, &destination)?;
             File::open(&versions)?.sync_all()?;
-            if let Err(error) = result {
-                drop(candidate);
-                if let Err(reason) = self.prune() {
-                    tracing::warn!(%reason,"回收未启用组件失败");
-                }
-                return Err(retained(build, error));
-            }
-            Arc::new(Component {
-                build,
-                directory: destination,
-                stamps: candidate.stamps.clone(),
-                catalog: candidate.catalog.clone(),
-                lease: candidate.lease.clone(),
-            })
+            candidate.directory = destination;
+            candidate
         };
+        let result = validate(&candidate.directory).and_then(|checks| {
+            checks.require_usable()?;
+            // Until process nodes ship, a process-only update would disable acceleration.
+            if active.as_ref().is_some_and(|c| c.can_accelerate())
+                && !checks.supports(Engine::Tun2Proxy)
+            {
+                return Err(invalid(
+                    "新副本仅通过进程引擎检测，当前仅开放路由节点，已保留原组件。",
+                ));
+            }
+            candidate.checked(checks)
+        });
+        drop(active);
+        let component = result.map_err(|error| {
+            if let Err(reason) = self.prune() {
+                tracing::warn!(%reason, "回收未启用组件失败");
+            }
+            retained(build, error)
+        })?;
         self.publish(Some(component))?;
         if let Err(error) = self.prune() {
             tracing::warn!(%error, "清理旧组件版本失败");
@@ -399,28 +527,6 @@ impl Components {
             build,
             changed: true,
         })
-    }
-
-    fn record_check(
-        &self,
-        path: &Path,
-        mut manifest: Manifest,
-        result: &io::Result<()>,
-    ) -> io::Result<()> {
-        installer::check_cancelled(&self.shutting_down)?;
-        let issue = result.as_ref().err().map(|error| match error.kind() {
-            io::ErrorKind::Unsupported => Compatibility::Unsupported,
-            _ => Compatibility::Failed,
-        });
-        if manifest.route_issue != issue {
-            manifest.route_issue = issue;
-            let stage = Scratch::new(&self.root.join("versions"), "stage")?;
-            let temp = stage.0.join("manifest.json");
-            write_file(&temp, &serde_json::to_vec_pretty(&manifest)?)?;
-            fs::rename(temp, path.join("manifest.json"))?;
-            File::open(path)?.sync_all()?;
-        }
-        Ok(())
     }
 
     pub fn install_local(&self, source: &Path) -> io::Result<UpdateResult> {
@@ -433,14 +539,17 @@ impl Components {
             Err(error) if error.kind() == io::ErrorKind::NotFound => local_build(source)?,
             Err(error) => return Err(error),
         };
-        verify_claimed_build(build, &hash_file(&source.join("tun2proxy.dll"))?)?;
+        verify_source_build(source, build)?;
         self.with_update_lock(|| {
-            let work = self.work_dir()?;
+            // CLI imports do not run the web service's startup task.
+            if self.active_version().ok().flatten().is_some() {
+                let _ = self.recheck_active();
+            }
             self.install(
                 build,
                 UpdateMode::Check,
                 |target| copy_components(source, target),
-                |path| validate_route(path, &work, build, &self.shutting_down),
+                |path| self.validate(path, build),
             )
         })
     }
@@ -451,6 +560,7 @@ impl Components {
     }
 
     pub async fn wait_for_update(&self) {
+        self.wait_initialized().await;
         let running = lock(&self.update)
             .running
             .as_ref()
@@ -475,7 +585,7 @@ impl Components {
                 |path| {
                     stage(UpdateStage::Validate);
                     installer::check_cancelled(&self.shutting_down)?;
-                    validate_route(path, &work, release.build, &self.shutting_down)
+                    self.validate(path, release.build)
                 },
             )
         })
@@ -529,6 +639,7 @@ impl Components {
                 state.running = Some((mode, receiver.clone()));
                 state.stage = Some(UpdateStage::Check);
                 let update = self.update.clone();
+                let runtime = self.runtime.clone();
                 tokio::spawn(async move {
                     let result = tokio::task::spawn_blocking(work)
                         .await
@@ -539,6 +650,10 @@ impl Components {
                     state.revision += 1;
                     state.running = None;
                     state.stage = None;
+                    state.validation_step = None;
+                    if let Some(runtime) = runtime {
+                        runtime.journal.notify();
+                    }
                 });
                 receiver
             }
@@ -557,6 +672,8 @@ impl Components {
 
 #[derive(Serialize)]
 struct Status {
+    engines: Option<EngineChecks>,
+    validation_step: Option<u8>,
     revision: String,
     active_id: Option<String>,
     task: &'static str,
@@ -565,6 +682,7 @@ struct Status {
     managed: bool,
     updating: bool,
     catalog_ready: bool,
+    acceleration_ready: bool,
     update_stage: Option<&'static str>,
     update_step: Option<u8>,
 }
@@ -591,7 +709,14 @@ pub fn routes(
 async fn status(
     State((components, _, writable)): State<(Components, Journal, bool)>,
 ) -> Json<Status> {
-    let current = components.current();
+    let current = components.snapshot();
+    let acceleration_ready = current
+        .as_ref()
+        .is_ok_and(|c| c.as_ref().is_some_and(|c| c.can_accelerate()));
+    let engines = current
+        .as_ref()
+        .ok()
+        .and_then(|c| c.as_ref()?.engines.clone());
     let active_id = current
         .as_ref()
         .ok()
@@ -599,12 +724,18 @@ async fn status(
         .and_then(|v| v.directory.file_name())
         .map(|v| v.to_string_lossy().into_owned());
     let (build, error, catalog_ready) = match current {
-        Ok(Some(component)) => (Some(component.build), None, component.catalog.is_some()),
+        Ok(Some(component)) => match engines.as_ref().map(EngineChecks::require_usable) {
+            Some(Err(error)) => (None, Some(error.to_string()), false),
+            _ => (Some(component.build), None, component.catalog.is_some()),
+        },
         Ok(None) => (None, None, false),
         Err(error) => (None, Some(error.to_string()), false),
     };
     let update = lock(&components.update);
     Json(Status {
+        engines,
+        acceleration_ready,
+        validation_step: update.validation_step,
         revision: format!(
             "{}:{}",
             active_id.as_deref().unwrap_or_default(),
@@ -690,8 +821,11 @@ fn version_build(name: &str) -> Option<i32> {
 }
 
 fn local_build(path: &Path) -> io::Result<i32> {
-    let hash = hash_file(&path.join("tun2proxy.dll"))?;
-    let known = wine::engine_build(Engine::Tun2Proxy, &hash);
+    let known = if path.join("tun2proxy.dll").is_file() {
+        wine::route_build(&hash_file(&path.join("tun2proxy.dll"))?)
+    } else {
+        None
+    };
     if let Some(build) = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -707,8 +841,16 @@ fn local_build(path: &Path) -> io::Result<i32> {
     known.ok_or_else(|| invalid("无法确定手动组件的构建号，请提供组件清单或 UU_ENGINE_BUILD"))
 }
 
+fn verify_source_build(path: &Path, build: i32) -> io::Result<()> {
+    let dll = path.join("tun2proxy.dll");
+    if dll.is_file() {
+        verify_claimed_build(build, &hash_file(&dll)?)?;
+    }
+    Ok(())
+}
+
 fn verify_claimed_build(build: i32, hash: &str) -> io::Result<()> {
-    if let Some(actual) = wine::engine_build(Engine::Tun2Proxy, hash)
+    if let Some(actual) = wine::route_build(hash)
         && actual != build
     {
         return Err(invalid(&format!(
@@ -730,37 +872,27 @@ fn pin_directory(path: &Path) -> io::Result<Arc<File>> {
     Ok(Arc::new(lease))
 }
 
-fn read_candidate(path: PathBuf, build: i32) -> io::Result<(Arc<Component>, Manifest)> {
+fn read_candidate(path: PathBuf, build: i32) -> io::Result<Component> {
     let lease = pin_directory(&path)?;
     let manifest = check_manifest(&path, build)?;
     // The official installer already matched the downloaded build directory.
     // Identical route DLLs may be shipped in different client builds.
     let catalog = catalog::load(&path)
         .map_err(|error| io::Error::other(format!("官方游戏目录不可用（{error}）")))?;
-    Ok((
-        Arc::new(Component {
-            build,
-            stamps: manifest
-                .files
-                .keys()
-                .map(String::as_str)
-                .chain(["manifest.json"])
-                .map(|name| Stamp::read(&path, name))
-                .collect::<io::Result<_>>()?,
-            directory: path,
-            catalog: Some(catalog),
-            lease: Some(lease),
-        }),
-        manifest,
-    ))
-}
-
-fn load_managed(path: PathBuf, build: i32) -> io::Result<Arc<Component>> {
-    let (component, manifest) = read_candidate(path, build)?;
-    if manifest.route_issue.is_some() {
-        return Err(invalid("路由引擎尚未通过兼容性检测，请重新检测。"));
-    }
-    Ok(component)
+    Ok(Component {
+        engines: None,
+        build,
+        stamps: manifest
+            .files
+            .keys()
+            .map(String::as_str)
+            .chain(["manifest.json"])
+            .map(|name| Stamp::read(&path, name))
+            .collect::<io::Result<_>>()?,
+        directory: path,
+        catalog: Some(catalog),
+        lease: Some(lease),
+    })
 }
 
 fn open_component_directory(path: &Path) -> io::Result<File> {
@@ -790,7 +922,7 @@ fn copy_components(source: &Path, target: &Path) -> io::Result<()> {
     for name in X86_FILES {
         fs::copy(source.join(name), target.join(name))?;
     }
-    for name in ["cache.data", "local_proxy.dll"] {
+    for name in ["cache.data", "tun2proxy.dll", "local_proxy.dll"] {
         if source.join(name).is_file() {
             fs::copy(source.join(name), target.join(name))?;
         }
@@ -809,7 +941,7 @@ fn component_hashes(path: &Path) -> io::Result<BTreeMap<String, String>> {
     for &name in X86_FILES {
         hashes.insert(name.to_owned(), hash_file(&path.join(name))?);
     }
-    for name in ["cache.data", "local_proxy.dll"] {
+    for name in ["cache.data", "tun2proxy.dll", "local_proxy.dll"] {
         if path.join(name).is_file() {
             hashes.insert(name.into(), hash_file(&path.join(name))?);
         }
@@ -825,7 +957,6 @@ fn component_hashes(path: &Path) -> io::Result<BTreeMap<String, String>> {
 
 fn write_manifest(path: &Path, build: i32) -> io::Result<()> {
     let manifest = Manifest {
-        route_issue: None,
         installed_at_ns: storage::timestamp_ns(std::time::SystemTime::now()),
         build,
         architecture: "x86".into(),
@@ -855,46 +986,6 @@ fn sync_component(path: &Path) -> io::Result<()> {
         }
     }
     File::open(path)?.sync_all()
-}
-
-fn validate_route(
-    path: &Path,
-    parent: &Path,
-    build: i32,
-    cancelled: &AtomicBool,
-) -> io::Result<()> {
-    let engine = Engine::Tun2Proxy;
-    let image = fs::read(path.join(engine.dll()))?;
-    wine::inspect(engine, &image)
-        .map_err(|reason| io::Error::new(io::ErrorKind::Unsupported, reason))?;
-    installer::check_cancelled(cancelled)?;
-    let scratch = Scratch::new(parent, "probe")?;
-    let client = wine::Client::at(scratch.0.clone(), path.to_owned()).map_err(io::Error::other)?;
-    let report = client.component_probe(engine, cancelled);
-    client.stop_probe_server()?;
-    installer::check_cancelled(cancelled)?;
-    if !report.passed() {
-        return Err(io::Error::other(format!(
-            "路由引擎自检失败（{}）",
-            report.detail
-        )));
-    }
-    // Exercise startup, HTTP/UDP forwarding and stop without touching a live
-    // namespace, credentials or the user's running Wine prefix.
-    let mut command = crate::tun::bridge_command()?;
-    command
-        .env("UU_ENGINE_DIR", path)
-        .env("UU_ENGINE_BUILD", build.to_string())
-        .env("UU_CACHE_DIR", &scratch.0)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if !installer::run(&mut command, cancelled)?.success() {
-        return Err(io::Error::other(
-            "离线路由桥接自检失败，请检查 Wine、TUN 和网络命名空间。",
-        ));
-    }
-    Ok(())
 }
 
 fn hash_file(path: &Path) -> io::Result<String> {
@@ -1046,6 +1137,8 @@ mod tests {
 
     pub(super) fn new_store(root: &Path) -> Components {
         Components {
+            runtime: None,
+            fixture_check: Some(|_| EngineChecks::fixture(true, false)),
             root: root.to_owned(),
             override_dir: None,
             override_build: None,
@@ -1104,7 +1197,7 @@ mod tests {
                 build,
                 mode,
                 |directory| {
-                    for name in X86_FILES {
+                    for name in X86_FILES.iter().copied().chain(["tun2proxy.dll"]) {
                         write_file(
                             &directory.join(name),
                             format!("{name} fixture {build}").as_bytes(),
@@ -1112,13 +1205,7 @@ mod tests {
                     }
                     fixture_catalog(directory)
                 },
-                |_| {
-                    if good {
-                        Ok(())
-                    } else {
-                        Err(invalid("fixture engine failed to load"))
-                    }
-                },
+                |_| Ok(EngineChecks::fixture(good, false)),
             )
         })
     }
@@ -1310,7 +1397,7 @@ mod tests {
                     5263,
                     UpdateMode::Check,
                     |_| panic!("verified payload is already published"),
-                    |_| panic!("published payload already passed validation"),
+                    |_| Ok(EngineChecks::fixture(true, false)),
                 )
             })
             .unwrap();
@@ -1358,7 +1445,7 @@ mod tests {
                 5263,
                 UpdateMode::Check,
                 |directory| {
-                    for name in X86_FILES {
+                    for name in X86_FILES.iter().copied().chain(["tun2proxy.dll"]) {
                         write_file(&directory.join(name), b"fixture")?;
                     }
                     Ok(())

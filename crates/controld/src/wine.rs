@@ -1,6 +1,6 @@
 mod abi;
 pub(crate) mod capture;
-pub(crate) use abi::{engine_build, inspect};
+pub(crate) use abi::{inspect, route_build};
 
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
@@ -120,12 +120,10 @@ pub struct StartProbe {
 
 impl StartProbe {
     pub fn passed(&self, engine: Engine) -> bool {
-        // The offline fixture exercises each startup entry point with synthetic input.
-        let expected_start = match engine {
-            Engine::LocalProxy => -3,
-            Engine::Tun2Proxy => 30017,
-        };
-        self.start_result == expected_start && self.stop_result == -1
+        match engine {
+            Engine::LocalProxy => (1..65535).contains(&self.start_result) && self.stop_result == 0,
+            Engine::Tun2Proxy => self.start_result == 30017 && self.stop_result == -1,
+        }
     }
 }
 
@@ -323,22 +321,22 @@ impl Client {
         if engine == Engine::Tun2Proxy {
             capture::reset();
         }
-        self.probe(engine, None)
-    }
-
-    pub fn component_probe(&self, engine: Engine, cancelled: &AtomicBool) -> Probe {
-        self.probe(engine, Some(cancelled))
-    }
-
-    fn probe(&self, engine: Engine, cancelled: Option<&AtomicBool>) -> Probe {
-        self.load(engine, cancelled).unwrap_or_else(|error| Probe {
+        self.load(engine).unwrap_or_else(|error| Probe {
             detail: error,
             ..Probe::default()
         })
     }
 
-    pub fn probe_start(&self, engine: Engine) -> Result<StartProbe, String> {
-        let (output, _) = self.run_probe(engine, true, None)?;
+    pub fn check_start(
+        &self,
+        engine: Engine,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<StartProbe, String> {
+        let (output, _) = self.run_probe(engine, true, cancelled)?;
+        Self::start_result(engine, &output)
+    }
+
+    fn start_result(engine: Engine, output: &Output) -> Result<StartProbe, String> {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let result = |prefix| {
             stdout
@@ -346,6 +344,37 @@ impl Client {
                 .find_map(|line| line.strip_prefix(prefix))
                 .and_then(|value| value.trim_end().parse::<i32>().ok())
         };
+        if String::from_utf8_lossy(&output.stderr).contains("No space left on device") {
+            return Err("Wine 工作目录空间不足，请检查临时目录和缓存所在分区。".into());
+        }
+        match output.status.code() {
+            Some(124) => return Err("隔离引擎启动检查超时。".into()),
+            Some(125) => return Err("无法配置隔离回环网络或 ICMP 数据报权限。".into()),
+            _ => {}
+        }
+        if let Some(code) = result("load_error=") {
+            return Err(format!("Windows DLL 加载失败（错误码 {code}）。"));
+        }
+        if engine == Engine::LocalProxy {
+            match result("start_result=") {
+                Some(-9) => {
+                    return Err("进程引擎启动返回 -9，请检查隔离网络的 ICMP 数据报权限。".into());
+                }
+                Some(n) if !(1..65535).contains(&n) => {
+                    return Err(format!("进程引擎启动返回 {n}。"));
+                }
+                Some(_) if result("tcp_echo=") != Some(1) => {
+                    return Err("进程引擎 TCP 回环失败。".into());
+                }
+                Some(_) if result("udp_echo=") != Some(1) => {
+                    return Err("进程引擎 UDP 回环失败。".into());
+                }
+                Some(_) if result("stop_result=") != Some(0) => {
+                    return Err("进程引擎停止失败。".into());
+                }
+                _ => {}
+            }
+        }
         if output.status.success()
             && let (Some(start_result), Some(stop_result)) =
                 (result("start_result="), result("stop_result="))
@@ -354,9 +383,6 @@ impl Client {
                 start_result,
                 stop_result,
             });
-        }
-        if output.status.code() == Some(124) {
-            return Err("隔离引擎启动检查超时。".into());
         }
         Err(format!("隔离引擎启动检查未通过（{}）。", output.status))
     }
@@ -439,8 +465,7 @@ impl Client {
         start_fixture: bool,
         cancelled: Option<&AtomicBool>,
     ) -> Result<(Output, abi::Compatibility), String> {
-        let (_lock, loader, compatibility) =
-            self.prepare_compat(&self.root, engine, start_fixture)?;
+        let (_lock, loader, compatibility) = self.prepare_compat(&self.root, engine)?;
         let mut command = Command::new("timeout");
         command.args([
             "-k",
@@ -450,8 +475,28 @@ impl Client {
             "--user",
             "--map-current-user",
             "--net",
-            "--",
         ]);
+        if start_fixture && engine == Engine::LocalProxy {
+            // A CLI probe may have left a Wine server in a different netns.
+            self.stop_probe_server().map_err(|e| e.to_string())?;
+            // Set only the new netns's ping group. Drop namespace capabilities
+            // before Wine runs, even when the caller is a container root.
+            command.args([
+                "--keep-caps",
+                "--",
+                "sh",
+                "-ec",
+                r#"
+                ip link set lo up || exit 125
+                gid=$(id -g)
+                echo "$gid $gid" > /proc/sys/net/ipv4/ping_group_range || exit 125
+                exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all "$@"
+            "#,
+                "process-fixture",
+            ]);
+        } else {
+            command.arg("--");
+        }
         let settings = crate::config::get().map_err(|error| error.to_string())?;
         command.arg(&settings.wine);
         configure_environment(
@@ -461,7 +506,9 @@ impl Client {
         );
         configure_compat(&mut command, &self.root, &loader, engine);
         if start_fixture {
-            command.arg("start_fixture");
+            command
+                .arg("start_fixture")
+                .env("WINEDLLOVERRIDES", "mscoree,mshtml,winedbg=");
         }
         let output = match cancelled {
             Some(cancelled) => self.run_update_probe(&mut command, cancelled),
@@ -514,7 +561,7 @@ impl Client {
             .create(&directory)
             .map_err(|error| error.to_string())?;
         let engine = Engine::Tun2Proxy;
-        let (lock, loader, _) = self.prepare_compat(&directory, engine, true)?;
+        let (lock, loader, _) = self.prepare_compat(&directory, engine)?;
         fs::write(directory.join("uu-linux-hybrid-wintun.dll"), TUN_ADAPTER)
             .map_err(|error| error.to_string())?;
         // Wine can reconnect to an existing server across network namespaces.
@@ -576,7 +623,6 @@ impl Client {
         &self,
         directory: &Path,
         engine: Engine,
-        start: bool,
     ) -> Result<(File, PathBuf, abi::Compatibility), String> {
         let lock = fs::OpenOptions::new()
             .write(true)
@@ -592,12 +638,6 @@ impl Client {
         };
         let image = read(engine.dll())?;
         let compatibility = inspect(engine, &image)?;
-        if start && !compatibility.start_verified {
-            return Err(format!(
-                "{} 仅验证了冷态调用，启动 ABI 尚未验证。",
-                engine.dll(),
-            ));
-        }
         let write = |module: &str, data: &[u8]| {
             fs::write(directory.join(module), data)
                 .map_err(|error| format!("写入 {module} 失败（{error}）"))
@@ -611,8 +651,8 @@ impl Client {
         Ok((lock, loader, compatibility))
     }
 
-    fn load(&self, engine: Engine, cancelled: Option<&AtomicBool>) -> Result<Probe, String> {
-        let (output, compatibility) = self.run_probe(engine, false, cancelled)?;
+    fn load(&self, engine: Engine) -> Result<Probe, String> {
+        let (output, compatibility) = self.run_probe(engine, false, None)?;
         let result = String::from_utf8_lossy(&output.stdout);
         let has = |key: &str| result.lines().any(|line| line.trim_end() == key);
         let dll_loaded = has("loaded=1");
@@ -660,7 +700,7 @@ impl Client {
             detail,
         };
         if engine == Engine::Tun2Proxy && report.passed() {
-            let result = capture::detect(cancelled.unwrap_or(&AtomicBool::new(false)));
+            let result = capture::preflight();
             report.capture_failed = result.is_err();
             let message = result
                 .map(|mode| mode.description().to_owned())
@@ -760,6 +800,36 @@ fn configure_compat(command: &mut Command, directory: &Path, loader: &Path, engi
 mod tests {
     use super::*;
     use uu_linux_hybrid::control::RouteNodeSession;
+
+    #[test]
+    fn process_start_requires_the_reported_port_both_echoes_stop_and_clean_exit() {
+        use std::os::unix::process::ExitStatusExt;
+        let check = |text: &str, code| {
+            Client::start_result(
+                Engine::LocalProxy,
+                &Output {
+                    status: std::process::ExitStatus::from_raw(code),
+                    stdout: text.as_bytes().to_vec(),
+                    stderr: vec![],
+                },
+            )
+        };
+        let success = "start_result=1112\r\ntcp_echo=1\r\nudp_echo=1\r\nstop_result=0\r\n";
+        assert_eq!(check(success, 0).unwrap().start_result, 1112);
+        for field in [
+            "start_result=1112",
+            "tcp_echo=1",
+            "udp_echo=1",
+            "stop_result=0",
+        ] {
+            assert!(check(&success.replace(field, ""), 0).is_err());
+        }
+        for failure in ["start_result=-9", "start_result=0", "start_result=65536"] {
+            assert!(check(&success.replace("start_result=1112", failure), 0).is_err());
+        }
+        assert!(check(success, libc::SIGKILL).is_err());
+        assert!(check(success, 124 << 8).is_err());
+    }
 
     #[test]
     fn route_grant_serializes_session_in_loader_order() {

@@ -82,7 +82,14 @@ fn build_web(directory: &std::path::Path) {
 fn compile(directory: &std::path::Path, name: &str) {
     let source = format!("../../engine/{name}.c");
     println!("cargo:rerun-if-changed={source}");
-    let status = Command::new("i686-w64-mingw32-gcc")
+    let mut compiler = Command::new("i686-w64-mingw32-gcc");
+    if name == "compat" {
+        for file in ["compat.h", "route.c", "process.c"] {
+            println!("cargo:rerun-if-changed=../../engine/{file}");
+        }
+        compiler.args(["../../engine/route.c", "../../engine/process.c"]);
+    }
+    let status = compiler
         .args(["-Wall", "-Wextra", "-Werror", "-Os", "-municode", "-o"])
         .arg(directory.join(format!("{name}.exe")))
         .arg(source)

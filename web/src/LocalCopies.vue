@@ -5,7 +5,6 @@ import { api, message, number, type ComponentState, type LocalComponent, type Lo
 import { componentMutationReason, mutateComponents } from './state'
 
 const props = defineProps<{ status: ComponentState }>()
-const emit = defineEmits<{ 'recheck-available': [available: boolean] }>()
 const local = ref<LocalComponents>()
 const loading = ref(false)
 const localError = ref('')
@@ -17,17 +16,6 @@ const retentionOptions = [1, 2, 3, 5, 10, 0].map(value => ({
 }))
 const items = computed(() => [...(local.value?.items ?? [])].sort((a, b) =>
   b.installed_at - a.installed_at || b.build - a.build))
-const compatibilityLabels = {
-  compatible: '兼容', unsupported: '暂不兼容', failed: '检测失败', broken: '文件异常',
-}
-const compatibilityDetails = {
-  compatible: '', unsupported: '当前兼容层暂不支持此版本，请等待项目更新。',
-  failed: '本机环境检测未通过，请查看环境诊断后重试。', broken: '',
-}
-function canRecheck(item: LocalComponent) {
-  return item.compatibility === 'unsupported' || item.compatibility === 'failed'
-}
-watch(() => items.value.some(canRecheck), available => emit('recheck-available', available))
 const newestBuild = computed(() => Math.max(0, ...items.value.filter(item => item.valid).map(item => item.build)))
 const canMutate = computed(() => !loading.value && !componentMutationReason.value && !localError.value)
 const date = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
@@ -108,7 +96,7 @@ async function copyPath(item: LocalComponent) {
         </NPopconfirm>
       </div>
     </div>
-    <p class="muted">按安装时间从新到旧排列。同一构建多次安装各算一份。已启用的版本和最新待检测副本会保留。</p>
+    <p class="muted">按安装时间从新到旧排列。同一构建多次安装各算一份。已启用的版本和最新下载的副本会保留。</p>
     <p v-if="componentMutationReason" class="muted" role="status">{{ componentMutationReason }}</p>
     <p v-if="localError" class="notice error" role="alert">
       {{ localError }} <button class="text-button" @click="loadLocal">重试</button>
@@ -121,27 +109,22 @@ async function copyPath(item: LocalComponent) {
         <h3>
           构建 {{ item.build }}
           <span v-if="item.active" class="pill">已启用</span>
-          <span class="pill">{{ compatibilityLabels[item.compatibility] }}</span>
+          <span v-if="!item.valid" class="pill">文件异常</span>
         </h3>
         <div class="component-actions">
-          <NButton v-if="canRecheck(item)" size="small" :disabled="!canMutate"
-            @click="change(() => api(versionPath(item) + '/recheck', {}, { timeoutMs: 120_000 }), '兼容检测通过，可以启用此版本。')">
-            重新检测
-          </NButton>
           <NButton size="small" @click="copyPath(item)">{{ copied === item.id ? '已复制' : '复制路径' }}</NButton>
           <NPopconfirm v-if="!item.active && item.valid" positive-text="启用" negative-text="取消"
-            @positive-click="change(() => api(versionPath(item) + '/activate', {}), `已启用构建 ${item.build}。`)">
+            @positive-click="change(() => api(versionPath(item) + '/activate', {}, { timeoutMs: 300_000 }), `已启用构建 ${item.build}。`)">
             <template #trigger><NButton size="small" :disabled="!canMutate">启用</NButton></template>
             {{ item.build < newestBuild ? `构建 ${item.build} 是旧版本，可能无法连接官方服务。确认启用？` : `确认启用构建 ${item.build}？` }}
           </NPopconfirm>
           <NPopconfirm positive-text="删除" negative-text="取消"
-            @positive-click="change(() => api(versionPath(item), undefined, { method: 'DELETE' }), `已删除构建 ${item.build}。`)">
+            @positive-click="change(() => api(versionPath(item), undefined, { method: 'DELETE', timeoutMs: 480_000 }), `已删除构建 ${item.build}。`)">
             <template #trigger><NButton size="small" type="error" secondary :disabled="!canMutate">删除</NButton></template>
             {{ item.active ? '删除当前启用的版本后，将自动启用最近安装的可用副本。如果没有可用副本，需要重新下载。' : `确认删除构建 ${item.build}？` }}
           </NPopconfirm>
         </div>
       </div>
-      <p v-if="compatibilityDetails[item.compatibility]" class="muted">{{ compatibilityDetails[item.compatibility] }}</p>
       <p class="muted">安装时间 {{ date.format(item.installed_at * 1000) }}<span v-if="item.files.length"> · {{ (item.files.reduce((sum, file) => sum + file.size, 0) / 1048576).toFixed(1) }} MiB</span></p>
       <p class="version-path"><code>{{ item.path }}</code></p>
       <details v-if="item.files.length">

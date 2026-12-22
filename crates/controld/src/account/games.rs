@@ -152,6 +152,27 @@ struct CachedProfile {
     candidates: Vec<Candidate>,
 }
 
+impl CachedProfile {
+    fn new(sid: String, revision: u64, profile: Profile, route_available: bool) -> Self {
+        Self {
+            sid,
+            revision,
+            candidates: profile.selectable_nodes(route_available),
+            profile: Arc::new(profile),
+        }
+    }
+
+    fn select_candidate(&self, index: Option<usize>) -> Option<&Candidate> {
+        match index {
+            Some(index) => self
+                .candidates
+                .iter()
+                .find(|candidate| candidate.index == index),
+            None => self.candidates.first(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ProfileInput {
     sid: String,
@@ -268,7 +289,7 @@ async fn game_node(
         .game(&gid)
         .and_then(|game| game.profile.as_ref())
         .filter(|cached| query.sid == cached.sid && query.revision == cached.revision)
-        .filter(|cached| cached.profile.has_route_node(index))
+        .filter(|cached| cached.select_candidate(Some(index)).is_some())
         .and_then(|cached| cached.profile.nodes().get(index))
         .and_then(Value::as_object)
         .ok_or_else(|| {
@@ -344,16 +365,24 @@ async fn game_profile(
                 Outcome::Passed,
                 format!("{game} · {zone}（本地缓存）"),
             ));
+            let component = state.game_component()?;
+            state.games.configs[index].profile = None;
             let profile = state.query_control(&op, |control| control.profile(&gid, &input.sid))?;
-            let candidates = profile.ranked_routes();
+            state.ensure_current_component(&component)?;
             let summary = profile.summary();
+            state.games.next_revision += 1;
+            let cached = CachedProfile::new(
+                input.sid,
+                state.games.next_revision,
+                profile,
+                component.can_accelerate(),
+            );
             op.step(Step::new(
                 "应用官方配置",
                 Outcome::Passed,
                 format!(
-                    "{} 个候选节点 · 可用引擎 {} · 域名规则 {}",
-                    candidates.len(),
-                    summary.candidate_engines.join("、"),
+                    "{} 个可启动的路由节点 · 域名规则 {}",
+                    cached.candidates.len(),
                     if summary.domain_rules { "有" } else { "无" }
                 ),
             ));
@@ -364,13 +393,7 @@ async fn game_profile(
                     summary.domain_fields.join("、"),
                 ));
             }
-            state.games.next_revision += 1;
-            state.games.configs[index].profile = Some(CachedProfile {
-                sid: input.sid,
-                revision: state.games.next_revision,
-                profile: Arc::new(profile),
-                candidates,
-            });
+            state.games.configs[index].profile = Some(cached);
             Ok(Json(summary))
         })();
         op.finish_http(&result, |Json(summary)| {
@@ -416,23 +439,14 @@ async fn start_game(
             .and_then(|game| game.profile.as_ref())
             .filter(|profile| profile.sid == input.sid && profile.revision == input.revision)
             .ok_or_else(|| (StatusCode::CONFLICT, "节点配置已变更，请刷新节点。".into()))?;
-        let best = cached.candidates.first().ok_or_else(|| {
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "当前区服没有可启动的路由节点。".into(),
-            )
+        let candidate = cached.select_candidate(input.node_index).ok_or_else(|| {
+            let reason = match input.node_index {
+                Some(_) => "所选节点无法使用路由引擎。",
+                None => "当前区服没有可启动的路由节点。",
+            };
+            (StatusCode::UNPROCESSABLE_ENTITY, reason.into())
         })?;
-        let node_index = input.node_index.unwrap_or(best.index);
-        let candidate = cached
-            .candidates
-            .iter()
-            .find(|candidate| candidate.index == node_index)
-            .ok_or_else(|| {
-                (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "所选节点没有可用的路由模式授权。".into(),
-                )
-            })?;
+        let node_index = candidate.index;
         let node = candidate
             .name
             .clone()
@@ -465,7 +479,10 @@ async fn start_game(
                 .games
                 .game(&control_game)
                 .and_then(|game| game.profile.as_ref())
-                .filter(|cached| cached.revision == revision)
+                .filter(|cached| {
+                    cached.revision == revision
+                        && cached.select_candidate(Some(node_index)).is_some()
+                })
                 .map(|cached| cached.profile.clone())
                 .ok_or_else(|| (StatusCode::CONFLICT, "节点配置已变更，请刷新节点。".into()))?;
             let component = state.game_component()?;

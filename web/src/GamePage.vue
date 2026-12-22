@@ -36,7 +36,7 @@ const phase = computed(() => {
   return { step: 3, label: activity.value.host_connected ? '已加速' : '隔离会话已就绪' }
 })
 const canStart = computed(() => nodes.value?.can_auto_select && canStartAcceleration.value && !loading.value)
-const isAuthenticated = canQueryNodes
+const isAuthenticated = computed(() => account.value?.authenticated === true)
 let disposed = false
 let detailRequest = 0
 const catalogId = (() => {
@@ -49,7 +49,7 @@ onMounted(async () => {
 })
 onUnmounted(() => { disposed = true; detailRequest++ })
 
-watch([game, isAuthenticated], ([selected, loggedIn], [, previous]) => {
+watch([game, canQueryNodes], ([selected, loggedIn], [, previous]) => {
   if (selected && loggedIn && !nodes.value) void reload()
   if (previous && !loggedIn) {
     nodes.value = undefined
@@ -59,14 +59,14 @@ watch([game, isAuthenticated], ([selected, loggedIn], [, previous]) => {
   }
 })
 async function reload(selected?: string, manual = false) {
-  if (!game.value || !isAuthenticated.value || loading.value) return
+  if (!game.value || !canQueryNodes.value || loading.value) return
   loading.value = true
   nodes.value = undefined
   error.value = ''
   feedback.value = ''
   try {
     await gameQuery(async () => {
-      if (disposed || !isAuthenticated.value) return
+      if (disposed || !canQueryNodes.value) return
       if (!zones.value.length) {
         const cached = await api<Zone[] | null>(flight(catalogId, 'zones'))
         if (disposed) return
@@ -90,7 +90,7 @@ async function reload(selected?: string, manual = false) {
 }
 async function loadPage(page: number, sid: string) {
   const result = await api<NodePage>(flight(catalogId, `nodes?${new URLSearchParams({ sid, page: String(page) })}`))
-  if (!disposed && isAuthenticated.value && zone.value === sid) nodes.value = result
+  if (!disposed && canQueryNodes.value && zone.value === sid) nodes.value = result
 }
 async function paginate(page: number) {
   if (loading.value || !zone.value) return
@@ -102,7 +102,7 @@ async function paginate(page: number) {
 }
 async function start(node?: Node) {
   const selected = nodes.value
-  if (!canStart.value || !selected?.sid || selected.revision == null || (node && node.mode !== 'tun2proxy')) return
+  if (!canStart.value || !selected?.sid || selected.revision == null) return
   closeDetail()
   pendingGame.value = props.id
   feedback.value = ''
@@ -162,11 +162,11 @@ function loadLabel(node: Node) {
       <section class="panel game-actions">
         <h2>加速设置</h2>
         <template v-if="isAuthenticated">
-          <label for="zone-select">区服</label>
-          <NSelect id="zone-select" :value="zone || null" :options="zones" :loading="loading" :disabled="loading || Boolean(pendingGame)" placeholder="等待区服列表" @update:value="value => reload(value)" />
+          <label v-if="canQueryNodes" for="zone-select">区服</label>
+          <NSelect v-if="canQueryNodes" id="zone-select" :value="zone || null" :options="zones" :loading="loading" :disabled="loading || Boolean(pendingGame)" placeholder="等待区服列表" @update:value="value => reload(value)" />
           <NButton v-if="activeHere" type="error" secondary :disabled="!canStopAcceleration" @click="stop">{{ !canStopAcceleration ? '停止中' : '停止加速' }}</NButton>
           <NButton v-else type="primary" :loading="starting" :disabled="!canStart" @click="start()"><template #icon><Zap :size="16" /></template>自动加速</NButton>
-          <NButton :disabled="loading || Boolean(pendingGame)" @click="reload(undefined, true)"><template #icon><RefreshCw :size="16" /></template>刷新节点</NButton>
+          <NButton v-if="canQueryNodes" :disabled="loading || Boolean(pendingGame)" @click="reload(undefined, true)"><template #icon><RefreshCw :size="16" /></template>刷新节点</NButton>
           <div v-if="phase" class="acceleration-progress" role="status">
             <div class="progress-heading"><strong>{{ phase.step }}/3</strong> {{ phase.label }}</div>
             <div class="progress-segments" aria-hidden="true"><span v-for="step in 3" :key="step" :class="{ filled: step <= phase.step }"></span></div>
@@ -186,7 +186,8 @@ function loadLabel(node: Node) {
         <p v-if="error" class="notice error" role="alert">{{ error }}</p>
         <p v-else-if="loading && !nodes" class="empty" role="status">正在查询区服与节点…</p>
         <p v-else-if="!isAuthenticated" class="empty">登录后可查看区服和节点延迟。</p>
-        <p v-else-if="nodes && !nodes.can_auto_select" class="notice">当前区服没有可启动的路由节点。</p>
+        <p v-else-if="!canQueryNodes" class="notice">当前组件没有可用于加速的引擎。<a href="#components">查看组件兼容性</a></p>
+        <p v-else-if="nodes && !nodes.nodes.length" class="notice">当前区服暂无可用路由节点，可以试试其他区服。</p>
         <div v-if="nodes?.nodes.length" class="node-list">
           <div class="node-row node-labels" aria-hidden="true"><span>节点</span><span>延迟</span><span>模式</span><span>负载</span><span></span></div>
           <button v-for="node in nodes.nodes" :key="node.index" type="button" class="node-row" @click="copied = false; openNode(node)">
@@ -200,7 +201,7 @@ function loadLabel(node: Node) {
     </div>
     <NModal :show="Boolean(detail)" preset="card" class="node-modal" :title="detail?.name || '节点详情'" @update:show="!$event && closeDetail()">
       <pre class="node-json">{{ detailText }}</pre>
-      <div class="actions"><NButton :disabled="!canCopy" @click="copyFields">{{ copied ? '已复制' : '复制 JSON' }}</NButton><NButton v-if="detail?.mode === 'tun2proxy'" type="primary" :disabled="!canStart" @click="start(detail)">使用此节点</NButton></div>
+      <div class="actions"><NButton :disabled="!canCopy" @click="copyFields">{{ copied ? '已复制' : '复制 JSON' }}</NButton><NButton v-if="detail" type="primary" :disabled="!canStart" @click="start(detail)">使用此节点</NButton></div>
     </NModal>
   </template>
 </template>

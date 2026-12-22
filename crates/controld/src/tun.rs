@@ -119,8 +119,18 @@ pub fn diagnose(check: OfflineCheck) -> Result<(), String> {
     if output.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let reason = if output.status.code() == Some(124) {
+    Err(offline_error(check, output.status, &output.stderr))
+}
+
+pub(crate) fn offline_error(
+    check: OfflineCheck,
+    status: std::process::ExitStatus,
+    stderr: &[u8],
+) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    let reason = if stderr.contains("No space left on device") || stderr.contains("StorageFull") {
+        "Wine 工作目录空间不足，请检查临时目录和缓存所在分区"
+    } else if status.code() == Some(124) {
         "等待网络样本收发超时"
     } else if stderr.contains("unshare:") {
         "无法创建用户或网络命名空间，请检查系统的非特权命名空间设置"
@@ -131,7 +141,7 @@ pub fn diagnose(check: OfflineCheck) -> Result<(), String> {
     } else {
         "隔离 TUN 样本收发未通过"
     };
-    Err(format!("{reason}（{}）。", output.status))
+    format!("{reason}（{status}）。")
 }
 
 fn isolated_command(fixture: &str, limit: &str) -> io::Result<Command> {

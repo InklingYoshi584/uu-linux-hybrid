@@ -13,32 +13,32 @@ export const stopping = ref(false)
 export const updating = ref(false)
 export const pendingGame = ref('')
 const changingComponents = ref(false)
-export const componentBusy = computed(() => updating.value || components.value?.updating ||
+export const componentBusy = computed(() => changingComponents.value || updating.value || components.value?.updating ||
   Boolean(components.value?.task && components.value.task !== 'idle'))
 const taskLabels = {
-  idle: '', checking: '检查官方版本', downloading: '下载官方安装包', installing: '安装官方组件',
+  idle: '', initializing: '正在恢复已启用组件', rechecking: '正在重新检测引擎', checking: '检查官方版本', downloading: '下载官方安装包', installing: '安装官方组件',
   validating: '校验官方组件', switching: '正在切换启用版本', cleaning: '正在清理本地版本',
 }
 export const componentTaskLabel = computed(() => components.value?.update_stage ||
-  taskLabels[components.value?.task ?? 'idle'] || '检查官方版本')
+  taskLabels[components.value?.task ?? 'idle'] || (changingComponents.value ? '正在处理组件' : '检查官方版本'))
 export const sessionBusy = computed(() => Boolean(activity.value || pendingGame.value || stopping.value))
 export const canUpdateComponents = computed(() => Boolean(servicePhase.value === 'online' && components.value?.managed &&
-  !componentBusy.value && !changingComponents.value && !service.value?.stopping))
+  !componentBusy.value && !service.value?.stopping))
 export const canLogIn = computed(() => installed.value && Boolean(service.value?.account_enabled && !service.value.stopping &&
   !account.value?.restoring))
 export const canRestoreAccount = computed(() => installed.value && Boolean(account.value?.can_retry_restore &&
   !account.value.restoring && !service.value?.stopping))
-export const canQueryNodes = computed(() => installed.value && account.value?.authenticated === true)
+export const canQueryNodes = computed(() => installed.value && account.value?.authenticated === true && components.value?.acceleration_ready === true)
 export const canStartAcceleration = computed(() => canQueryNodes.value && !changingComponents.value &&
   servicePhase.value === 'online' && !stateErrors.value['加速'] && !stateErrors.value['组件'] &&
-  components.value?.task !== 'switching' && components.value?.task !== 'cleaning' &&
+  !['initializing', 'switching', 'cleaning', 'rechecking'].includes(components.value?.task ?? '') &&
   !pendingGame.value && !stopping.value && !activity.value?.stopping && !service.value?.stopping)
 export const componentMutationReason = computed(() => {
   if (servicePhase.value !== 'online' || stateErrors.value['组件']) return '正在等待控制服务确认组件状态。'
   if (sessionBusy.value) return '加速会话结束后才能管理本地版本。'
   if (!components.value?.managed) return '当前服务以只读方式管理组件。'
   if (service.value?.stopping) return '控制服务正在停止。'
-  if (changingComponents.value || componentBusy.value) return '组件操作正在进行。'
+  if (componentBusy.value) return '组件操作正在进行。'
   if (activity.value === undefined || stateErrors.value['加速']) return '无法确认当前加速状态。'
   return ''
 })

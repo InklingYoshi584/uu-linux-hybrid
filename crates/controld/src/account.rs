@@ -91,9 +91,26 @@ impl LoginState {
             .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error.to_string()))
     }
 
-    fn refresh_component(&mut self) -> Result<(), HttpError> {
-        let selected = self.selected_component()?;
-        self.use_component(selected);
+    fn refresh_component(&mut self) -> Result<Arc<Component>, HttpError> {
+        match self.selected_component() {
+            Ok(selected) => {
+                self.use_component(Arc::clone(&selected));
+                Ok(selected)
+            }
+            Err(error) => {
+                self.games.set_catalog(None);
+                self.control = None;
+                self.component = Default::default();
+                Err(error)
+            }
+        }
+    }
+
+    fn ensure_current_component(&mut self, expected: &Arc<Component>) -> Result<(), HttpError> {
+        let selected = self.refresh_component()?;
+        if !Arc::ptr_eq(&selected, expected) {
+            return Err((StatusCode::CONFLICT, "组件已切换，请刷新游戏配置。".into()));
+        }
         Ok(())
     }
 
@@ -240,24 +257,24 @@ pub fn routes(
 ) -> Router {
     let store = Store::for_user();
     let has_saved_account = store.as_ref().is_some_and(Store::exists);
-    let has_components = components
-        .current()
-        .is_ok_and(|selected| selected.is_some());
     let shared = Arc::new(Mutex::new(LoginState {
         store,
-        components: Some(components),
-        can_retry_restore: has_saved_account && !has_components,
+        components: Some(components.clone()),
+        restoring: has_saved_account,
         ..LoginState::default()
     }));
-    if has_saved_account && has_components {
-        let _ = start_restore(&shared, &journal, "服务");
+    if has_saved_account {
+        let account = shared.clone();
+        let journal = journal.clone();
+        tokio::spawn(async move {
+            components.wait_initialized().await;
+            tokio::task::spawn_blocking(move || {
+                let _ = start_restore(&account, &journal, true);
+            });
+        });
     } else {
         let op = journal.begin("服务", "账号", "检查保存的会话");
-        let reason = if has_saved_account {
-            "请安装官方组件后恢复登录。"
-        } else {
-            "本机没有已保存的账号会话。"
-        };
+        let reason = "本机没有已保存的账号会话。";
         session_check(&op, Instant::now(), Outcome::Skipped, reason);
         op.finish(Outcome::Skipped, reason);
     }
@@ -373,15 +390,22 @@ fn restore_account(
     }
 }
 
-fn start_restore(
-    shared: &Shared,
-    journal: &Journal,
-    source: &'static str,
-) -> Result<(), HttpError> {
+fn start_restore(shared: &Shared, journal: &Journal, startup: bool) -> Result<(), HttpError> {
+    let source = if startup { "服务" } else { "网页" };
     let op = journal.begin(source, "账号", "恢复登录会话");
     let started = Instant::now();
     let prepare = || {
-        let mut state = lock(shared)?;
+        let mut state = if startup {
+            shared
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "登录状态不可用。".into()))?
+        } else {
+            lock(shared)?
+        };
+        if startup {
+            state.restoring = false;
+            state.can_retry_restore = state.store.as_ref().is_some_and(Store::exists);
+        }
         if state.restoring || state.account.is_some() || state.sms.active() {
             return Err((StatusCode::CONFLICT, "已有登录会话或操作正在进行。".into()));
         }
@@ -399,7 +423,13 @@ fn start_restore(
     let (store, component) = match prepare() {
         Ok(prepared) => prepared,
         Err(error) => {
-            op.finish(Outcome::Failed, &error.1);
+            if startup && error.0 == StatusCode::SERVICE_UNAVAILABLE {
+                let reason = "请安装官方组件后恢复登录。";
+                session_check(&op, started, Outcome::Skipped, reason);
+                op.finish(Outcome::Skipped, reason);
+            } else {
+                op.finish(Outcome::Failed, &error.1);
+            }
             return Err(error);
         }
     };
@@ -452,7 +482,7 @@ async fn restore(
     State(shared): State<Shared>,
     Extension(journal): Extension<Journal>,
 ) -> Result<StatusCode, HttpError> {
-    start_restore(&shared, &journal, "网页")?;
+    start_restore(&shared, &journal, false)?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -516,6 +546,33 @@ async fn logout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_restore_reserves_the_session_during_component_initialization() {
+        let shared = Arc::new(Mutex::new(LoginState {
+            restoring: true,
+            ..Default::default()
+        }));
+        let journal = Journal::default();
+
+        assert!(matches!(
+            start_restore(&shared, &journal, false),
+            Err((StatusCode::CONFLICT, _))
+        ));
+        let result = logout(
+            State(shared.clone()),
+            Extension(journal.clone()),
+            Extension(Default::default()),
+        )
+        .await;
+        assert!(matches!(result, Err((StatusCode::CONFLICT, _))));
+
+        assert!(matches!(
+            start_restore(&shared, &journal, true),
+            Err((StatusCode::NOT_FOUND, _))
+        ));
+        assert!(!shared.lock().unwrap().restoring);
+    }
 
     #[tokio::test]
     async fn memory_session_clears_restore_notice_and_logs_out() {

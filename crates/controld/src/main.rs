@@ -58,7 +58,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let startup = journal.begin("服务", "启动与配置", "启动控制端");
     let settings = config::get()?;
     let access = web::Access::new(settings.lan_test, settings.web_password_file.as_deref())?;
-    let components = components::Components::configured()?;
+    let mut components = components::Components::configured()?;
     let address = settings.listen;
     let local_access = !settings.lan_test;
     let listener = match tokio::net::TcpListener::bind(address).await {
@@ -72,41 +72,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     startup.step(Step::new("网页监听", Outcome::Passed, address.to_string()));
-    let component = components.current();
-    let catalog_result = diagnostics::catalog_check(&component);
-    let component = match component {
-        Ok(component) => component,
-        Err(error) => {
-            startup.step(Step::new(
-                "官方组件配置",
-                Outcome::Failed,
-                error.to_string(),
-            ));
-            None
-        }
-    };
-    startup.step(Step::new(
-        "官方组件配置",
-        if component.is_some() {
-            Outcome::Passed
-        } else {
-            Outcome::Skipped
-        },
-        component.as_ref().map_or_else(
-            || "请下载官方组件".into(),
-            |item| format!("构建 {}", item.build),
-        ),
-    ));
     let environment_ready = diagnostics::environment(&startup);
-    drop(component);
+    components.initialize(journal.clone());
     startup.check(
         "host_authorization",
         Instant::now(),
         diagnostics::host_authorization(),
         vec![],
     );
-    let catalog_valid = catalog_result.outcome != Outcome::Failed;
-    startup.check("catalog", Instant::now(), catalog_result, vec![]);
     let catalog = catalog::routes(components.clone(), journal.clone(), settings, local_access);
     let run = engine_run::EngineRun::default();
     let account = if local_access {
@@ -159,7 +132,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         app
     };
-    if environment_ready && catalog_valid {
+    if environment_ready {
         startup.finish(Outcome::Passed, "控制端已就绪。");
     } else {
         startup.finish(Outcome::Failed, "网页已就绪，部分本机配置检查未通过。");

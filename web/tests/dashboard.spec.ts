@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import type { AccountState, Activity, LocalComponent, Routing } from '../src/api'
+import type { AccountState, Activity, ComponentState, LocalComponent, Routing } from '../src/api'
 
 const game = { id: 'steam', name: 'Steam 商店', subtitle: 'Steam 社区与商店', platform: 'client', free: true }
 const session: Activity = { steam_id: null, routing: null, id: 5, gid: 'steam', game: game.name, node: '华东 · 上海', ready: true, host_connected: true, stopping: false, component_build: 5263 }
@@ -7,7 +7,7 @@ const waiting: Routing = { state: 'waiting', source: null, groups: 0, revision: 
 const steamBound: Routing = { state: 'bound', source: 'steam', groups: 1, revision: 2 }
 const signedOut = { authenticated: false, persisted: false, restoring: false, can_retry_restore: false, account_label: null, membership: null, notice: null }
 const localVersion = (build: number, active: boolean): LocalComponent => ({
-  id: `fixture-${build}`, build, active, valid: true, compatibility: 'compatible',
+  id: `fixture-${build}`, build, active, valid: true,
   installed_at: 1_750_000_000,
   path: `/fixture/versions/${build}`,
   files: [
@@ -21,6 +21,10 @@ type Fixture = {
   account: AccountState
   active: typeof session | null
   items?: LocalComponent[]
+  initializing?: boolean
+  processOnly?: boolean
+  emptyNodes?: boolean
+  nodeMode?: string
 }
 async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates = 0) {
   const state: Fixture = { build: 5263, account: { ...signedOut }, active: null, ...setup }
@@ -32,6 +36,14 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
   let retention = 2
   let items = state.items ?? (state.build ? [localVersion(state.build - 1, false), localVersion(state.build, true)] : [])
   let updateStep = 2
+  const defaultEngines: NonNullable<ComponentState['engines']> = {
+    route: { status: 'compatible', detail: '路由离线检查通过。' },
+    process: { status: 'unsupported', detail: '进程引擎接口暂未支持。' },
+  }
+  let engines: NonNullable<ComponentState['engines']> = state.processOnly ? {
+    route: { status: 'failed', detail: '隔离路由检测失败。' },
+    process: { status: 'compatible', detail: '回环通过。' },
+  } : defaultEngines
   const stages = [
     { task: 'checking', label: '检查官方版本' },
     { task: 'downloading', label: '下载官方安装包' },
@@ -53,12 +65,12 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
       expect(item).toBeDefined()
       if (post && path.endsWith('/recheck')) {
         expect(route.request().postDataJSON()).toEqual({})
-        if (item!.compatibility === 'unsupported') {
-          return route.fulfill({ status: 422, body: '当前兼容层暂不支持此版本，请等待项目更新。' })
-        }
-        items = items.map(item => item.id === id ? { ...item, compatibility: 'compatible', valid: true } : item)
+        expect(item?.active).toBe(true)
+        engines = { route: { status: 'compatible', detail: '路由离线检查通过。' },
+          process: { status: 'failed', detail: '进程引擎冷态加载失败。' } }
       } else if (post) {
         state.build = item!.build
+        engines = defaultEngines
         items = items.map(item => ({ ...item, active: item.id === id }))
       } else {
         items = items.filter(item => item.id !== id)
@@ -104,13 +116,16 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
           return route.fulfill({ json: { build: state.build, changed: true } })
         }
         return route.fulfill({ json: {
-          build: state.build,
-          catalog_ready: Boolean(state.build),
+          build: state.initializing ? null : state.build,
+          acceleration_ready: !state.initializing && Boolean(state.build) && engines.route.status === 'compatible',
+          catalog_ready: !state.initializing && Boolean(state.build),
           error: null,
           managed: true,
           revision: String(revision),
-          active_id: items.find(item => item.active)?.id ?? null,
-          task: inUpdate ? stages[updateStep - 1].task : 'idle',
+          active_id: state.initializing ? null : (items.find(item => item.active)?.id ?? null),
+          task: state.initializing ? 'initializing' : inUpdate ? stages[updateStep - 1].task : 'idle',
+          engines: state.initializing || !state.build ? null : engines,
+          validation_step: state.initializing ? 2 : inUpdate && updateStep === 4 ? 3 : null,
           updating: inUpdate,
           update_stage: inUpdate ? stages[updateStep - 1].label : null,
           update_step: inUpdate ? updateStep : null,
@@ -141,8 +156,8 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
         zone = route.request().postDataJSON().sid
         return route.fulfill({ status: 204 })
       case 'games/steam/nodes': return route.fulfill({ json: {
-        nodes: [{ index: 15, name: '华东 · 上海', location: '上海', mode: 'tun2proxy', rtt: 24, total: 100, online: 19 }],
-        sid: zone, revision: 16, can_auto_select: true, total: 1, page: 1, pages: 1,
+        nodes: state.emptyNodes ? [] : [{ index: 15, name: '华东 · 上海', location: '上海', mode: state.nodeMode ?? 'tun2proxy', rtt: 24, total: 100, online: 19 }],
+        sid: zone, revision: 16, can_auto_select: !state.emptyNodes, total: state.emptyNodes ? 0 : 1, page: 1, pages: 1,
       } })
       case 'games/steam/nodes/15': return route.fulfill({ json: { type: 'tun2proxy', location: '上海' } })
       case 'games/steam/start':
@@ -163,7 +178,7 @@ async function fixture(page: Page, setup: Partial<Fixture> = {}, failedUpdates =
 }
 
 test('空卷安装后可以浏览游戏并在详情完成登录', async ({ page }) => {
-  const backend = await fixture(page, { build: null })
+  const backend = await fixture(page, { build: null, nodeMode: 'route' })
   await page.goto('/')
   await expect(page.getByRole('heading', { name: '准备客户端' })).toBeVisible()
   await expect(page.getByRole('button', { name: '登录', exact: true })).toBeDisabled()
@@ -371,7 +386,7 @@ test('离线自检使用独立超时，页面显示后台任务仍在运行', as
     return route.fulfill({ status: 504, body: '仍在执行' })
   })
   await page.goto('/#debug')
-  await expect(page.getByText(/进程引擎|LocalProxy/)).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /进程引擎|LocalProxy/ })).toHaveCount(0)
   const probe = page.getByRole('button', { name: '运行离线自检' })
   await probe.click()
   await expect(page.getByRole('alert')).toContainText('仍在执行')
@@ -428,10 +443,8 @@ test('手机管理本地版本，另一窗口刷新组件清单', async ({ page,
   const rows = page.getByRole('region', { name: '本地版本' }).getByRole('article')
   for (const tab of [page, other]) {
     const tags = tab.locator('.local-version').first().locator('h3 .pill')
-    await expect(tags).toHaveText(['已启用', '兼容'])
-    const [active, compatible] = await tags.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect()))
-    expect(compatible.top).toBeCloseTo(active.top, 0)
-    expect(compatible.left - active.right).toBeLessThanOrEqual(10)
+    await expect(tags).toHaveText(['已启用'])
+    await expect(tab.getByRole('region', { name: '已启用组件的引擎兼容性' })).toContainText('暂不兼容')
   }
   const latest = rows.first()
   await expect(latest.getByRole('heading', { name: '构建 5263 已启用' })).toBeVisible()
@@ -485,52 +498,54 @@ test('手机管理本地版本，另一窗口刷新组件清单', async ({ page,
   ])
 })
 
-test('retained versions explain compatibility and can be rechecked before activation', async ({ page }) => {
+test('仅为启用副本展示两种引擎结果并重新检测', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   const backend = await fixture(page, {
     build: null,
-    items: [
-      { ...localVersion(5264, false), valid: false, compatibility: 'unsupported' },
-      { ...localVersion(5263, false), valid: false, compatibility: 'failed' },
-      { ...localVersion(5262, false), valid: false, compatibility: 'broken' },
-    ],
+    items: [localVersion(5264, false), { ...localVersion(5262, false), valid: false }],
   })
-  await page.route('**/api/components/repair', route =>
-    route.fulfill({ status: 422, body: '已保留下载的本地版本，当前兼容层暂不支持此版本。' }))
   await page.goto('/#components')
-  const version = (build: number) => page.getByRole('article').filter({
-    has: page.getByRole('heading', { name: new RegExp(`^构建 ${build}( |$)`) }),
-  })
-  const unsupported = version(5264)
-  const failed = version(5263)
-  const broken = version(5262)
-  const enable = { name: '启用', exact: true }
-
-  const repair = page.getByRole('button', { name: '重新下载并修复' })
-  await repair.click()
-  await page.getByRole('button', { name: '重新下载', exact: true }).click()
-  await expect(page.getByText('已保留下载的本地版本，当前兼容层暂不支持此版本。')).toBeVisible()
-  await expect(unsupported.getByText('暂不兼容', { exact: true })).toBeVisible()
-  await expect(unsupported.getByText('当前兼容层暂不支持此版本，请等待项目更新。')).toBeVisible()
-  await expect(failed.getByText('检测失败', { exact: true })).toBeVisible()
-  await expect(broken.getByText('文件异常', { exact: true })).toBeVisible()
-  await expect(broken.getByRole('button', { name: '重新检测' })).toHaveCount(0)
-  await expect(page.getByRole('button', enable)).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '重新检测' })).toHaveCount(0)
+  await expect(page.getByText('文件异常')).toBeVisible()
+  const activate = page.getByRole('button', { name: '启用', exact: true })
+  await activate.click()
+  await activate.last().click()
+  const engines = page.getByRole('region', { name: '已启用组件的引擎兼容性' })
+  await expect(engines).toContainText(/路由引擎\s*兼容/)
+  await expect(engines).toContainText(/进程引擎\s*暂不兼容/)
+  await expect(engines).toContainText('进程引擎接口暂未支持。')
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+  await page.goto('/#debug')
+  await engines.getByRole('button', { name: '重新检测' }).click()
+  await expect(engines).toContainText(/进程引擎\s*检测失败/)
+  await expect(engines).toContainText('进程引擎冷态加载失败。')
+  expect(backend.actions).toEqual(['components/local/fixture-5264/activate', 'components/local/fixture-5264/recheck'])
+})
 
-  await unsupported.getByRole('button', { name: '重新检测' }).click()
-  await expect(page.getByRole('status').filter({ hasText: '当前兼容层暂不支持此版本' })).toBeVisible()
-  await failed.getByRole('button', { name: '重新检测' }).click()
-  await expect(failed.getByText('兼容', { exact: true })).toBeVisible()
-  await expect(page.getByText('兼容检测通过，可以启用此版本。')).toBeVisible()
-  await expect(page.getByText('尚未安装可用的组件')).toBeVisible()
-  expect(backend.actions).toEqual([
-    'components/local/fixture-5264/recheck',
-    'components/local/fixture-5263/recheck',
-  ])
-  await failed.getByRole('button', enable).click()
-  await page.getByRole('button', enable).last().click()
-  await expect(page.getByText('当前构建 5263')).toBeVisible()
+test('初始化时显示检测进度并阻止加速启动', async ({ page }) => {
+  await fixture(page, { initializing: true, account: { ...signedOut, authenticated: true } })
+  await page.goto('/#game/steam')
+  await expect(page.getByRole('button', { name: '自动加速' })).toHaveCount(0)
+  await expect(page.getByText('检测路由引擎', { exact: false })).toBeVisible()
+  await expect(page.getByRole('button', { name: '下载 / 更新客户端' })).toBeDisabled()
+  await page.goto('/#debug')
+  await expect(page.getByRole('heading', { name: '诊断' })).toBeVisible()
+})
+
+test('只有进程引擎通过离线检测时不请求节点，仍可停止旧会话', async ({ page }) => {
+  const backend = await fixture(page, { processOnly: true, active: session, account: { ...signedOut, authenticated: true } })
+  await page.goto('/#game/steam')
+  await expect(page.getByText('当前组件没有可用于加速的引擎。', { exact: false })).toBeVisible()
+  await expect(page.getByRole('button', { name: '停止加速' })).toBeEnabled()
+  await expect(page.getByRole('button', { name: '刷新节点' })).toHaveCount(0)
+  expect(backend.actions).toEqual([])
+})
+
+test('区服无可用节点时提示切换区服', async ({ page }) => {
+  await fixture(page, { emptyNodes: true, account: { ...signedOut, authenticated: true } })
+  await page.goto('/#game/steam')
+  await expect(page.getByText('当前区服暂无可用路由节点，可以试试其他区服。')).toBeVisible()
+  await expect(page.getByRole('button', { name: '自动加速' })).toBeDisabled()
 })
 
 test('设置页展示生效配置、复制路径与构建信息，手机可切换主题', async ({ page, context }) => {

@@ -6,6 +6,8 @@ import { ChevronDown } from 'lucide-vue-next'
 import { api, message, number } from './api'
 import { account, activity, gameRouting, componentBusy, components, hostStatus, installed, service, sessionBusy } from './state'
 import { duration, formatRecord, labels, time, type Check, type OperationRecord } from './diagnostics'
+import EngineCompatibility from './EngineCompatibility.vue'
+import ComponentValidationProgress from './ComponentValidationProgress.vue'
 import OperationLog from './OperationLog.vue'
 
 type Snapshot = { checks: Check[]; operations: OperationRecord[] }
@@ -86,8 +88,10 @@ void api<{ build: typeof buildInfo.value }>('settings').then(settings => { build
 async function copyChecks() {
   const build = buildInfo.value
   const stats = current.value ? [routing.value, ...traffic.value.map(row => row.label + ' ' + row.value)] : []
+  const engines = components.value?.engines
+  const compatibility = engines ? [`路由引擎 ${engines.route.status}`, `进程引擎 ${engines.process.status}`] : []
   await copy(['uu-linux-hybrid', build?.version, build?.commit, build?.target,
-    '组件 ' + (components.value?.build ?? '未启用'), login.value, ...stats, ...checks.value.map(formatRecord)].filter(Boolean).join('\n'))
+    '组件 ' + (components.value?.build ?? '未启用'), ...compatibility, login.value, ...stats, ...checks.value.map(formatRecord)].filter(Boolean).join('\n'))
 }
 onUnmounted(() => clearTimeout(timer))
 let request: AbortController | undefined
@@ -142,6 +146,8 @@ onUnmounted(() => request?.abort())
   <p v-if="feedback" class="copy-result panel" role="status">{{ feedback }}</p>
   <p v-if="error" class="notice error" role="alert">{{ error }}</p>
   <p v-if="sessionBusy || componentBusy" class="muted">请在加速或组件操作结束后运行离线自检。</p>
+  <EngineCompatibility :disabled="busy" />
+  <ComponentValidationProgress />
   <section class="panel checks" aria-label="检测项目">
     <details v-for="row in checks" :key="row.key">
       <summary class="diag-row">

@@ -6,8 +6,6 @@ use uu_linux_hybrid::acceleration::Engine;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Compatibility {
-    pub sample_build: Option<i32>,
-    pub start_verified: bool,
     pub required_imports: usize,
     pub required_exports: usize,
 }
@@ -71,36 +69,30 @@ pub(crate) fn inspect(engine: Engine, image: &[u8]) -> Result<Compatibility, Str
         imports.extend_from_slice(ROUTE);
     }
     check_pe(image, exports, &imports).map_err(|reason| format!("{}：{reason}", engine.dll()))?;
-    let hash: String = openssl::sha::sha256(image)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let sample = verified_sample(engine, &hash);
-    let start_verified = match (engine, sample) {
-        (Engine::Tun2Proxy, _) if route_fingerprint(image).as_deref() == Some(ROUTE_ABI) => true,
-        (Engine::LocalProxy, Some((_, verified))) => verified,
-        _ => {
-            return Err(format!(
-                "{} 的内部 ABI 尚未适配，已停止加载。",
-                engine.dll()
-            ));
-        }
+    let expected = match engine {
+        Engine::Tun2Proxy => ROUTE_ABI,
+        Engine::LocalProxy => PROCESS_ABI,
     };
+    if fingerprint(image).as_deref() != Some(expected) {
+        return Err(format!(
+            "{} 的内部 ABI 尚未适配，已停止加载。",
+            engine.dll()
+        ));
+    }
     Ok(Compatibility {
-        sample_build: sample.map(|s| s.0),
-        start_verified,
         required_imports: imports.len(),
         required_exports: exports.len(),
     })
 }
 
-// 5256, 5263 and 5264 have the same mapped route implementation. Hash
-// the entire file up to the trailing certificate, including section headers,
+// Hash the entire file up to the trailing certificate, including section headers,
 // imports, relocations and all data except the audited build metadata below.
 // This is a layout identity check, not signature or file integrity verification.
 const ROUTE_ABI: &str = "84e4b1560eff7fa880db92a1834911509efc4d0d7fea32c9a06bcf0470395f99";
 
-fn route_fingerprint(image: &[u8]) -> Option<String> {
+const PROCESS_ABI: &str = "75a843f74bc0575769fe910866997d497672d17dca314d2d6cb7591e78cb67ea";
+
+fn fingerprint(image: &[u8]) -> Option<String> {
     use object::{LittleEndian as LE, pe, pod};
     let file = PeFile32::parse(image).ok()?;
     let nt = file.dos_header().nt_headers_offset() as usize;
@@ -149,27 +141,11 @@ fn route_fingerprint(image: &[u8]) -> Option<String> {
     )
 }
 
-pub(crate) fn engine_build(engine: Engine, hash: &str) -> Option<i32> {
-    verified_sample(engine, hash).map(|(build, _)| build)
-}
-
-// Exact sample identities support local imports and process-only diagnostic probes.
-fn verified_sample(engine: Engine, hash: &str) -> Option<(i32, bool)> {
-    match (engine, hash) {
-        (
-            Engine::LocalProxy,
-            "9564b78e97af68005f72e5e866c6db4fadf4bbb027aae54d96e1edba874e5a7e",
-        )
-        | (Engine::Tun2Proxy, "9605c334181c198a9afb19c6a7ed140559a97404fdfbc5309d48d8e9d5690415") => {
-            Some((5256, true))
-        }
-        (
-            Engine::LocalProxy,
-            "95d7db7a8f607c1d49fbb7347378628fd36670f8fb2777fe5f31c09e65f4bec6",
-        ) => Some((5263, false)),
-        (Engine::Tun2Proxy, "e2135afc7017441b4481265d6f5c5fbcc935368bd488c8179349194ed31f6427") => {
-            Some((5263, true))
-        }
+pub(crate) fn route_build(hash: &str) -> Option<i32> {
+    // Only identifies known imports. A file hash never enables an engine.
+    match hash {
+        "9605c334181c198a9afb19c6a7ed140559a97404fdfbc5309d48d8e9d5690415" => Some(5256),
+        "e2135afc7017441b4481265d6f5c5fbcc935368bd488c8179349194ed31f6427" => Some(5263),
         _ => None,
     }
 }
@@ -239,29 +215,25 @@ mod tests {
         word(raw + 24, (raw + 28) as u32);
         bytes[raw + 28..raw + 32].copy_from_slice(b"RSDS");
         bytes.extend_from_slice(&[16, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let expected = route_fingerprint(&bytes).unwrap();
+        let expected = fingerprint(&bytes).unwrap();
         for pos in [nt + 8, nt + 88, raw + 4, raw + 32, cert + 8] {
             bytes[pos] ^= 1;
         }
-        assert_eq!(route_fingerprint(&bytes).unwrap(), expected);
+        assert_eq!(fingerprint(&bytes).unwrap(), expected);
         for pos in [nt + 16, raw + 48, raw + 96] {
             bytes[pos] ^= 1;
-            assert_ne!(route_fingerprint(&bytes).as_ref(), Some(&expected));
+            assert_ne!(fingerprint(&bytes).as_ref(), Some(&expected));
             bytes[pos] ^= 1;
         }
         bytes.push(0);
-        assert!(route_fingerprint(&bytes).is_none());
-        assert!(route_fingerprint(&bytes[..cert]).is_none());
+        assert!(fingerprint(&bytes).is_none());
+        assert!(fingerprint(&bytes[..cert]).is_none());
     }
 
     #[test]
-    fn cold_only_build_cannot_be_promoted_by_matching_metadata() {
-        let process = "95d7db7a8f607c1d49fbb7347378628fd36670f8fb2777fe5f31c09e65f4bec6";
-        assert_eq!(
-            verified_sample(Engine::LocalProxy, process),
-            Some((5263, false))
-        );
-        assert_eq!(verified_sample(Engine::Tun2Proxy, process), None);
-        assert_eq!(verified_sample(Engine::Tun2Proxy, &"0".repeat(64)), None);
+    fn fingerprints_are_engine_specific() {
+        assert_ne!(ROUTE_ABI, PROCESS_ABI);
+        assert!(inspect(Engine::LocalProxy, TUN_ADAPTER).is_err());
+        assert!(inspect(Engine::Tun2Proxy, TUN_ADAPTER).is_err());
     }
 }

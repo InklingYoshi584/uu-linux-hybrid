@@ -396,14 +396,6 @@ fn engine_check(op: &Operation, started: Instant, engine: Engine, report: Probe)
     let mut steps = Vec::new();
     if let Some(abi) = report.compatibility {
         steps.push(Step::new(
-            "引擎文件",
-            Outcome::Passed,
-            abi.sample_build.map_or_else(
-                || "路由 ABI 指纹与已验证实现一致".to_owned(),
-                |build| format!("文件与构建 {build} 的样本一致"),
-            ),
-        ));
-        steps.push(Step::new(
             "PE 接口",
             Outcome::Passed,
             format!(
@@ -411,19 +403,11 @@ fn engine_check(op: &Operation, started: Instant, engine: Engine, report: Probe)
                 abi.required_exports, abi.required_imports
             ),
         ));
-        steps.push(if abi.start_verified {
-            Step::new(
-                "启动 ABI",
-                Outcome::Passed,
-                "兼容层支持此启动布局，本次仅做冷态检查",
-            )
-        } else {
-            Step::new(
-                "启动 ABI",
-                Outcome::Skipped,
-                "该构建仅验证了冷态调用，禁止启动",
-            )
-        });
+        steps.push(Step::new(
+            "启动 ABI",
+            Outcome::Passed,
+            "归一化指纹与已验证实现一致，本次仅做冷态检查",
+        ));
     } else {
         steps.push(Step::new("引擎预检", Outcome::Failed, &report.detail));
     }

@@ -306,6 +306,14 @@ impl Profile {
         nodes
     }
 
+    pub fn selectable_nodes(&self, route_available: bool) -> Vec<Candidate> {
+        if route_available {
+            self.ranked_routes()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn ranked_candidates(&self) -> Vec<Candidate> {
         let mut nodes: Vec<_> = self
             .nodes()
@@ -783,25 +791,27 @@ mod tests {
         let fields = serde_json::json!({
             "result": 200,
             "array": [
-                {"type": "proxy", "rtt": 50, "online": 40, "total": 100},
+                {"type": "proxy", "id": "p", "ip": "192.0.2.3", "port": 443, "rtt": 50, "online": 40, "total": 100},
                 {"type": "tun2proxy", "id": "a", "ip": "192.0.2.1", "port": 443, "rtt": 50, "online": 12, "total": 100},
-                {"type": "socks5", "rtt": 49, "online": 90, "total": 100},
+                {"type": "socks5", "id": "s", "ip": "192.0.2.4", "port": 443, "rtt": 49, "online": 90, "total": 100},
                 {"type": "proxy", "rtt": 50, "online": 0, "total": 0},
-                {"type": "openvpn_tcp", "rtt": 40, "online": 0, "total": 100},
-                {"type": "proxy", "rtt": -1, "online": 0, "total": 100}
+                {"type": "openvpn_tcp", "id": "u", "ip": "192.0.2.5", "port": 443, "rtt": 40, "online": 0, "total": 100},
+                {"type": "proxy", "rtt": -1, "online": 0, "total": 100},
+                {"type": "tun2proxy", "ip": "192.0.2.2", "port": 443, "rtt": 100}
             ]
         })
         .as_object()
         .unwrap()
         .clone();
         let profile = Profile::from_reply(fields, "game", "zone", 0).unwrap();
-        let routes = profile.ranked_routes();
+        assert!(profile.selectable_nodes(false).is_empty());
+        let routes = profile.selectable_nodes(true);
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].index, 1);
         let nodes = profile.ranked_candidates();
         assert_eq!(
             nodes.iter().map(|node| node.index).collect::<Vec<_>>(),
-            [4, 2, 1, 0, 3, 5]
+            [4, 2, 1, 0, 3, 6, 5]
         );
         assert_eq!(nodes[0].engine(), None);
         assert_eq!(nodes[1].engine(), Some(Engine::LocalProxy));

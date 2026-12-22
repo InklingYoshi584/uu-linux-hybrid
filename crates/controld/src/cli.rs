@@ -66,7 +66,7 @@ pub fn run(command: &OsStr, mut args: impl Iterator<Item = OsString>) -> Result 
         }
         (Some("--check-engine-start"), Some(mode), None) => {
             let engine = selected_engine(&mode)?;
-            let report = Client::new()?.probe_start(engine)?;
+            let report = Client::new()?.check_start(engine, None)?;
             println!("{} {}", engine.dll(), serde_json::to_string(&report)?);
             if !report.passed(engine) {
                 return Err("离线引擎启停返回异常".into());

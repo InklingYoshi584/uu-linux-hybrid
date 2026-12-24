@@ -268,12 +268,12 @@ function loadLabel(node: Node) {
     </NModal>
     <NModal :show="Boolean(pidPrompt)" preset="card" class="pid-modal" title="进程模式连接" @update:show="!$event && cancelPidPrompt()">
       <div class="form-stack">
-        <p class="muted">仅选中的游戏进程流量会经过 UU 节点，其他程序和浏览器保持原有网络。</p>
-        <label for="process-pick">选择进程</label>
-        <NSelect id="process-pick" v-model:value="targetPid" :options="processOptions" filterable clearable :loading="processLoading" placeholder="搜索进程名称或 PID" />
+        <p class="muted">会接管选中进程及其全部子进程的 TCP 流量，其他程序和浏览器保持原有网络。加速 Steam 创意工坊时请选择名为 steam 的主进程，会自动包含 steamwebhelper 等子进程。</p>
+        <label for="process-pick">选择进程（包含子进程）</label>
+        <NSelect id="process-pick" v-model:value="targetPid" :options="processOptions" filterable clearable :loading="processLoading" placeholder="搜索进程名称或 PID，例如 steam" />
         <p v-if="processError" class="notice error" role="alert">{{ processError }}</p>
-        <label for="process-pid">目标游戏进程 PID</label>
-        <NInputNumber id="process-pid" v-model:value="targetPid" :min="1" placeholder="例如 Minecraft Java 进程 PID" style="width: 100%" />
+        <label for="process-pid">目标游戏进程 PID（包含子进程）</label>
+        <NInputNumber id="process-pid" v-model:value="targetPid" :min="1" placeholder="例如 Minecraft Java 或 Steam 主进程 PID" style="width: 100%" />
         <p v-if="pidError" class="notice error" role="alert">{{ pidError }}</p>
         <div class="actions"><NButton @click="cancelPidPrompt">取消</NButton><NButton type="primary" :loading="Boolean(pendingGame)" @click="confirmPidPrompt">连接</NButton></div>
       </div>

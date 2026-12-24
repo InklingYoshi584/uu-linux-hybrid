@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
@@ -51,6 +52,109 @@ fn cgroup_location(id: u32) -> (PathBuf, String, u32) {
         .replace('\\', "/");
     let level = relative.split('/').filter(|part| !part.is_empty()).count().max(1) as u32;
     (directory, relative, level)
+}
+
+fn stat_ppid(stat: &str) -> Option<u32> {
+    let (_, tail) = stat.rsplit_once(')')?;
+    let mut fields = tail.split_whitespace();
+    fields.next()?;
+    fields.next()?.parse().ok()
+}
+
+fn process_tree(root: u32, uid: u32) -> io::Result<Vec<u32>> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for entry in fs::read_dir("/proc")? {
+        let Ok(entry) = entry else { continue };
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let directory = entry.path();
+        let Ok(metadata) = fs::metadata(&directory) else {
+            continue;
+        };
+        if metadata.uid() != uid {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(directory.join("stat")) else {
+            continue;
+        };
+        let Some(ppid) = stat_ppid(&stat) else {
+            continue;
+        };
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut tree = Vec::new();
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([root]);
+    while let Some(pid) = queue.pop_front() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        tree.push(pid);
+        if let Some(descendants) = children.get(&pid) {
+            for &child in descendants {
+                queue.push_back(child);
+            }
+        }
+    }
+    Ok(tree)
+}
+
+fn in_cgroup(pid: u32, cgroup: &str) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()
+        .is_some_and(|text| {
+            text.lines().any(|line| {
+                line.strip_prefix("0::")
+                    .is_some_and(|path| path.trim_start_matches('/') == cgroup)
+            })
+        })
+}
+
+fn move_process_tree(cgroup_dir: &Path, cgroup: &str, root: u32, uid: u32) -> io::Result<()> {
+    let cgroup_procs = cgroup_dir.join("cgroup.procs");
+    let mut moved = HashSet::new();
+    // Repeat after moving the root so children forked while existing descendants
+    // were being migrated are picked up too. Once the root is in the cgroup,
+    // every later child inherits it automatically.
+    for _ in 0..8 {
+        let mut progressed = false;
+        for member in process_tree(root, uid)? {
+            if moved.contains(&member) {
+                continue;
+            }
+            let Ok(metadata) = fs::metadata(format!("/proc/{member}")) else {
+                continue;
+            };
+            if metadata.uid() != uid {
+                continue;
+            }
+            if in_cgroup(member, cgroup) {
+                moved.insert(member);
+                progressed = true;
+                continue;
+            }
+            match fs::write(&cgroup_procs, member.to_string()) {
+                Ok(()) => {
+                    moved.insert(member);
+                    progressed = true;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    if moved.contains(&root) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "目标进程在进入接管 cgroup 前已退出",
+        ))
+    }
 }
 
 /// local_proxy's fixed client request header: 8 reserved bytes, the Win32 PID
@@ -106,8 +210,8 @@ impl ProcessLease {
             return Err(io::Error::other("进程接管 cgroup 已存在"));
         }
         fs::create_dir(&cgroup_dir)?;
-        if let Err(error) = fs::write(cgroup_dir.join("cgroup.procs"), pid.to_string()) {
-            let _ = fs::remove_dir(&cgroup_dir);
+        if let Err(error) = move_process_tree(&cgroup_dir, &cgroup_path, pid, uid) {
+            let _ = cleanup(id);
             return Err(error);
         }
         let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
@@ -367,6 +471,15 @@ mod tests {
     };
 
     #[test]
+fn stat_ppid_parses_comm_with_spaces_and_parentheses() {
+    assert_eq!(
+        stat_ppid("326043 (steam web (helper)) S 325951 1 0 0"),
+        Some(325951)
+    );
+    assert_eq!(stat_ppid("malformed"), None);
+}
+
+#[test]
 fn nft_rules_redirect_only_target_cgroup_tcp() {
     let rules = nft_rules("uu_linux_hybrid_proc_7", 1, "uu-linux-hybrid-proc-7", 41001);
     assert!(rules.contains("table ip uu_linux_hybrid_proc_7"));
@@ -435,7 +548,10 @@ fn original_destination_reports_the_accepted_address() {
 
 #[test]
 fn process_lease_redirects_target_cgroup_in_isolated_netns() {
-    use std::process::Command;
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+    };
     if std::env::var_os("UU_PROCESS_FIXTURE_INNER").is_none() {
         let uid = unsafe { libc::getuid() };
         let base = format!(
@@ -486,21 +602,42 @@ fn process_lease_redirects_target_cgroup_in_isolated_netns() {
     });
     let id = 0x6000_0000 | (std::process::id() & 0xffff);
     let exe = std::env::current_exe().unwrap();
-    let mut child = Command::new(&exe)
+    let mut tree = Command::new(&exe)
         .args([
             "--ignored",
             "--exact",
-            "process::tests::process_fixture_client",
+            "process::tests::process_fixture_tree",
             "--nocapture",
         ])
+        .env("UU_PROCESS_TREE_FIXTURE", "1")
         .env("UU_PROCESS_CLIENT_TARGET", "198.51.100.9:26005")
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let pid = child.id();
+    let mut reader = BufReader::new(tree.stdout.take().unwrap());
+    let descendant: u32 = loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0, "fixture tree exited early");
+        if let Some((_, value)) = line.split_once("child=") {
+            break value.trim().parse().unwrap();
+        }
+    };
+    let pid = tree.id();
     let uid = unsafe { libc::geteuid() };
     let mut lease = ProcessLease::start(pid, uid, port, id, 32).unwrap();
+    let (directory, _, _) = cgroup_location(id);
+    let members: HashSet<u32> = fs::read_to_string(directory.join("cgroup.procs"))
+        .unwrap()
+        .split_whitespace()
+        .filter_map(|value| value.parse().ok())
+        .collect();
+    assert!(members.contains(&pid), "target process missing from cgroup");
+    assert!(
+        members.contains(&descendant),
+        "descendant {descendant} missing from cgroup"
+    );
     rx.recv_timeout(Duration::from_secs(3)).unwrap();
-    assert!(child.wait().unwrap().success(), "target client failed");
+    assert!(tree.wait().unwrap().success(), "descendant client failed");
     assert!(
         TcpStream::connect_timeout(
             &"198.51.100.9:26005".parse().unwrap(),
@@ -510,8 +647,27 @@ fn process_lease_redirects_target_cgroup_in_isolated_netns() {
         "non-target traffic was redirected"
     );
     lease.stop().unwrap();
-    let (directory, _, _) = cgroup_location(id);
     assert!(!directory.exists(), "cgroup was not removed");
+}
+
+#[test]
+#[ignore = "helper process for isolated process lease fixture"]
+fn process_fixture_tree() {
+    if std::env::var_os("UU_PROCESS_TREE_FIXTURE").is_none() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "process::tests::process_fixture_client",
+            "--nocapture",
+        ])
+        .spawn()
+        .unwrap();
+    println!("\nchild={}", child.id());
+    assert!(child.wait().unwrap().success(), "descendant client failed");
 }
 
 #[test]

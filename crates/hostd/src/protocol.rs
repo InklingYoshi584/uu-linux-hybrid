@@ -19,11 +19,14 @@ pub struct Targets {
     pub names: Vec<String>,
     #[serde(default)]
     pub manual: bool,
+    /// Also bind the Steam client's own `app-steam@<instance>.service` group.
+    #[serde(default)]
+    pub steam_client: bool,
 }
 
 impl Targets {
     pub fn enabled(&self) -> bool {
-        self.app.is_some() || self.manual || !self.names.is_empty()
+        self.app.is_some() || self.manual || self.steam_client || !self.names.is_empty()
     }
 
     pub fn valid(&self) -> bool {
@@ -253,7 +256,15 @@ mod tests {
             f.receive(r.as_raw_fd(), Instant::now()),
             Ok(Some(Request::Stop))
         ));
+        let targets = Targets {
+            steam_client: true,
+            ..Targets::default()
+        };
+        assert!(targets.enabled() && targets.valid());
         w.write_all(&vec![b'a'; MAX_FRAME]).unwrap();
-        assert!(f.receive::<Request>(r.as_raw_fd(), Instant::now()).is_err());
+        assert!(
+            f.receive::<Request>(r.as_raw_fd(), Instant::now())
+                .is_err()
+        );
     }
 }

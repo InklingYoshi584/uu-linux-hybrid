@@ -191,6 +191,7 @@ impl Profile {
             app,
             manual: app.is_some() || !raw.trim().is_empty(),
             names: Vec::new(),
+            steam_client: false,
         };
         // Do not guess the semantics of additional identity requirements.
         if [

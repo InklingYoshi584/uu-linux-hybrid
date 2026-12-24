@@ -106,7 +106,9 @@ impl GameRoutes {
             uid,
             firewall: firewall(id),
             mark: mark(id),
-            watch: targets.app.and_then(|_| watch(&root).ok()),
+            watch: (targets.app.is_some() || targets.steam_client)
+                .then(|| watch(&root).ok())
+                .flatten(),
             discovery: Discovery::new(uid, root, targets)?,
             sampler: None,
             groups: Groups::new(),

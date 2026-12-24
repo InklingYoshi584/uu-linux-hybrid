@@ -48,6 +48,8 @@ Linux 隔离网络联测使用构建 5264 和已保存的账号会话。Steam �
 
 **Arch 桌面实测。** 《杀戮尖塔 2》运行时，用户的 systemd 实例显示独立的 `app-steam-app2868840-*.scope`，`ss -uapn --cgroup` 在该组下列出 30 个 UDP 套接字。5264 目录中该游戏的 PC 条目同时提供 `launcher_gids.Steam.launcher_gid` 和 `path`（`steam://rungameid/2868840`），均与 scope 的 AppID 一致。用户另在强制 Proton 启动时确认 scope 下有 Proton、wineserver 和游戏进程。后续使用临时包 `20261221.2-1` 时，用户观察到游戏出站和 TUN 均有流量，全球排名可以刷新。未单独核实排名请求路径或多人对局。
 
+**Steam 客户端分组。** 原生 Steam 客户端由桌面入口启动为瞬态用户服务 `app-steam@<32位十六进制>.service`，同一分组包含 `steam` 主进程和 `steamwebhelper` 系列进程；2026-12-24 在当前桌面观察到该服务与 `app.slice` 下的游戏 scope 并列，`cgroup.stat` 为 `nr_descendants 0`。商店与社区浏览、创意工坊浏览和客户端内容下载由该组处理，不与任何 `app-steam-app<AppID>-*.scope` 重合。Steam商店和带 Steam AppID 的游戏因此同时匹配该服务组；它并非专用分组，按组接入整个 Steam 客户端是预期行为。离线分流夹具已验证该服务组的自动接入、与游戏 scope 共存及停止回滚。
+
 **联合验证。** Kali 断网环境中临时扩展 5264 桥接夹具，按 cgroup 标记，经 veth、TUN 和官方 DLL 访问两个 UDP 对端和一个 TCP 服务，原 HTTP 与 UDP 自检同时通过。重选路由时源 IP 仍可能是原网卡地址，需要在工作进程为 TUN 回包提供返回宿主的路径。将这条规则置于本地投递之前会导致 HTTP 自检超时。
 
 [宿主夹具](verification.md#隔离网络回归)使用合成引擎验证动态 UDP 与 DNS 共存及异常回滚。[双出口对照](verification.md#steam-游戏分流)在 Kali 上使用 Arch 测试包 `20261220.1-1` 的控制端。同一用户访问相同地址和端口时，目标游戏进入游戏出口，普通程序、局域网目标和已有标记的包仍直连。游戏启动和重开时首包均进入游戏出口，不保证所有调度条件下都能赶上首包。先运行游戏时，两种 UDP 套接字均可随会话启停切换出口。未经过真实游戏节点，未验证未经请求的公网入站包或 P2P 打洞。

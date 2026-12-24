@@ -220,6 +220,17 @@ fn steam_id(launchers: &serde_json::Value, path: Option<&str>) -> Option<u32> {
     }
 }
 
+fn steam_client_target(id: &str, steam_id: Option<u32>) -> bool {
+    steam_id.is_some() || id == crate::route::GAME
+}
+
+#[test]
+fn steam_client_targets_include_client_and_app_entries() {
+    assert!(steam_client_target(crate::route::GAME, None));
+    assert!(steam_client_target("game", Some(730)));
+    assert!(!steam_client_target("game", None));
+}
+
 #[test]
 fn steam_catalog_identity() {
     use serde_json::json;
@@ -254,7 +265,14 @@ impl Catalog {
         profile: &uu_linux_hybrid::acceleration::Profile,
     ) -> uu_linux_hybrid_hostd::protocol::Targets {
         match self.game(id) {
-            Some(game) if game.platform == "client" => profile.routing_targets(game.steam_id),
+            Some(game) if game.platform == "client" => {
+                let mut targets = profile.routing_targets(game.steam_id);
+                if steam_client_target(id, game.steam_id) {
+                    targets.steam_client = true;
+                    targets.manual = true;
+                }
+                targets
+            }
             _ => Default::default(),
         }
     }

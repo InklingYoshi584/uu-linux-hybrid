@@ -91,7 +91,7 @@ Rootless Podman 直接运行 Compose。keep-id 将宿主用户映射到镜像的
 
 [hostd](../crates/hostd/src/discovery.rs) 只复用授权用户已有的 cgroup v2，不移动 PID，不修改启动参数。分流单位是整个分组。按以下顺序选择目标。
 
-1. 从本次组件快照的 PC 条目取 `launcher_gids.Steam.launcher_gid`，缺失时尝试 `steam://rungameid/<数字>`。两者冲突时跳过 Steam 匹配。按 AppID 收集用户 `app.slice` 下所有相符的 `app-steam-app<AppID>-<数字>.scope`。
+1. 从本次组件快照的 PC 条目取 `launcher_gids.Steam.launcher_gid`，缺失时尝试 `steam://rungameid/<数字>`。两者冲突时跳过 Steam 匹配。按 AppID 收集用户 `app.slice` 下所有相符的 `app-steam-app<AppID>-<数字>.scope`。Steam商店和带 Steam AppID 的条目还会收集用户 `app.slice` 下的 Steam 客户端服务 `app-steam@<实例>.service`，使客户端内的商店与社区、创意工坊浏览和内容下载与游戏一起分流；整个客户端组是共享组，按组接入是预期行为。
 2. 没有匹配的 Steam 组时，尝试本次授权最终采用的 [Profile](../crates/controld/src/acceleration.rs) 中的确切进程名。通用运行时、模糊名称、发布者等条件不作自动匹配依据。宿主核对 UID、网络命名空间、可执行文件和分组成员。Wine 还需核对映射文件和同组 wineserver。共享组、含子组或无法确认成员的组不自动接入。
 3. 有 AppID 或进程名线索且正在等待匹配时，可在游戏详情页展开「手动绑定应用」，按进程名或 PID 搜索。结果按应用分组合并，展开可看成员，最多选 16 组。网页只提交会话、预览和分组编号，hostd 复核命中进程与原分组。没有任何线索的条目只按域名分流。
 

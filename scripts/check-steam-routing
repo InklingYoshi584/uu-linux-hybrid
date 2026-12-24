@@ -208,14 +208,17 @@ def network_state():
 
 
 @contextmanager
-def session(binary, *, app=None, names=(), initial, groups=0, source=None, partial=False):
+def session(binary, *, app=None, names=(), steam_client=False, initial, groups=0, source=None, partial=False):
     before = network_state()
     with process("unshare", "-n", *SCRIPT, "peer", "game") as engine:
         expect(engine, "ready")
         with process(binary, "--host-ingress-fixture-helper", str(engine.pid)) as helper:
             event(helper, "link_ready")
             expect(engine, "listening", "uuingress0 198.18.0.2/30 198.18.0.1")
-            send(helper, "activate", app=app, names=list(names), manual=True)
+            targets = {"app": app, "names": list(names), "manual": True}
+            if steam_client:
+                targets["steam_client"] = True
+            send(helper, "activate", **targets)
             revision = routing(helper, initial, groups, source)
             event(helper, "host_ready")
             yield helper, revision
@@ -231,6 +234,18 @@ def session(binary, *, app=None, names=(), initial, groups=0, source=None, parti
 
 def launch(unit, executable=SCRIPT, action="game"):
     return process(*SCOPE, f"--unit={unit}", *executable, action, os.readlink("/proc/self/ns/net"))
+
+
+def steam_client_service(tag, instance=None):
+    unit = f"app-steam@{instance if instance is not None else tag:032x}.service"
+    return process(
+        "systemd-run", "--user", "--quiet", "--collect", "--wait", "--pipe",
+        "--slice=app.slice", f"--unit={unit}",
+        "--setenv=UU_TUN_PARENT_NETNS",
+        "nsenter", "--preserve-credentials", "--target", str(tag), "--user", "--net",
+        "--", sys.executable, "-u", str(Path(__file__).resolve()), "game",
+        os.readlink("/proc/self/ns/net"),
+    )
 
 
 def started(client, wanted=None):
@@ -286,6 +301,53 @@ def check_steam(binary, app):
         expect(client, "direct", "udp")
         expect(client, "direct", "connected")
     print("已验证 Steam 多分组、前缀隔离、重新绑定计数和停止回滚。")
+
+
+def existing_client_groups():
+    owner = Path("/proc/self/uid_map").read_text().split()[1]
+    app = Path(
+        f"/sys/fs/cgroup/user.slice/user-{owner}.slice/user@{owner}.service/app.slice"
+    )
+    try:
+        return sum(
+            1
+            for entry in app.iterdir()
+            if entry.is_dir()
+            and entry.name.startswith("app-steam@")
+            and entry.name.endswith(".service")
+        )
+    except FileNotFoundError:
+        return 0
+
+
+def check_steam_client(binary, app, tag):
+    existing = existing_client_groups()
+    initial = "bound" if existing else "waiting"
+    source = "steam" if existing else None
+    with session(binary, steam_client=True, initial=initial, groups=existing, source=source) as (helper, _):
+        with steam_client_service(tag) as client:
+            started(client)
+            routing(helper, "bound", existing + 1, "steam")
+            for command in ("udp", "new", "connected", "tcp"):
+                expect(client, "game", command)
+            for command in ("lan", "marked"):
+                expect(client, "direct", command)
+        if existing:
+            routing(helper, "bound", existing, "steam")
+        else:
+            routing(helper, "waiting", 0)
+    with steam_client_service(tag, tag + 1) as client, launch(f"app-steam-app{app}-7") as game:
+        started(client, "direct")
+        started(game, "direct")
+        with session(binary, app=app, steam_client=True, initial="bound", groups=existing + 2, source="steam") as (helper, _):
+            for command in ("udp", "new", "connected", "tcp"):
+                expect(client, "game", command)
+            expect(game, "game", "udp")
+            for command in ("lan", "marked"):
+                expect(client, "direct", command)
+        expect(client, "direct", "udp")
+        expect(game, "direct", "udp")
+    print("已验证 Steam 客户端分组自动接入、与游戏分组共存及停止回滚。")
 
 
 def shared_game(netns):
@@ -438,6 +500,7 @@ def check(binary):
         expect(direct, "listening", "uplink 192.0.2.2/30 192.0.2.1")
         check_incomplete_activation(binary)
         check_steam(binary, 80000000 + tag)
+        check_steam_client(binary, 80000000 + tag, tag)
         with tempfile.TemporaryDirectory(prefix="uu-game-fixture-") as directory:
             check_native(binary, tag, directory)
 

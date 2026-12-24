@@ -34,6 +34,20 @@ fn matches_scope(name: &str, app: u32) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+// The Steam client is launched as a transient service from its desktop entry.
+// It hosts the store/community UI, Workshop browsing and Steam content downloads.
+fn matches_client(name: &str) -> bool {
+    name.strip_prefix("app-steam@")
+        .and_then(|s| s.strip_suffix(".service"))
+        .is_some_and(|instance| {
+            !instance.is_empty()
+                && instance.len() <= 128
+                && instance
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
+
 // Paths are interpolated into nft input. Admit only literal systemd unit names,
 // never parent slices or the enclosing desktop/session. Steam has its own lookup.
 fn application(root: &Path, path: &str) -> Option<PathBuf> {
@@ -228,13 +242,18 @@ impl Discovery {
             .take(limit)
             .collect())
     }
-    fn steam(&self, app: u32) -> io::Result<Groups> {
+    fn steam(&self, app: Option<u32>) -> io::Result<Groups> {
         let mut groups = Groups::new();
         for entry in fs::read_dir(Path::new(CGROUP).join(&self.root))? {
             let entry = entry?;
             let name = entry.file_name();
-            if let Some(n) = name.to_str().filter(|n| matches_scope(n, app)) {
-                groups.insert(self.root.join(n), entry.ino());
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let app_group = app.is_some_and(|app| matches_scope(name, app));
+            let client_group = self.targets.steam_client && matches_client(name);
+            if app_group || client_group {
+                groups.insert(self.root.join(name), entry.ino());
             }
         }
         Ok(groups)
@@ -316,8 +335,8 @@ impl Discovery {
         if !self.manual.is_empty() {
             return Ok((self.manual.clone(), Source::Manual));
         }
-        if let Some(app) = self.targets.app {
-            let groups = self.steam(app)?;
+        if self.targets.steam_client || self.targets.app.is_some() {
+            let groups = self.steam(self.targets.app)?;
             if !groups.is_empty() {
                 return Ok((groups, Source::Steam));
             }
@@ -447,12 +466,31 @@ fn exact_app_scope() {
 }
 
 #[test]
+fn exact_steam_client_service() {
+    assert!(matches_client(
+        "app-steam@ee8c767811c54ab4b39e8ccc5cc796ad.service"
+    ));
+    assert!(matches_client("app-steam@autostart.service"));
+    for name in [
+        "app-steam@.service",
+        "app-steam@abc.scope",
+        "app-steam-app730-1.scope",
+        "app-steam@a/b.service",
+        "app-steam@a\"b.service",
+        "app-steam@a b.service",
+    ] {
+        assert!(!matches_client(name), "{name}");
+    }
+}
+
+#[test]
 fn only_literal_application_groups_of_the_owner() {
     let root = Path::new("owner/app.slice");
     for input in [
         "/owner/app.slice/app-test.scope",
         r"/owner/app.slice/app-games.slice/app-my\x2dgame.service",
         r"/owner/app.slice/app-minecraft\x2dlauncher@fd91bf.service",
+        "/owner/app.slice/app-steam@ee8c767811c54ab4b39e8ccc5cc796ad.service",
     ] {
         assert!(application(root, input).is_some(), "{input}");
     }
